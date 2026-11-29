@@ -378,7 +378,6 @@ where
     /// Encodes the canonical v1 representation shared by persistence and
     /// structural hashing. Keeping this in one place ensures a node's
     /// storage key commits to precisely the bytes stored under that key.
-    #[allow(clippy::arithmetic_side_effects)] // fixed-size header plus a bounded hash payload
     pub(crate) fn encode_v1_parts(
         datamap: u32,
         nodemap: u32,
@@ -420,7 +419,8 @@ where
             u32::try_from(child_hashes.len()).expect("too many child hashes for v1 encoding");
         // Encode straight into the final buffer; the old body-then-copy path
         // allocated two vectors every time a node was hashed or persisted.
-        let mut buf = Vec::with_capacity(21 + child_hashes.len() * 32);
+        let mut buf =
+            Vec::with_capacity(21_usize.saturating_add(child_hashes.len().saturating_mul(32)));
         buf.extend_from_slice(HAMT_NODE_MAGIC);
         buf.push(HAMT_WIRE_VERSION);
         buf.extend_from_slice(&datamap.to_le_bytes());
