@@ -22,7 +22,7 @@ fn collision_node<K, V>(mut node: &HamtNode<K, V>) -> &HamtNode<K, V> {
 }
 
 fn collision_root(key: &[u8], entries: Vec<(u64, u64)>) -> Arc<HamtNode<u64, u64>> {
-    crate::hamt::build_hamt_with_routing(key, entries, constant_routing)
+    crate::hamt::build_hamt_with_routing(key, entries, |key: &u64| constant_routing(*key))
 }
 
 fn assert_collision_entries(root: &HamtNode<u64, u64>, entries: &[(u64, u64)]) {
@@ -992,8 +992,7 @@ fn test_hamt_remove_propagates_resolver_error() {
 
 /// A routing function that returns one constant hash for every key, so every
 /// entry lands in a single terminal collision bucket after the full depth.
-#[allow(clippy::trivially_copy_pass_by_ref)] // matches the routing-hash signature
-fn constant_routing(_: &u64) -> StructuralHash {
+fn constant_routing(_: u64) -> StructuralHash {
     [0u8; 32]
 }
 
@@ -1083,7 +1082,7 @@ fn test_descend_level_returns_every_key_in_a_collision_bucket() {
     let result: DescendResult<u64, u64> = descend_level_impl(
         key,
         &[(node.structural_hash, &bytes, HAMT_MAX_DEPTH, &[[0_u8; 32]])],
-        constant_routing,
+        |key: &u64| constant_routing(*key),
     )
     .expect("batched descent into a collision bucket");
 
@@ -1113,7 +1112,7 @@ fn test_descend_level_rejects_collision_bucket_on_wrong_ancestor_path() {
         let result: Result<DescendResult<u64, u64>, DescendError> = descend_level_impl(
             key,
             &[(node.structural_hash, &bytes, HAMT_MAX_DEPTH, &[requested])],
-            constant_routing,
+            |key: &u64| constant_routing(*key),
         );
         assert_eq!(
             result,
@@ -1174,7 +1173,7 @@ fn test_hamt_insert_builds_collision_node() {
     let key = b"dummy_server_key";
     let root = collision_root(key, vec![(1_u64, 10_u64)]);
 
-    let mut route = constant_routing;
+    let mut route = |key: &u64| constant_routing(*key);
     let mut resolver = unreachable_resolver();
 
     // Both keys route to the same 256-bit hash, so the insert exhausts the
@@ -1191,7 +1190,7 @@ fn test_hamt_insert_builds_collision_node() {
 fn test_collision_insert_is_order_independent_and_replaces_values() {
     let key = b"dummy_server_key";
     let empty = build_hamt::<u64, u64, _>(key, []);
-    let mut route = constant_routing;
+    let mut route = |key: &u64| constant_routing(*key);
     let mut resolver = unreachable_resolver();
 
     let (root, _) =
@@ -1225,7 +1224,7 @@ fn test_collision_insert_is_order_independent_and_replaces_values() {
 fn test_collision_remove_shrinks_and_collapses_to_a_leaf() {
     let key = b"dummy_server_key";
     let root = collision_root(key, vec![(1_u64, 10_u64), (2_u64, 20_u64), (3_u64, 30_u64)]);
-    let mut route = constant_routing;
+    let mut route = |key: &u64| constant_routing(*key);
     let mut resolver = unreachable_resolver();
 
     let (root, removed) =
@@ -1253,7 +1252,7 @@ fn test_collision_remove_shrinks_and_collapses_to_a_leaf() {
 fn test_collision_remove_of_absent_key_is_a_noop() {
     let key = b"dummy_server_key";
     let root = collision_root(key, vec![(1_u64, 10_u64), (2_u64, 20_u64)]);
-    let mut route = constant_routing;
+    let mut route = |key: &u64| constant_routing(*key);
     let mut resolver = unreachable_resolver();
 
     let (after, removed) =
