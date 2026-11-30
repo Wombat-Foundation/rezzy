@@ -53,6 +53,13 @@ pub enum RootHandleJsonError {
     NotAnObject,
     /// A required field is missing or has the wrong shape.
     InvalidField(&'static str),
+    /// A codec or routing version is well-formed but unsupported.
+    UnsupportedVersion {
+        /// The metadata field containing the unsupported version.
+        field: &'static str,
+        /// The unsupported version byte.
+        version: u8,
+    },
 }
 
 /// A resolved root handle carrying the local structural hash, global state-group identifier,
@@ -61,9 +68,10 @@ pub enum RootHandleJsonError {
 /// # Persistence contract
 ///
 /// `RootHandle` is designed for **JSON persistence only**. Its `[u8; 32]` fields
-/// map naturally to JSON number arrays. External JSON adapters should default
-/// missing version metadata when reading documents written before those fields
-/// were added.
+/// map naturally to JSON number arrays. `codec_version` and `routing_version`
+/// are required when reading; unknown versions are rejected rather than
+/// reinterpreted. Missing `routing_params` defaults to zero for the initial
+/// routing format.
 ///
 /// **Do not use bincode or other positional binary formats** with this struct.
 /// The field layout has changed since initial design (`StructuralHash` widened from
@@ -101,12 +109,13 @@ impl RootHandle {
 
     /// Reads the JSON persistence form.
     ///
-    /// Documents written before version metadata existed omit `codec_version`,
-    /// `routing_version` and `routing_params`; those default to codec 1,
-    /// routing 1 and zero params.
+    /// `codec_version` and `routing_version` are required and must match a
+    /// version this reader supports. Documents written before those fields
+    /// existed are not accepted. Missing `routing_params` default to zero.
     ///
     /// # Errors
-    /// Returns an error if the value is not an object or a field is malformed.
+    /// Returns an error if the value is not an object, a field is missing or
+    /// malformed, or a codec/routing version is unsupported.
     pub fn from_json(value: &rezzy_json::Value) -> Result<Self, RootHandleJsonError> {
         fn byte_array<const N: usize>(
             value: &rezzy_json::Value,
@@ -128,13 +137,21 @@ impl RootHandle {
         fn version(
             value: &rezzy_json::Value,
             name: &'static str,
-            default: u8,
+            supported: u8,
         ) -> Result<u8, RootHandleJsonError> {
-            value.get(name).map_or(Ok(default), |v| {
-                v.as_u64()
-                    .and_then(|v| u8::try_from(v).ok())
-                    .ok_or(RootHandleJsonError::InvalidField(name))
-            })
+            let version = value
+                .get(name)
+                .ok_or(RootHandleJsonError::InvalidField(name))?
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .ok_or(RootHandleJsonError::InvalidField(name))?;
+            if version != supported {
+                return Err(RootHandleJsonError::UnsupportedVersion {
+                    field: name,
+                    version,
+                });
+            }
+            Ok(version)
         }
         if value.as_object().is_none() {
             return Err(RootHandleJsonError::NotAnObject);
@@ -145,8 +162,8 @@ impl RootHandle {
                 .ok_or(RootHandleJsonError::InvalidField(name))
         };
         Ok(Self {
-            codec_version: version(value, "codec_version", 1)?,
-            routing_version: version(value, "routing_version", 1)?,
+            codec_version: version(value, "codec_version", HAMT_CODEC_VERSION)?,
+            routing_version: version(value, "routing_version", HAMT_ROUTING_VERSION)?,
             routing_params: match value.get("routing_params") {
                 Some(v) => byte_array(v, "routing_params")?,
                 None => [0; 4],
@@ -259,18 +276,89 @@ mod tests {
     }
 
     #[test]
-    fn root_handle_legacy_json_defaults_version_metadata() {
+    fn root_handle_json_requires_version_metadata() {
         let legacy = rezzy_json::Value::parse(&std::format!(
             r#"{{"structural_hash":{:?},"state_group_id":{:?}}}"#,
             [1; 32],
             [2; 32]
         ))
         .unwrap();
-        let handle = RootHandle::from_json(&legacy).unwrap();
-        assert_eq!(handle.codec_version, 1);
-        assert_eq!(handle.routing_version, 1);
-        assert_eq!(handle.routing_params, [0; 4]);
-        assert_eq!(handle.structural_hash, [1; 32]);
+        assert!(matches!(
+            RootHandle::from_json(&legacy),
+            Err(RootHandleJsonError::InvalidField("codec_version"))
+        ));
+
+        let mut missing_routing = RootHandle {
+            codec_version: HAMT_CODEC_VERSION,
+            routing_version: HAMT_ROUTING_VERSION,
+            routing_params: [0; 4],
+            structural_hash: [1; 32],
+            state_group_id: [2; 32],
+        }
+        .to_json();
+        missing_routing
+            .as_object_mut()
+            .unwrap()
+            .remove("routing_version");
+        assert!(matches!(
+            RootHandle::from_json(&missing_routing),
+            Err(RootHandleJsonError::InvalidField("routing_version"))
+        ));
+
         assert!(RootHandle::from_json(&rezzy_json::json!([])).is_err());
+    }
+
+    #[test]
+    fn root_handle_json_rejects_unknown_versions() {
+        let mut unknown_codec = RootHandle {
+            codec_version: 1,
+            routing_version: 1,
+            routing_params: [0; 4],
+            structural_hash: [1; 32],
+            state_group_id: [2; 32],
+        }
+        .to_json();
+        unknown_codec["codec_version"] = rezzy_json::Value::from(u64::from(u8::MAX));
+        assert!(matches!(
+            RootHandle::from_json(&unknown_codec),
+            Err(RootHandleJsonError::UnsupportedVersion {
+                field: "codec_version",
+                version: u8::MAX,
+            })
+        ));
+
+        let mut unknown_routing = RootHandle {
+            codec_version: 1,
+            routing_version: 1,
+            routing_params: [0; 4],
+            structural_hash: [1; 32],
+            state_group_id: [2; 32],
+        }
+        .to_json();
+        unknown_routing["routing_version"] = rezzy_json::Value::from(u64::from(u8::MAX));
+        assert!(matches!(
+            RootHandle::from_json(&unknown_routing),
+            Err(RootHandleJsonError::UnsupportedVersion {
+                field: "routing_version",
+                version: u8::MAX,
+            })
+        ));
+    }
+
+    #[test]
+    fn root_handle_json_rejects_negative_versions() {
+        let mut negative = RootHandle {
+            codec_version: HAMT_CODEC_VERSION,
+            routing_version: HAMT_ROUTING_VERSION,
+            routing_params: [0; 4],
+            structural_hash: [1; 32],
+            state_group_id: [2; 32],
+        }
+        .to_json();
+        negative["codec_version"] = rezzy_json::Value::from(-1_i64);
+        assert!(matches!(
+            RootHandle::from_json(&negative),
+            Err(RootHandleJsonError::InvalidField("codec_version"))
+        ));
     }
 }

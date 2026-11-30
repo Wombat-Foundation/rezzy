@@ -33,6 +33,32 @@ experimental V2.2 ([MSC4242]).
 
 > \* Experimental or legacy; not actively supported.
 
+## Input and trust contract
+
+Rezzy resolves the event graphs it is given using the room-version rules it
+implements. Room versions 1 and 2 remain experimental or legacy. Before passing
+events to Rezzy, the caller must verify signatures and content hashes, verify
+event reference hashes where the room version requires them, and apply the
+specification's redaction handling when a content hash fails. For v1/v2, a
+reference hash in a `prev_events` or `auth_events` tuple must be checked against
+the referenced event; the event's own ID is opaque and is not derived from that
+hash.
+
+Rezzy provides room authorization checks through `auth::check_auth`,
+`auth::check_auth_with_context`, and `auth::check_auth_chain`. These checks do
+not run automatically for every state-resolution call. The caller must invoke
+the appropriate authorization checks at event receipt and provide the correct
+auth-event context. Cryptographic/signature and event-hash verification is a
+separate step. `check_auth` calls an `EventVerifier` when one is supplied, but
+the trait's methods default to no-op, so the caller must use an implementation
+that performs the required checks or verify them independently.
+
+Within the supplied graph and any stored state used with it, each event ID must
+identify one event consistently. Rezzy does not detect or resolve event-ID
+collisions. In particular, it does not guarantee that two events with the same
+v1/v2 event ID refer to the same event body. The caller must enforce this input
+contract before resolving or persisting state.
+
 ## Usage
 
 ```rust
