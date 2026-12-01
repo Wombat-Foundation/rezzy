@@ -549,6 +549,7 @@ mod tests {
     use super::*;
     use crate::hamt::{build_hamt_root_handle, NodeRef};
     use crate::incremental::LtHash;
+    use alloc::boxed::Box;
     use alloc::format;
     use alloc::string::{String, ToString};
     use alloc::vec;
@@ -569,20 +570,19 @@ mod tests {
         (records, handle.structural_hash)
     }
 
+    type TestLoader<'a> = Box<dyn FnMut(&StructuralHash) -> Result<Option<Vec<u8>>, ()> + 'a>;
+    type TestReader<'a> = PersistedHamtReader<'a, String, String, (), TestLoader<'a>>;
+
     /// Build a reader over `records` with the given structural key, so tests
     /// do not repeat the same loader closure.
-    #[allow(clippy::type_complexity)]
     fn reader_for<'a>(
         records: &'a BTreeMap<StructuralHash, Vec<u8>>,
         structural_key: &'a [u8],
-    ) -> PersistedHamtReader<
-        'a,
-        String,
-        String,
-        (),
-        impl FnMut(&StructuralHash) -> Result<Option<Vec<u8>>, ()> + 'a,
-    > {
-        PersistedHamtReader::new(structural_key, move |hash| Ok(records.get(hash).cloned()))
+    ) -> TestReader<'a> {
+        PersistedHamtReader::new(
+            structural_key,
+            Box::new(move |hash| Ok(records.get(hash).cloned())),
+        )
     }
 
     fn collect<K: HamtCodec + Clone, V: HamtCodec + Clone>(
@@ -700,6 +700,51 @@ mod tests {
         assert!(matches!(
             error,
             HamtReadError::Decode("batch loader returned the wrong number of nodes")
+        ));
+    }
+
+    #[test]
+    fn get_many_batched_rejects_a_rehashed_leaf_in_the_wrong_slot() {
+        let leaf_key = "misplaced-leaf".to_string();
+        let leaf_hash = super::super::key_path_hash(KEY, &leaf_key);
+        let leaf_slot = super::super::bucket_index(&leaf_hash, 0);
+        let (query_key, query_hash) = (0..10_000)
+            .map(|index| {
+                let key = format!("query-{index}");
+                let hash = super::super::key_path_hash(KEY, &key);
+                (key, hash)
+            })
+            .find(|(_, hash)| super::super::bucket_index(hash, 0) != leaf_slot)
+            .expect("fixture has keys in multiple root slots");
+        let stored_slot = super::super::bucket_index(&query_hash, 0);
+        let datamap = 1_u32 << stored_slot;
+        let leaves = vec![(leaf_key, "value".to_string())];
+        let root_node = Arc::new(HamtNode {
+            datamap,
+            nodemap: 0,
+            structural_hash: HamtNode::compute_structural_hash(KEY, datamap, 0, &leaves, &[]),
+            leaves,
+            children: Vec::new(),
+        });
+        let root = root_node.structural_hash;
+        let mut records = BTreeMap::new();
+        collect(&root_node, &mut records);
+
+        let mut sequential = reader_for(&records, KEY);
+        assert!(matches!(
+            sequential.get_many(root, core::slice::from_ref(&query_key)),
+            Err(HamtReadError::Decode("leaf routed to wrong slot"))
+        ));
+
+        let mut batched = reader_for(&records, KEY);
+        assert!(matches!(
+            batched.get_many_batched(root, core::slice::from_ref(&query_key), |hashes| {
+                Ok(hashes
+                    .iter()
+                    .map(|hash| records.get(hash).cloned())
+                    .collect())
+            }),
+            Err(HamtReadError::Decode("leaf routed to wrong slot"))
         ));
     }
 
