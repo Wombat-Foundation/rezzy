@@ -1773,9 +1773,25 @@ where
     I: IntoIterator<Item = (K, Option<V>)>,
     F: NodeResolver<K, V, E>,
 {
+    let mut mutations = mutations.into_iter();
+    let Some(first) = mutations.next() else {
+        return Ok((prev_root.clone(), Vec::new(), Vec::new()));
+    };
+    let Some(second) = mutations.next() else {
+        // A one-item batch is the per-event case. Avoid the post-hoc diff
+        // traversal entirely: `persist_mutation` already emits the exact set
+        // of created spine nodes while descending.
+        let (new_root, displaced, created) =
+            persist_mutation(prev_root, structural_key, first.0, first.1, resolver)?;
+        return Ok((new_root, vec![displaced], created));
+    };
+
     let mut current_root = prev_root.clone();
     let mut displaced_vec = Vec::new();
-    for (key, opt_val) in mutations {
+    for (key, opt_val) in core::iter::once(first)
+        .chain(core::iter::once(second))
+        .chain(mutations)
+    {
         let (next_root, displaced) = if let Some(val) = opt_val {
             insert(&current_root, structural_key, key, val, resolver)?
         } else {
@@ -1785,6 +1801,393 @@ where
         current_root = next_root;
     }
     finalize_persisted_mutations(prev_root, current_root, displaced_vec, resolver)
+}
+
+#[derive(Clone)]
+struct BatchEntry<K, V> {
+    key: K,
+    /// Net final operation after folding duplicate mutations in stream order.
+    final_op: Option<V>,
+    path_hash: StructuralHash,
+    /// `(original_mutation_index, op_at_step)` in input stream order. Given the
+    /// value in the old tree, step 0 displaces it and step `i` displaces the
+    /// previous step's value.
+    steps: Vec<(usize, Option<V>)>,
+}
+
+impl<K, V: Clone> BatchEntry<K, V> {
+    fn record_displaced(&self, initial_old: Option<V>, displaced: &mut [Option<V>]) {
+        let mut current = initial_old;
+        for (index, op) in &self.steps {
+            displaced[*index] = current.take();
+            current.clone_from(op);
+        }
+    }
+}
+
+enum MergeOutcome<K, V> {
+    Empty,
+    Leaf(K, V),
+    Node(NodePtr<K, V>),
+    /// The batch hit a shape the conservative builder does not handle (a
+    /// terminal collision bucket or a distinct-key 256-bit route-hash
+    /// collision). The caller replays through the sequential reference path.
+    Fallback,
+}
+
+fn collect_subtree_nodes<K, V>(node: &NodePtr<K, V>, created: &mut Vec<(StructuralHash, Vec<u8>)>)
+where
+    K: HamtKey,
+    V: HamtValue,
+{
+    created.push((
+        node.structural_hash,
+        PersistedInternalNode::from(node.as_ref()).encode_v1(),
+    ));
+    for child in &node.children {
+        if let NodeRef::Resolved(child) = child {
+            collect_subtree_nodes(child, created);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn merge_batch_node<K, V, F, E>(
+    node: &NodePtr<K, V>,
+    structural_key: &[u8],
+    entries: &mut [BatchEntry<K, V>],
+    depth: usize,
+    is_root: bool,
+    displaced: &mut [Option<V>],
+    resolver: &mut F,
+    created: &mut Vec<(StructuralHash, Vec<u8>)>,
+    touched_old: &mut crate::HashSet<StructuralHash>,
+) -> Result<MergeOutcome<K, V>, HamtMutateError<E>>
+where
+    K: HamtKey,
+    V: HamtValue,
+    F: NodeResolver<K, V, E>,
+{
+    let created_mark = created.len();
+    delta::check_node_depth(node, depth)?;
+    if node.is_collision() || depth >= HAMT_MAX_DEPTH {
+        return Ok(MergeOutcome::Fallback);
+    }
+    touched_old.insert(node.structural_hash);
+
+    // In-place partition by the 5-bit slot at this depth. Sorting the slice
+    // avoids the outer 32-Vec bucket array; only slots that are present in the
+    // old node or the batch are visited.
+    entries.sort_unstable_by_key(|entry| bucket_index(&entry.path_hash, depth));
+    let mut batch_mask = 0u32;
+    for entry in entries.iter() {
+        batch_mask |= 1u32 << bucket_index(&entry.path_hash, depth);
+    }
+
+    let mut datamap = 0u32;
+    let mut nodemap = 0u32;
+    let mut leaves = Vec::new();
+    let mut children = Vec::new();
+    let mut cursor = 0usize;
+    let mut active_slots = node.datamap | node.nodemap | batch_mask;
+
+    while active_slots != 0 {
+        let slot =
+            usize::try_from(active_slots.trailing_zeros()).expect("5-bit slot fits in usize");
+        let bit = 1u32 << slot;
+        active_slots &= !bit;
+
+        let start = cursor;
+        while cursor < entries.len() && bucket_index(&entries[cursor].path_hash, depth) == slot {
+            cursor = cursor.saturating_add(1);
+        }
+        let batch = &mut entries[start..cursor];
+
+        if (node.datamap & bit) != 0 {
+            let idx = map_index(node.datamap, slot);
+            let (leaf_key, leaf_value) = node.leaves[idx].clone();
+            if batch.is_empty() {
+                datamap |= bit;
+                leaves.push((leaf_key, leaf_value));
+                continue;
+            }
+            let leaf_hash = key_path_hash(structural_key, &leaf_key);
+            let mut surviving_leaf = Some(leaf_value.clone());
+            let mut inserted_siblings = Vec::new();
+
+            for entry in batch.iter() {
+                if entry.key == leaf_key {
+                    entry.record_displaced(Some(leaf_value.clone()), displaced);
+                    surviving_leaf.clone_from(&entry.final_op);
+                } else {
+                    entry.record_displaced(None, displaced);
+                    if entry.path_hash == leaf_hash {
+                        // Never build a terminal collision bucket on the fast path.
+                        created.truncate(created_mark);
+                        return Ok(MergeOutcome::Fallback);
+                    }
+                    if let Some(value) = &entry.final_op {
+                        inserted_siblings.push(BuildEntry {
+                            key: entry.key.clone(),
+                            value: value.clone(),
+                            path_hash: entry.path_hash,
+                        });
+                    }
+                }
+            }
+
+            match (surviving_leaf, inserted_siblings.len()) {
+                (None, 0) => {}
+                (Some(value), 0) => {
+                    datamap |= bit;
+                    leaves.push((leaf_key, value));
+                }
+                (None, 1) => {
+                    let only = inserted_siblings.pop().expect("checked len == 1");
+                    datamap |= bit;
+                    leaves.push((only.key, only.value));
+                }
+                (maybe_leaf, _) => {
+                    if let Some(value) = maybe_leaf {
+                        inserted_siblings.push(BuildEntry {
+                            path_hash: leaf_hash,
+                            key: leaf_key,
+                            value,
+                        });
+                    }
+                    let child =
+                        build_node(structural_key, inserted_siblings, depth.saturating_add(1));
+                    collect_subtree_nodes(&child, created);
+                    nodemap |= bit;
+                    children.push(NodeRef::Resolved(child));
+                }
+            }
+            continue;
+        }
+
+        if (node.nodemap & bit) != 0 {
+            let idx = map_index(node.nodemap, slot);
+            let child_ref = node.children[idx].clone();
+            if batch.is_empty() {
+                nodemap |= bit;
+                children.push(child_ref);
+                continue;
+            }
+            let old_hash = child_ref.structural_hash();
+            let child = resolve_child_ref(&child_ref, resolver)?;
+            let outcome = merge_batch_node(
+                &child,
+                structural_key,
+                batch,
+                depth.saturating_add(1),
+                false,
+                displaced,
+                resolver,
+                created,
+                touched_old,
+            )?;
+            match outcome {
+                MergeOutcome::Fallback => {
+                    created.truncate(created_mark);
+                    return Ok(MergeOutcome::Fallback);
+                }
+                MergeOutcome::Empty => {}
+                MergeOutcome::Leaf(key, value) => {
+                    datamap |= bit;
+                    leaves.push((key, value));
+                }
+                MergeOutcome::Node(new_child) => {
+                    nodemap |= bit;
+                    if new_child.structural_hash == old_hash {
+                        children.push(child_ref);
+                    } else {
+                        children.push(NodeRef::Resolved(new_child));
+                    }
+                }
+            }
+            continue;
+        }
+
+        if batch.is_empty() {
+            continue;
+        }
+        let mut inserts = Vec::new();
+        for entry in batch.iter() {
+            entry.record_displaced(None, displaced);
+            if let Some(value) = &entry.final_op {
+                inserts.push(BuildEntry {
+                    key: entry.key.clone(),
+                    value: value.clone(),
+                    path_hash: entry.path_hash,
+                });
+            }
+        }
+        if inserts.is_empty() {
+            continue;
+        }
+        if inserts.len() == 1 {
+            let only = inserts.pop().expect("checked len == 1");
+            datamap |= bit;
+            leaves.push((only.key, only.value));
+        } else {
+            let child = build_node(structural_key, inserts, depth.saturating_add(1));
+            collect_subtree_nodes(&child, created);
+            nodemap |= bit;
+            children.push(NodeRef::Resolved(child));
+        }
+    }
+
+    if leaves.is_empty() && children.is_empty() {
+        created.truncate(created_mark);
+        return Ok(MergeOutcome::Empty);
+    }
+    if !is_root && nodemap == 0 && leaves.len() == 1 {
+        created.truncate(created_mark);
+        let (key, value) = leaves.pop().expect("checked len == 1");
+        return Ok(MergeOutcome::Leaf(key, value));
+    }
+
+    let new_node = rebuild_node(structural_key, datamap, nodemap, leaves, children);
+    if new_node.structural_hash == node.structural_hash {
+        created.truncate(created_mark);
+        return Ok(MergeOutcome::Node(node.clone()));
+    }
+    created.push((
+        new_node.structural_hash,
+        PersistedInternalNode::from(new_node.as_ref()).encode_v1(),
+    ));
+    Ok(MergeOutcome::Node(new_node))
+}
+
+/// Persists a batch of mutations through a single top-down merge.
+///
+/// Duplicate keys are folded in input stream order, preserving each
+/// intermediate `displaced` value, and both insertions and removals (`None`)
+/// are handled in one descent, including CHAMP leaf/branch contraction. The
+/// fast path falls back to [`persist_mutations`] only for a distinct-key
+/// 256-bit route-hash collision, a terminal collision bucket, or a malformed
+/// tree. The fallback is the reference implementation; callers that need the
+/// current sequential semantics keep using [`persist_mutations`] directly.
+///
+/// The returned `created` list is deduplicated by structural hash, excludes
+/// nodes already touched in `prev_root`, and covers the rebuilt nodes
+/// relative to `prev_root`.
+///
+/// # Errors
+/// Returns [`HamtMutateError`] if `resolver` fails or the tree is malformed.
+#[allow(clippy::too_many_lines)]
+pub fn persist_mutations_batch<K, V, I, F, E>(
+    prev_root: &NodePtr<K, V>,
+    structural_key: &[u8],
+    mutations: I,
+    resolver: &mut F,
+) -> PersistMutationsResult<K, V, E>
+where
+    K: HamtKey,
+    V: HamtValue,
+    I: IntoIterator<Item = (K, Option<V>)>,
+    F: NodeResolver<K, V, E>,
+{
+    let mutations = mutations.into_iter().collect::<Vec<_>>();
+    if mutations.len() <= 1 {
+        return persist_mutations(prev_root, structural_key, mutations, resolver);
+    }
+
+    let hashes = mutations
+        .iter()
+        .map(|(key, _)| key_path_hash(structural_key, key))
+        .collect::<Vec<_>>();
+    let mut order = (0..mutations.len()).collect::<Vec<_>>();
+    // Stable sort keeps duplicate mutations for the same key in stream order.
+    order.sort_by(|left, right| hashes[*left].cmp(&hashes[*right]));
+
+    let mut entries = Vec::with_capacity(mutations.len());
+    let mut cursor = 0usize;
+    while cursor < order.len() {
+        let first_index = order[cursor];
+        let path_hash = hashes[first_index];
+        let key = mutations[first_index].0.clone();
+        let mut steps = vec![(first_index, mutations[first_index].1.clone())];
+        let mut final_op = mutations[first_index].1.clone();
+        cursor = cursor.saturating_add(1);
+
+        while cursor < order.len() && hashes[order[cursor]] == path_hash {
+            let next_index = order[cursor];
+            if mutations[next_index].0 != key {
+                // Distinct keys share a full 256-bit route hash.
+                return persist_mutations(prev_root, structural_key, mutations, resolver);
+            }
+            final_op.clone_from(&mutations[next_index].1);
+            steps.push((next_index, final_op.clone()));
+            cursor = cursor.saturating_add(1);
+        }
+        entries.push(BatchEntry {
+            key,
+            final_op,
+            path_hash,
+            steps,
+        });
+    }
+
+    // `displaced` is filled during the same descent that rebuilds the tree.
+    // A pre-pass lookup would walk every path twice and, on a cold backend,
+    // resolve lazy children twice.
+    let mut displaced = vec![None; mutations.len()];
+    let mut created = Vec::new();
+    let mut touched_old = crate::HashSet::new();
+    let outcome = merge_batch_node(
+        prev_root,
+        structural_key,
+        &mut entries,
+        0,
+        true,
+        &mut displaced,
+        resolver,
+        &mut created,
+        &mut touched_old,
+    )?;
+    match outcome {
+        MergeOutcome::Fallback => {
+            created.clear();
+            persist_mutations(prev_root, structural_key, mutations, resolver)
+        }
+        MergeOutcome::Empty => {
+            let empty_root = build_node(structural_key, Vec::new(), 0);
+            let mut out = Vec::new();
+            if empty_root.structural_hash != prev_root.structural_hash {
+                out.push((
+                    empty_root.structural_hash,
+                    PersistedInternalNode::from(empty_root.as_ref()).encode_v1(),
+                ));
+            }
+            out.retain(|(hash, _)| !touched_old.contains(hash));
+            Ok((empty_root, displaced, out))
+        }
+        MergeOutcome::Leaf(key, value) => {
+            let path_hash = key_path_hash(structural_key, &key);
+            let node = build_node(
+                structural_key,
+                vec![BuildEntry {
+                    key,
+                    value,
+                    path_hash,
+                }],
+                0,
+            );
+            let mut created = Vec::new();
+            collect_subtree_nodes(&node, &mut created);
+            created.retain(|(hash, _)| !touched_old.contains(hash));
+            Ok((node, displaced, created))
+        }
+        MergeOutcome::Node(root) => {
+            if root.structural_hash == prev_root.structural_hash {
+                created.clear();
+            }
+            let mut seen = crate::HashSet::new();
+            created.retain(|(hash, _)| !touched_old.contains(hash) && seen.insert(*hash));
+            Ok((root, displaced, created))
+        }
+    }
 }
 
 /// Persists a sequence of mutations where EVERY intermediate step publishes a distinct root.

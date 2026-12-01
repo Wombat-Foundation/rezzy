@@ -114,6 +114,12 @@ const BENCHMARKS: &[BenchmarkEntry] = &[
     },
     BenchmarkEntry {
         domain: "db",
+        name: "state_layout",
+        description: "HAMT vs page CoW B+tree vs bounded delta overlay on Synapse-shaped state",
+        run_fn: db::state_layout::run,
+    },
+    BenchmarkEntry {
+        domain: "db",
         name: "hamt_delta",
         description: "HAMT delta resolution: in-memory vs cold reads by cached layer depth",
         run_fn: db::hamt_delta::run,

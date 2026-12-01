@@ -1744,6 +1744,369 @@ fn test_persist_mutations_insert_and_remove() {
 }
 
 #[test]
+fn test_persist_mutations_single_item_matches_single_mutation() {
+    let structural_key = b"persist_mutations_single_fast_path";
+    let root = build_hamt(structural_key, [(1_u64, 10_u64), (2_u64, 20_u64)]);
+    let mut resolver = unreachable_resolver();
+
+    let (batch_root, batch_displaced, batch_created) = persist_mutations(
+        &root,
+        structural_key,
+        vec![(1_u64, Some(11_u64))],
+        &mut resolver,
+    )
+    .expect("single-item batch should succeed");
+    let (single_root, single_displaced, single_created) =
+        persist_mutation(&root, structural_key, 1_u64, Some(11_u64), &mut resolver)
+            .expect("single mutation should succeed");
+
+    assert_eq!(batch_root.structural_hash, single_root.structural_hash);
+    assert_eq!(batch_displaced, vec![single_displaced]);
+    assert_eq!(batch_created, single_created);
+}
+
+fn created_map(
+    created: Vec<(StructuralHash, Vec<u8>)>,
+) -> std::collections::BTreeMap<StructuralHash, Vec<u8>> {
+    let mut map = std::collections::BTreeMap::new();
+    for (hash, bytes) in created {
+        assert!(
+            map.insert(hash, bytes).is_none(),
+            "created must not emit the same node twice"
+        );
+    }
+    map
+}
+
+#[test]
+fn test_persist_mutations_batch_matches_sequential_reference() {
+    let structural_key = b"persist_batch_equivalence";
+    let base: Vec<(u64, u64)> = (0_u64..200)
+        .map(|key| (key, key.wrapping_mul(10)))
+        .collect();
+    let root = build_hamt(structural_key, base.clone());
+    let mutations: Vec<(u64, Option<u64>)> = (100_u64..320)
+        .map(|key| (key, Some(key.wrapping_mul(37))))
+        .collect();
+
+    let mut batch_resolver = unreachable_resolver();
+    let (batch_root, batch_displaced, batch_created) = persist_mutations_batch(
+        &root,
+        structural_key,
+        mutations.clone(),
+        &mut batch_resolver,
+    )
+    .expect("batch merge");
+    let mut sequential_resolver = unreachable_resolver();
+    let (sequential_root, sequential_displaced, sequential_created) = persist_mutations(
+        &root,
+        structural_key,
+        mutations.clone(),
+        &mut sequential_resolver,
+    )
+    .expect("sequential reference");
+
+    assert_eq!(batch_root.structural_hash, sequential_root.structural_hash);
+    for (index, (batch, sequential)) in batch_displaced
+        .iter()
+        .zip(&sequential_displaced)
+        .enumerate()
+    {
+        assert_eq!(
+            batch, sequential,
+            "displaced mismatch at {index} for key {}",
+            mutations[index].0
+        );
+    }
+    assert_eq!(
+        created_map(batch_created),
+        created_map(sequential_created),
+        "batch created set must match the sequential diff"
+    );
+
+    let mut rebuilt = base
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>();
+    for (key, value) in mutations {
+        rebuilt.insert(key, value.expect("insert-only fixture"));
+    }
+    let canonical = build_hamt(structural_key, rebuilt);
+    assert_eq!(
+        batch_root.structural_hash, canonical.structural_hash,
+        "batch root must match a from-scratch build"
+    );
+}
+
+fn assert_same_structure(left: &HamtNode<u64, u64>, right: &HamtNode<u64, u64>, depth: usize) {
+    assert_eq!(left.datamap, right.datamap, "datamap at depth {depth}");
+    assert_eq!(left.nodemap, right.nodemap, "nodemap at depth {depth}");
+    assert_eq!(left.leaves, right.leaves, "ordered leaves at depth {depth}");
+    assert_eq!(
+        left.children.len(),
+        right.children.len(),
+        "child count at depth {depth}"
+    );
+    for (left_child, right_child) in left.children.iter().zip(&right.children) {
+        let (NodeRef::Resolved(left_child), NodeRef::Resolved(right_child)) =
+            (left_child, right_child)
+        else {
+            panic!("structure comparison requires resolved children at depth {depth}");
+        };
+        assert_same_structure(left_child, right_child, depth.saturating_add(1));
+    }
+}
+
+#[test]
+fn test_persist_mutations_batch_randomized_equivalence() {
+    let structural_key = b"persist_batch_randomized";
+    for seed in 0_u64..250 {
+        let mut state = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+
+        let base_len = usize::try_from(next() % 64).expect("modulo 64 fits in usize");
+        let base = (0..base_len)
+            .map(|key| {
+                let key = u64::try_from(key).expect("base length fits in u64");
+                (key, key.wrapping_mul(3))
+            })
+            .collect::<Vec<_>>();
+        let root = build_hamt(structural_key, base.clone());
+
+        // Draw with replacement from a compact key universe, mixing inserts,
+        // overwrites, duplicate-key chains, no-ops, and removals (`None`).
+        let universe = u64::try_from(base_len)
+            .expect("base length fits in u64")
+            .saturating_add(24)
+            .max(4);
+        let count = 1 + usize::try_from(next() % 48).expect("modulo 48 fits in usize");
+        let mutations = (0..count)
+            .map(|_| {
+                let key = next() % universe;
+                let op = match next() % 4 {
+                    0 => None,
+                    1 => Some(key.wrapping_mul(3)),
+                    _ => Some(next()),
+                };
+                (key, op)
+            })
+            .collect::<Vec<_>>();
+
+        let mut batch_resolver = unreachable_resolver();
+        let (batch_root, batch_displaced, batch_created) = persist_mutations_batch(
+            &root,
+            structural_key,
+            mutations.clone(),
+            &mut batch_resolver,
+        )
+        .expect("randomized batch");
+        let mut sequential_resolver = unreachable_resolver();
+        let (sequential_root, sequential_displaced, sequential_created) = persist_mutations(
+            &root,
+            structural_key,
+            mutations.clone(),
+            &mut sequential_resolver,
+        )
+        .expect("randomized sequential reference");
+
+        assert_eq!(
+            batch_root.structural_hash, sequential_root.structural_hash,
+            "root mismatch at seed {seed}"
+        );
+        assert_eq!(batch_displaced, sequential_displaced, "seed {seed}");
+        assert_eq!(
+            created_map(batch_created.clone()),
+            created_map(sequential_created),
+            "created mismatch at seed {seed}"
+        );
+
+        let mut logical = base
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for (key, value) in &mutations {
+            if let Some(value) = value {
+                logical.insert(*key, *value);
+            } else {
+                logical.remove(key);
+            }
+        }
+        let canonical = build_hamt(structural_key, logical);
+        assert_same_structure(&batch_root, &canonical, 0);
+
+        let mut hash_resolver = unreachable_resolver();
+        let old_hashes = reachable_node_hashes(&root, &mut hash_resolver)
+            .expect("old reachability")
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let new_hashes = reachable_node_hashes(&batch_root, &mut hash_resolver)
+            .expect("new reachability")
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected_new = new_hashes
+            .difference(&old_hashes)
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut created_hashes = std::collections::BTreeSet::new();
+        for (hash, bytes) in batch_created {
+            assert!(
+                created_hashes.insert(hash),
+                "duplicate created hash at seed {seed}"
+            );
+            PersistedInternalNode::<u64, u64>::decode_v1_verified(&bytes, structural_key, hash)
+                .expect("created payload must verify under its structural hash");
+        }
+        assert_eq!(
+            created_hashes, expected_new,
+            "created coverage mismatch at seed {seed}"
+        );
+    }
+}
+
+#[test]
+fn test_persist_mutations_batch_noop_batch_reuses_root() {
+    let structural_key = b"persist_batch_noop";
+    let root = build_hamt(structural_key, [(1_u64, 10_u64), (2_u64, 20_u64)]);
+    let mutations = vec![(1_u64, Some(10_u64)), (2_u64, Some(20_u64))];
+    let mut resolver = unreachable_resolver();
+    let (new_root, displaced, created) =
+        persist_mutations_batch(&root, structural_key, mutations, &mut resolver)
+            .expect("no-op batch");
+    assert_eq!(new_root.structural_hash, root.structural_hash);
+    assert_eq!(displaced, vec![Some(10), Some(20)]);
+    assert!(created.is_empty());
+}
+
+#[test]
+fn test_persist_mutations_batch_duplicates_and_removals_native() {
+    let structural_key = b"persist_batch_duplicates_and_removals";
+    let root = build_hamt(
+        structural_key,
+        [(1_u64, 10_u64), (2_u64, 20_u64), (3_u64, 30_u64)],
+    );
+
+    // Insert -> overwrite -> delete -> re-insert on existing and absent keys.
+    let duplicate_batch = vec![
+        (1_u64, Some(11_u64)),
+        (1_u64, None),
+        (1_u64, Some(12_u64)),
+        (9_u64, Some(90_u64)),
+        (9_u64, None),
+        (2_u64, None),
+    ];
+    let mut batch_resolver = unreachable_resolver();
+    let batch = persist_mutations_batch(
+        &root,
+        structural_key,
+        duplicate_batch.clone(),
+        &mut batch_resolver,
+    )
+    .expect("duplicate batch merge");
+    let mut sequential_resolver = unreachable_resolver();
+    let sequential = persist_mutations(
+        &root,
+        structural_key,
+        duplicate_batch,
+        &mut sequential_resolver,
+    )
+    .expect("sequential duplicate reference");
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+
+    let empty_all = vec![(1_u64, None), (2_u64, None), (3_u64, None), (99_u64, None)];
+    let mut batch_resolver = unreachable_resolver();
+    let batch = persist_mutations_batch(
+        &root,
+        structural_key,
+        empty_all.clone(),
+        &mut batch_resolver,
+    )
+    .expect("empty-all batch");
+    let mut sequential_resolver = unreachable_resolver();
+    let sequential = persist_mutations(&root, structural_key, empty_all, &mut sequential_resolver)
+        .expect("empty-all sequential reference");
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+
+    let removal_batch = vec![(1_u64, None), (4_u64, Some(40_u64))];
+    let mut batch_resolver = unreachable_resolver();
+    let batch = persist_mutations_batch(
+        &root,
+        structural_key,
+        removal_batch.clone(),
+        &mut batch_resolver,
+    )
+    .expect("removal batch");
+    let mut sequential_resolver = unreachable_resolver();
+    let sequential = persist_mutations(
+        &root,
+        structural_key,
+        removal_batch,
+        &mut sequential_resolver,
+    )
+    .expect("sequential removal reference");
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+}
+
+#[test]
+fn test_persist_mutations_batch_handles_partial_collision_path() {
+    let key = COLLISION_FIXTURE_KEY;
+    let (first, second) = COLLISION_FIXTURE_PAIR;
+    let root = build_hamt(key, [(first, 10_u64), (second, 20_u64)]);
+    let mutations = vec![
+        (first, Some(11_u64)),
+        (second, Some(21_u64)),
+        (3_u64, Some(30_u64)),
+    ];
+
+    let mut batch_resolver = unreachable_resolver();
+    let batch = persist_mutations_batch(&root, key, mutations.clone(), &mut batch_resolver)
+        .expect("collision-path batch");
+    let mut sequential_resolver = unreachable_resolver();
+    let sequential = persist_mutations(&root, key, mutations, &mut sequential_resolver)
+        .expect("sequential collision reference");
+
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+}
+
+#[test]
+fn test_persist_mutations_batch_resolves_lazy_child() {
+    let key = b"dummy_server_key";
+    let query = find_key_with_path_slots(key, 3, 7);
+    let sibling = find_key_with_path_slots(key, 3, 8);
+    let LazyLeafChild { root, child } = lazy_leaf_child(
+        key,
+        3,
+        (1_u32 << 7) | (1_u32 << 8),
+        vec![(query, 42_u64), (sibling, 43_u64)],
+    );
+    let new_key = find_key_with_path_slots(key, 2, 1);
+    let mutations = vec![(query, Some(99_u64)), (new_key, Some(7_u64))];
+
+    let calls = core::cell::Cell::new(0);
+    let mut resolver = single_child_resolver(&child, &calls);
+    let batch =
+        persist_mutations_batch(&root, key, mutations.clone(), &mut resolver).expect("lazy batch");
+    assert!(calls.get() >= 1, "lazy child must be resolved");
+
+    let mut reference_resolver = single_child_resolver(&child, &calls);
+    let sequential = persist_mutations(&root, key, mutations, &mut reference_resolver)
+        .expect("lazy sequential reference");
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+}
+
+#[test]
 fn test_persist_mutations_noop_and_remove_existing() {
     let structural_key = b"persist_mutations_noop";
     let root = build_hamt(structural_key, [(1_u64, 10_u64), (2_u64, 20_u64)]);

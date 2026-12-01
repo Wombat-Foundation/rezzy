@@ -10,3 +10,4 @@ pub mod state_backend;
 pub mod state_backend_fast;
 pub mod state_groups;
 pub mod state_key_repr;
+pub mod state_layout;
