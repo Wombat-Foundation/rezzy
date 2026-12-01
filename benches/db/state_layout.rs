@@ -738,7 +738,7 @@ enum OverlayMode {
 /// B+tree result suggests but does not measure: small deltas append a row;
 /// every `threshold` unique keys are folded into a new CHAMP root with the
 /// existing `persist_mutations_batch` path.
-struct HamOverlay {
+struct HamtOverlay {
     base: Arc<HamtNode<Key, Value>>,
     delta: OrdMap<Key, Value>,
     threshold: usize,
@@ -749,7 +749,7 @@ struct HamOverlay {
     compactions: u64,
 }
 
-impl HamOverlay {
+impl HamtOverlay {
     fn new(base: Arc<HamtNode<Key, Value>>, threshold: usize) -> Self {
         Self::with_mode(base, threshold, OverlayMode::Linear)
     }
@@ -1111,37 +1111,37 @@ fn bench_stream(
     let snapshot_meta = steps as u64 * SNAPSHOT_META_BYTES;
     let overlay_bytes = store_overlay.bytes_written + overlay.row_bytes + snapshot_meta;
 
-    let mut ham_overlay = HamOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
-    let ham_overlay_start = Instant::now();
+    let mut hamt_overlay = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
+    let hamt_overlay_start = Instant::now();
     for mutation in &mutations {
-        ham_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
+        hamt_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
     }
-    let ham_overlay_elapsed = ham_overlay_start.elapsed();
+    let hamt_overlay_elapsed = hamt_overlay_start.elapsed();
 
-    let mut ham_self = HamOverlay::with_mode(
+    let mut hamt_self = HamtOverlay::with_mode(
         Arc::clone(hamt_base),
         OVERLAY_THRESHOLD,
         OverlayMode::SelfContained,
     );
-    let ham_self_start = Instant::now();
+    let hamt_self_start = Instant::now();
     for mutation in &mutations {
-        ham_self.insert(mutation.canonical.clone(), mutation.value.clone());
+        hamt_self.insert(mutation.canonical.clone(), mutation.value.clone());
     }
-    let ham_self_elapsed = ham_self_start.elapsed();
+    let hamt_self_elapsed = hamt_self_start.elapsed();
 
-    let mut ham_fork = HamOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
-    let ham_fork_start = Instant::now();
+    let mut hamt_fork = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
+    let hamt_fork_start = Instant::now();
     for (step, mutation) in mutations.iter().enumerate() {
         // Periodic branch: the new state group descends from a snapshots-old
         // tip, which forces the linear log to compact before extending.
         let parent = if step > 0 && step.is_multiple_of(32) {
-            ham_fork.seq().saturating_sub(8)
+            hamt_fork.seq().saturating_sub(8)
         } else {
-            ham_fork.seq()
+            hamt_fork.seq()
         };
-        ham_fork.insert_at(mutation.canonical.clone(), mutation.value.clone(), parent);
+        hamt_fork.insert_at(mutation.canonical.clone(), mutation.value.clone(), parent);
     }
-    let ham_fork_elapsed = ham_fork_start.elapsed();
+    let hamt_fork_elapsed = hamt_fork_start.elapsed();
 
     println!("  stream of {steps} events, shape={shape:?}: write cost (publish every event):");
     report_write("hamt", hamt_bytes, steps, hamt_elapsed.as_nanos());
@@ -1165,35 +1165,35 @@ fn bench_stream(
     );
     report_write(
         &format!("hamt + delta/{OVERLAY_THRESHOLD}"),
-        ham_overlay.bytes_written() + snapshot_meta,
+        hamt_overlay.bytes_written() + snapshot_meta,
         steps,
-        ham_overlay_elapsed.as_nanos(),
+        hamt_overlay_elapsed.as_nanos(),
     );
     report_write(
         &format!("hamt + delta/{OVERLAY_THRESHOLD} (self-contained)"),
-        ham_self.bytes_written() + snapshot_meta,
+        hamt_self.bytes_written() + snapshot_meta,
         steps,
-        ham_self_elapsed.as_nanos(),
+        hamt_self_elapsed.as_nanos(),
     );
     report_write(
         &format!("hamt + delta/{OVERLAY_THRESHOLD} (branch every 32)"),
-        ham_fork.bytes_written() + snapshot_meta,
+        hamt_fork.bytes_written() + snapshot_meta,
         steps,
-        ham_fork_elapsed.as_nanos(),
+        hamt_fork_elapsed.as_nanos(),
     );
     println!(
         "    overlay writes include {SNAPSHOT_META_BYTES} B/snapshot for (state_group_id, base_root, seq)"
     );
     println!(
         "    hamt + delta with a {FORK_OVERLAY_BYTES} B CoW overlay per snapshot: {:.1} B/op",
-        (ham_overlay.bytes_written() + steps as u64 * FORK_OVERLAY_BYTES) as f64 / steps as f64
+        (hamt_overlay.bytes_written() + steps as u64 * FORK_OVERLAY_BYTES) as f64 / steps as f64
     );
     println!(
         "    overlay compactions: btree {}, hamt {} ({} / {} rows pending at tip)",
         overlay.compactions,
-        ham_overlay.compactions,
+        hamt_overlay.compactions,
         overlay.delta.len(),
-        ham_overlay.delta.len()
+        hamt_overlay.delta.len()
     );
 
     // Lookup keys: half untouched by the stream, half from the last 64
@@ -1275,22 +1275,22 @@ fn bench_stream(
     }
     let overlay_read_elapsed = overlay_read_start.elapsed();
 
-    let ham_overlay_records = hamt_records(&ham_overlay.base);
-    let mut ham_overlay_hits = ReadStats::default();
-    let mut ham_overlay_hit_count = 0usize;
-    let mut ham_overlay_misses = ReadStats::default();
-    let mut ham_overlay_miss_count = 0usize;
+    let hamt_overlay_records = hamt_records(&hamt_overlay.base);
+    let mut hamt_overlay_hits = ReadStats::default();
+    let mut hamt_overlay_hit_count = 0usize;
+    let mut hamt_overlay_misses = ReadStats::default();
+    let mut hamt_overlay_miss_count = 0usize;
     for entry in &queries {
-        let hit = ham_overlay.delta.contains_key(&entry.canonical);
+        let hit = hamt_overlay.delta.contains_key(&entry.canonical);
         let mut stats = ReadStats::default();
-        let value = ham_overlay.lookup(&ham_overlay_records, &entry.canonical, &mut stats);
+        let value = hamt_overlay.lookup(&hamt_overlay_records, &entry.canonical, &mut stats);
         assert!(value.is_some(), "HAMT overlay lookup must find key");
         if hit {
-            ham_overlay_hits.add(stats);
-            ham_overlay_hit_count += 1;
+            hamt_overlay_hits.add(stats);
+            hamt_overlay_hit_count += 1;
         } else {
-            ham_overlay_misses.add(stats);
-            ham_overlay_miss_count += 1;
+            hamt_overlay_misses.add(stats);
+            hamt_overlay_miss_count += 1;
         }
     }
 
@@ -1312,18 +1312,18 @@ fn bench_stream(
             overlay_miss_count,
         );
     }
-    if ham_overlay_hit_count > 0 {
+    if hamt_overlay_hit_count > 0 {
         report_read(
-            &format!("hamt + delta (hit {ham_overlay_hit_count})"),
-            ham_overlay_hits,
-            ham_overlay_hit_count,
+            &format!("hamt + delta (hit {hamt_overlay_hit_count})"),
+            hamt_overlay_hits,
+            hamt_overlay_hit_count,
         );
     }
-    if ham_overlay_miss_count > 0 {
+    if hamt_overlay_miss_count > 0 {
         report_read(
-            &format!("hamt + delta (miss {ham_overlay_miss_count})"),
-            ham_overlay_misses,
-            ham_overlay_miss_count,
+            &format!("hamt + delta (miss {hamt_overlay_miss_count})"),
+            hamt_overlay_misses,
+            hamt_overlay_miss_count,
         );
     }
     println!(
@@ -1409,23 +1409,23 @@ fn bench_batch(
     let snapshot_meta = SNAPSHOT_META_BYTES;
     let overlay_bytes = store_overlay.bytes_written + overlay.row_bytes + snapshot_meta;
 
-    let mut ham_overlay = HamOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
-    let ham_overlay_start = Instant::now();
+    let mut hamt_overlay = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
+    let hamt_overlay_start = Instant::now();
     for mutation in &mutations {
-        ham_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
+        hamt_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
     }
-    let ham_overlay_elapsed = ham_overlay_start.elapsed();
+    let hamt_overlay_elapsed = hamt_overlay_start.elapsed();
 
-    let mut ham_self = HamOverlay::with_mode(
+    let mut hamt_self = HamtOverlay::with_mode(
         Arc::clone(hamt_base),
         OVERLAY_THRESHOLD,
         OverlayMode::SelfContained,
     );
-    let ham_self_start = Instant::now();
+    let hamt_self_start = Instant::now();
     for mutation in &mutations {
-        ham_self.insert(mutation.canonical.clone(), mutation.value.clone());
+        hamt_self.insert(mutation.canonical.clone(), mutation.value.clone());
     }
-    let ham_self_elapsed = ham_self_start.elapsed();
+    let hamt_self_elapsed = hamt_self_start.elapsed();
 
     println!("  batch delta={delta}, shape={shape:?}: write cost (publish once):");
     report_write("hamt", hamt_bytes, delta, hamt_elapsed.as_nanos());
@@ -1449,19 +1449,19 @@ fn bench_batch(
     );
     report_write(
         &format!("hamt + delta/{OVERLAY_THRESHOLD}"),
-        ham_overlay.bytes_written() + snapshot_meta,
+        hamt_overlay.bytes_written() + snapshot_meta,
         delta,
-        ham_overlay_elapsed.as_nanos(),
+        hamt_overlay_elapsed.as_nanos(),
     );
     report_write(
         &format!("hamt + delta/{OVERLAY_THRESHOLD} (self-contained)"),
-        ham_self.bytes_written() + snapshot_meta,
+        hamt_self.bytes_written() + snapshot_meta,
         delta,
-        ham_self_elapsed.as_nanos(),
+        hamt_self_elapsed.as_nanos(),
     );
     black_box(hamt_root);
-    black_box(ham_overlay.base);
-    black_box(ham_self.base);
+    black_box(hamt_overlay.base);
+    black_box(hamt_self.base);
     println!();
 }
 
