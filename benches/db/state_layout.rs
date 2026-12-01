@@ -14,7 +14,7 @@
 //!   sorted map of pending changes. Writes append one delta row per event and
 //!   compact into the tree only when the overlay reaches a threshold.
 //! - **CHAMP + bounded delta overlay**: the same overlay in front of the HAMT,
-//!   compacting through `persist_mutations`. This isolates the overlay's
+//!   compacting through `persist_mutations_batch`. This isolates the overlay's
 //!   benefit from the underlying tree, and lets the benchmark test the
 //!   "CHAMP plus a bounded delta" recommendation directly.
 //!
@@ -737,7 +737,7 @@ enum OverlayMode {
 /// The same bounded overlay idea in front of CHAMP. This is the variant the
 /// B+tree result suggests but does not measure: small deltas append a row;
 /// every `threshold` unique keys are folded into a new CHAMP root with the
-/// existing `persist_mutations` batch path.
+/// existing `persist_mutations_batch` path.
 struct HamOverlay {
     base: Arc<HamtNode<Key, Value>>,
     delta: OrdMap<Key, Value>,
@@ -799,7 +799,8 @@ impl HamOverlay {
         let mut resolver = unreachable_resolver();
         // Compaction keys are unique (they come from an OrdMap), so this uses
         // the batch merge. The sequential path remains the reference in core
-        // and is the fallback for duplicates/removals/collisions.
+        // and is the fallback for distinct-key route collisions, terminal
+        // collision buckets, and malformed trees.
         let (new_root, _displaced, created) = hamt::persist_mutations_batch(
             &self.base,
             STRUCTURAL_KEY,

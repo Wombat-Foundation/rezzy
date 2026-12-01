@@ -1967,6 +1967,53 @@ fn test_persist_mutations_batch_randomized_equivalence() {
 }
 
 #[test]
+fn test_persist_mutations_batch_keeps_lazy_sibling_during_child_contraction() {
+    let key = b"persist_batch_lazy_sibling";
+    let root_slot = 5usize;
+    let leaf_slot = 3usize;
+    let child_slot = 7usize;
+    let grandchild_slot_a = 1usize;
+    let grandchild_slot_b = 2usize;
+
+    let deleted = find_key_with_path_slots(key, root_slot, leaf_slot);
+    let k1 = find_key_with_three_slots(key, root_slot, child_slot, grandchild_slot_a);
+    let k2 = find_key_with_three_slots(key, root_slot, child_slot, grandchild_slot_b);
+
+    let grandchild = rebuild_node(
+        key,
+        (1_u32 << grandchild_slot_a) | (1_u32 << grandchild_slot_b),
+        0,
+        vec![(k1, 1_u64), (k2, 2_u64)],
+        vec![],
+    );
+    let child = rebuild_node(
+        key,
+        1_u32 << leaf_slot,
+        1_u32 << child_slot,
+        vec![(deleted, 9_u64)],
+        vec![NodeRef::Lazy(grandchild.structural_hash)],
+    );
+    let root = internal_root(key, root_slot, NodeRef::Resolved(child));
+
+    let other_slot = (root_slot + 1) % HAMT_BRANCH_FACTOR;
+    let other = find_key_with_root_slot(key, other_slot);
+    let mutations = vec![(deleted, None), (other, Some(42_u64))];
+
+    // The lazy grandchild is an untouched sibling of the deleted leaf. The
+    // fast path must not resolve it just because the child node is rebuilt.
+    let mut batch_resolver = unreachable_resolver();
+    let batch = persist_mutations_batch(&root, key, mutations.clone(), &mut batch_resolver)
+        .expect("lazy sibling batch");
+    let mut sequential_resolver = unreachable_resolver();
+    let sequential = persist_mutations(&root, key, mutations, &mut sequential_resolver)
+        .expect("lazy sibling sequential reference");
+
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+}
+
+#[test]
 fn test_persist_mutations_batch_noop_batch_reuses_root() {
     let structural_key = b"persist_batch_noop";
     let root = build_hamt(structural_key, [(1_u64, 10_u64), (2_u64, 20_u64)]);
@@ -2345,6 +2392,24 @@ fn test_hamt_remove_drops_child_that_becomes_fully_empty() {
     assert_eq!(new_root.get(key, &leaf_b), Some(&10_u64));
     assert_eq!(new_root.get(key, &leaf_d), Some(&20_u64));
     assert_eq!(new_root.get(key, &child_key), None);
+}
+
+fn find_key_with_three_slots(
+    key: &[u8],
+    root_slot: usize,
+    child_slot: usize,
+    grandchild_slot: usize,
+) -> u64 {
+    for candidate in 0_u64..1_000_000 {
+        let hash = leaf_hash_for_key(key, candidate);
+        if bucket_index(&hash, 0) == root_slot
+            && bucket_index(&hash, 1) == child_slot
+            && bucket_index(&hash, 2) == grandchild_slot
+        {
+            return candidate;
+        }
+    }
+    panic!("no key found for requested three-level path slots");
 }
 
 fn find_key_with_path_slots(key: &[u8], root_slot: usize, child_slot: usize) -> u64 {

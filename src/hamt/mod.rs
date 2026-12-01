@@ -1809,18 +1809,28 @@ struct BatchEntry<K, V> {
     /// Net final operation after folding duplicate mutations in stream order.
     final_op: Option<V>,
     path_hash: StructuralHash,
-    /// `(original_mutation_index, op_at_step)` in input stream order. Given the
-    /// value in the old tree, step 0 displaces it and step `i` displaces the
-    /// previous step's value.
-    steps: Vec<(usize, Option<V>)>,
+    /// Contiguous range in the stable-sorted `order` for this key's original
+    /// mutation indices, in input stream order. Given the value in the old
+    /// tree, step 0 displaces it and step `i` displaces the previous op.
+    steps: core::ops::Range<usize>,
 }
 
 impl<K, V: Clone> BatchEntry<K, V> {
-    fn record_displaced(&self, initial_old: Option<V>, displaced: &mut [Option<V>]) {
+    fn record_displaced(
+        &self,
+        initial_old: Option<V>,
+        displaced: &mut [Option<V>],
+        order: &[usize],
+        mutations: &[(K, Option<V>)],
+    ) {
         let mut current = initial_old;
-        for (index, op) in &self.steps {
-            displaced[*index] = current.take();
-            current.clone_from(op);
+        let mut previous: Option<usize> = None;
+        for &index in &order[self.steps.start..self.steps.end] {
+            if let Some(previous) = previous {
+                current.clone_from(&mutations[previous].1);
+            }
+            displaced[index] = current.take();
+            previous = Some(index);
         }
     }
 }
@@ -1856,6 +1866,8 @@ fn merge_batch_node<K, V, F, E>(
     node: &NodePtr<K, V>,
     structural_key: &[u8],
     entries: &mut [BatchEntry<K, V>],
+    order: &[usize],
+    mutations: &[(K, Option<V>)],
     depth: usize,
     is_root: bool,
     displaced: &mut [Option<V>],
@@ -1917,10 +1929,10 @@ where
 
             for entry in batch.iter() {
                 if entry.key == leaf_key {
-                    entry.record_displaced(Some(leaf_value.clone()), displaced);
+                    entry.record_displaced(Some(leaf_value.clone()), displaced, order, mutations);
                     surviving_leaf.clone_from(&entry.final_op);
                 } else {
-                    entry.record_displaced(None, displaced);
+                    entry.record_displaced(None, displaced, order, mutations);
                     if entry.path_hash == leaf_hash {
                         // Never build a terminal collision bucket on the fast path.
                         created.truncate(created_mark);
@@ -1979,6 +1991,8 @@ where
                 &child,
                 structural_key,
                 batch,
+                order,
+                mutations,
                 depth.saturating_add(1),
                 false,
                 displaced,
@@ -2013,7 +2027,7 @@ where
         }
         let mut inserts = Vec::new();
         for entry in batch.iter() {
-            entry.record_displaced(None, displaced);
+            entry.record_displaced(None, displaced, order, mutations);
             if let Some(value) = &entry.final_op {
                 inserts.push(BuildEntry {
                     key: entry.key.clone(),
@@ -2104,10 +2118,10 @@ where
     let mut entries = Vec::with_capacity(mutations.len());
     let mut cursor = 0usize;
     while cursor < order.len() {
+        let group_start = cursor;
         let first_index = order[cursor];
         let path_hash = hashes[first_index];
         let key = mutations[first_index].0.clone();
-        let mut steps = vec![(first_index, mutations[first_index].1.clone())];
         let mut final_op = mutations[first_index].1.clone();
         cursor = cursor.saturating_add(1);
 
@@ -2118,14 +2132,13 @@ where
                 return persist_mutations(prev_root, structural_key, mutations, resolver);
             }
             final_op.clone_from(&mutations[next_index].1);
-            steps.push((next_index, final_op.clone()));
             cursor = cursor.saturating_add(1);
         }
         entries.push(BatchEntry {
             key,
             final_op,
             path_hash,
-            steps,
+            steps: group_start..cursor,
         });
     }
 
@@ -2139,6 +2152,8 @@ where
         prev_root,
         structural_key,
         &mut entries,
+        &order,
+        &mutations,
         0,
         true,
         &mut displaced,
