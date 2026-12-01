@@ -74,7 +74,7 @@ pub use hash::{
     state_group_id_from_lthash, RootHandle, StateGroupId, StructuralHash, HAMT_CODEC_VERSION,
     HAMT_ROUTING_VERSION,
 };
-pub use reader::{HamtReadError, PersistedHamtReader};
+pub use reader::{HamtReadError, PersistedHamtReader, VerifiedHamtNode};
 
 /// Error from [`HamtNode::visit_entries`].
 #[derive(Debug, PartialEq, Eq)]
