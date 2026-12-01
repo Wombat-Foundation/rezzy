@@ -816,7 +816,11 @@ mod tests {
     fn get_many_cached_skips_the_loader_on_cache_hits() {
         let (records, root) = fixture();
         let cache = verified_cache(&records);
-        let keys = ["alpha".to_string(), "beta".to_string(), "absent".to_string()];
+        let keys = [
+            "alpha".to_string(),
+            "beta".to_string(),
+            "absent".to_string(),
+        ];
 
         let mut reader = reader_for(&records, KEY);
         let mut load_calls = 0;
@@ -868,7 +872,10 @@ mod tests {
                 },
             )
             .expect("cold lookups");
-        assert!(!cached.is_empty(), "cold run must populate the caller cache");
+        assert!(
+            !cached.is_empty(),
+            "cold run must populate the caller cache"
+        );
 
         // A second reader starts with an empty internal cache and only the
         // caller cache. Its batch loader panics, so any miss would fail.
