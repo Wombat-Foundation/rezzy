@@ -4151,11 +4151,10 @@ pub mod patricia {
         }
     }
 
-    enum ResolvedNode {
+    enum ValidatedNode {
         Empty,
         Leaf {
             key: Hash,
-            hash: Hash,
         },
         Witness {
             hash: Hash,
@@ -4164,40 +4163,22 @@ pub mod patricia {
         DivergedBranch {
             depth: u8,
             prefix: Hash,
-            hash: Hash,
+            left_hash: Hash,
+            left_count: u64,
+            right_hash: Hash,
+            right_count: u64,
             count: u64,
         },
         InternalBranch {
             depth: u8,
             prefix: Hash,
-            hash: Hash,
             count: u64,
             left: Box<Self>,
             right: Box<Self>,
         },
     }
 
-    impl ResolvedNode {
-        fn hash(&self) -> Hash {
-            match self {
-                Self::Empty => EMPTY_HASH,
-                Self::Leaf { hash, .. }
-                | Self::Witness { hash, .. }
-                | Self::DivergedBranch { hash, .. }
-                | Self::InternalBranch { hash, .. } => *hash,
-            }
-        }
-
-        fn count(&self) -> u64 {
-            match self {
-                Self::Empty => 0,
-                Self::Leaf { .. } => 1,
-                Self::Witness { count, .. }
-                | Self::DivergedBranch { count, .. }
-                | Self::InternalBranch { count, .. } => *count,
-            }
-        }
-
+    impl ValidatedNode {
         fn known_bits(&self) -> usize {
             match self {
                 Self::Empty | Self::Witness { .. } => 0,
@@ -4223,21 +4204,18 @@ pub mod patricia {
         }
     }
 
-    fn resolve_multiproof_node(
+    fn validate_multiproof_node(
         node: &MultiproofNode,
         parent_depth: Option<usize>,
-    ) -> Result<ResolvedNode, MultiproofError> {
+    ) -> Result<ValidatedNode, MultiproofError> {
         match node {
             MultiproofNode::Empty => {
                 if parent_depth.is_some() {
                     return Err(MultiproofError::NestedEmpty);
                 }
-                Ok(ResolvedNode::Empty)
+                Ok(ValidatedNode::Empty)
             }
-            MultiproofNode::Leaf { key } => Ok(ResolvedNode::Leaf {
-                key: *key,
-                hash: hash_parts(&[CAUSAL_LEAF_DST, key]),
-            }),
+            MultiproofNode::Leaf { key } => Ok(ValidatedNode::Leaf { key: *key }),
             MultiproofNode::Witness { hash, count } => {
                 if *count == 0 {
                     return Err(MultiproofError::ZeroCount);
@@ -4245,7 +4223,7 @@ pub mod patricia {
                 if parent_depth.is_none() {
                     return Err(MultiproofError::NonMinimal);
                 }
-                Ok(ResolvedNode::Witness {
+                Ok(ValidatedNode::Witness {
                     hash: *hash,
                     count: *count,
                 })
@@ -4257,7 +4235,7 @@ pub mod patricia {
                 left_count,
                 right_hash,
                 right_count,
-            } => resolve_diverged(
+            } => validate_diverged(
                 *depth,
                 *prefix,
                 *left_hash,
@@ -4267,12 +4245,12 @@ pub mod patricia {
                 parent_depth,
             ),
             MultiproofNode::InternalBranch { depth, left, right } => {
-                resolve_internal(*depth, left, right, parent_depth)
+                validate_internal(*depth, left, right, parent_depth)
             }
         }
     }
 
-    fn resolve_diverged(
+    fn validate_diverged(
         depth: u8,
         prefix: Hash,
         left_hash: Hash,
@@ -4280,7 +4258,7 @@ pub mod patricia {
         right_hash: Hash,
         right_count: u64,
         parent_depth: Option<usize>,
-    ) -> Result<ResolvedNode, MultiproofError> {
+    ) -> Result<ValidatedNode, MultiproofError> {
         let depth_usize = usize::from(depth);
         if depth_usize == 0 || depth_usize >= CAUSAL_DEPTH {
             return Err(MultiproofError::InvalidDepth);
@@ -4299,28 +4277,23 @@ pub mod patricia {
         let count = left_count
             .checked_add(right_count)
             .ok_or(MultiproofError::CountOverflow)?;
-        let hash = branch_hash(
-            depth_usize,
+        Ok(ValidatedNode::DivergedBranch {
+            depth,
             prefix,
             left_hash,
             left_count,
             right_hash,
             right_count,
-        );
-        Ok(ResolvedNode::DivergedBranch {
-            depth,
-            prefix,
-            hash,
             count,
         })
     }
 
-    fn resolve_internal(
+    fn validate_internal(
         depth: u8,
         left: &MultiproofNode,
         right: &MultiproofNode,
         parent_depth: Option<usize>,
-    ) -> Result<ResolvedNode, MultiproofError> {
+    ) -> Result<ValidatedNode, MultiproofError> {
         let depth_usize = usize::from(depth);
         if depth_usize >= CAUSAL_DEPTH {
             return Err(MultiproofError::InvalidDepth);
@@ -4331,67 +4304,117 @@ pub mod patricia {
             }
         }
 
-        let left_resolved = resolve_multiproof_node(left, Some(depth_usize))?;
-        let right_resolved = resolve_multiproof_node(right, Some(depth_usize))?;
+        let left_validated = validate_multiproof_node(left, Some(depth_usize))?;
+        let right_validated = validate_multiproof_node(right, Some(depth_usize))?;
 
         let mut prefix = None;
-        if !left_resolved.is_witness() {
-            if left_resolved.known_bits() <= depth_usize {
+        if !left_validated.is_witness() {
+            if left_validated.known_bits() <= depth_usize {
                 return Err(MultiproofError::InvalidDepth);
             }
-            if key_bit(&left_resolved.prefix(), depth_usize) != 0 {
+            if key_bit(&left_validated.prefix(), depth_usize) != 0 {
                 return Err(MultiproofError::PrefixMismatch);
             }
-            prefix = Some(mask_prefix(&left_resolved.prefix(), depth_usize));
+            prefix = Some(mask_prefix(&left_validated.prefix(), depth_usize));
         }
-        if !right_resolved.is_witness() {
-            if right_resolved.known_bits() <= depth_usize {
+        if !right_validated.is_witness() {
+            if right_validated.known_bits() <= depth_usize {
                 return Err(MultiproofError::InvalidDepth);
             }
-            if key_bit(&right_resolved.prefix(), depth_usize) != 1 {
+            if key_bit(&right_validated.prefix(), depth_usize) != 1 {
                 return Err(MultiproofError::PrefixMismatch);
             }
-            prefix = Some(mask_prefix(&right_resolved.prefix(), depth_usize));
+            prefix = Some(mask_prefix(&right_validated.prefix(), depth_usize));
         }
 
         let (Some(prefix), false) = (
             prefix,
-            left_resolved.is_witness() && right_resolved.is_witness(),
+            left_validated.is_witness() && right_validated.is_witness(),
         ) else {
             return Err(MultiproofError::NonMinimal);
         };
 
-        if !left_resolved.is_witness()
-            && !right_resolved.is_witness()
+        if !left_validated.is_witness()
+            && !right_validated.is_witness()
             && !prefix_eq(
-                &left_resolved.prefix(),
-                &right_resolved.prefix(),
+                &left_validated.prefix(),
+                &right_validated.prefix(),
                 depth_usize,
             )
         {
             return Err(MultiproofError::PrefixMismatch);
         }
 
-        let count = left_resolved
-            .count()
-            .checked_add(right_resolved.count())
+        let left_count = validated_count(&left_validated);
+        let right_count = validated_count(&right_validated);
+        let count = left_count
+            .checked_add(right_count)
             .ok_or(MultiproofError::CountOverflow)?;
-        let hash = branch_hash(
-            depth_usize,
-            prefix,
-            left_resolved.hash(),
-            left_resolved.count(),
-            right_resolved.hash(),
-            right_resolved.count(),
-        );
-        Ok(ResolvedNode::InternalBranch {
+        Ok(ValidatedNode::InternalBranch {
             depth,
             prefix,
-            hash,
             count,
-            left: Box::new(left_resolved),
-            right: Box::new(right_resolved),
+            left: Box::new(left_validated),
+            right: Box::new(right_validated),
         })
+    }
+
+    fn validated_count(node: &ValidatedNode) -> u64 {
+        match node {
+            ValidatedNode::Empty => 0,
+            ValidatedNode::Leaf { .. } => 1,
+            ValidatedNode::Witness { count, .. }
+            | ValidatedNode::DivergedBranch { count, .. }
+            | ValidatedNode::InternalBranch { count, .. } => *count,
+        }
+    }
+
+    fn hash_validated_node(node: &ValidatedNode) -> Result<(Hash, u64), MultiproofError> {
+        match node {
+            ValidatedNode::Empty => Ok((EMPTY_HASH, 0)),
+            ValidatedNode::Leaf { key } => Ok((hash_parts(&[CAUSAL_LEAF_DST, key]), 1)),
+            ValidatedNode::Witness { hash, count } => Ok((*hash, *count)),
+            ValidatedNode::DivergedBranch {
+                depth,
+                prefix,
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+                count,
+            } => {
+                let hash = branch_hash(
+                    usize::from(*depth),
+                    *prefix,
+                    *left_hash,
+                    *left_count,
+                    *right_hash,
+                    *right_count,
+                );
+                Ok((hash, *count))
+            }
+            ValidatedNode::InternalBranch {
+                depth,
+                prefix,
+                count,
+                left,
+                right,
+            } => {
+                let (left_hash, _) = hash_validated_node(left)?;
+                let (right_hash, _) = hash_validated_node(right)?;
+                let left_count = validated_count(left);
+                let right_count = validated_count(right);
+                let hash = branch_hash(
+                    usize::from(*depth),
+                    *prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                );
+                Ok((hash, *count))
+            }
+        }
     }
 
     /// Verifies a v2 multiproof against `root` and `count`.
@@ -4416,9 +4439,10 @@ pub mod patricia {
     ) -> Result<bool, MultiproofError> {
         validate_multiproof_queries(&proof.queries)?;
         check_multiproof_shape(&proof.root, proof.queries.len())?;
-        let resolved = resolve_multiproof_node(&proof.root, None)?;
-        check_multiproof_queries(&resolved, &proof.queries, None)?;
-        Ok(resolved.hash() == root && resolved.count() == count)
+        let validated = validate_multiproof_node(&proof.root, None)?;
+        check_multiproof_queries(&validated, &proof.queries, None)?;
+        let (hash, multiset_count) = hash_validated_node(&validated)?;
+        Ok(hash == root && multiset_count == count)
     }
 
     /// Verifies a multiproof and binds it to the caller's expected queries.
@@ -4433,6 +4457,9 @@ pub mod patricia {
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
+        if expected.len() > super::causal::MAX_MULTIPROOF_QUERIES {
+            return Err(MultiproofError::TooManyQueries);
+        }
         let mut expected = expected.to_vec();
         if expected.is_empty() {
             return Err(MultiproofError::NoQueries);
@@ -4442,6 +4469,38 @@ pub mod patricia {
             return Err(MultiproofError::DuplicateQuery);
         }
         if proof.queries != expected {
+            return Err(MultiproofError::QueryMismatch);
+        }
+        verify_multiproof(proof, root, count)
+    }
+
+    /// Verifies a multiproof against a caller's key list.
+    ///
+    /// The proof's query kinds may differ, since the verifier does not know
+    /// presence in advance; only the sorted keys must match.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError::QueryMismatch`] when the key list differs,
+    /// plus every error from [`verify_multiproof`].
+    pub fn verify_multiproof_for_keys(
+        proof: &PatriciaMultiproof,
+        keys: &[Hash],
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, MultiproofError> {
+        if keys.len() > super::causal::MAX_MULTIPROOF_QUERIES {
+            return Err(MultiproofError::TooManyQueries);
+        }
+        let mut sorted = keys.to_vec();
+        if sorted.is_empty() {
+            return Err(MultiproofError::NoQueries);
+        }
+        sorted.sort_unstable();
+        if sorted.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(MultiproofError::DuplicateQuery);
+        }
+        if proof.queries.iter().map(|query| query.key).ne(sorted) {
             return Err(MultiproofError::QueryMismatch);
         }
         verify_multiproof(proof, root, count)
@@ -4467,7 +4526,7 @@ pub mod patricia {
     }
 
     fn check_multiproof_queries(
-        node: &ResolvedNode,
+        node: &ValidatedNode,
         queries: &[MultiproofQuery],
         parent_depth: Option<usize>,
     ) -> Result<(), MultiproofError> {
@@ -4475,7 +4534,7 @@ pub mod patricia {
             return Err(MultiproofError::NonMinimal);
         }
         match node {
-            ResolvedNode::Empty => {
+            ValidatedNode::Empty => {
                 for query in queries {
                     if query.kind == CausalQueryKind::Inclusion {
                         return Err(MultiproofError::ClaimMismatch);
@@ -4483,8 +4542,8 @@ pub mod patricia {
                 }
                 Ok(())
             }
-            ResolvedNode::Witness { .. } => Err(MultiproofError::NonMinimal),
-            ResolvedNode::Leaf { key, .. } => {
+            ValidatedNode::Witness { .. } => Err(MultiproofError::NonMinimal),
+            ValidatedNode::Leaf { key, .. } => {
                 for query in queries {
                     if query.key == *key {
                         if query.kind != CausalQueryKind::Inclusion {
@@ -4503,7 +4562,7 @@ pub mod patricia {
                 }
                 Ok(())
             }
-            ResolvedNode::DivergedBranch { depth, prefix, .. } => {
+            ValidatedNode::DivergedBranch { depth, prefix, .. } => {
                 let depth_usize = usize::from(*depth);
                 let low = parent_depth.map_or(0, |parent| parent.saturating_add(1));
                 if depth_usize <= low {
@@ -4520,7 +4579,7 @@ pub mod patricia {
                 }
                 Ok(())
             }
-            ResolvedNode::InternalBranch {
+            ValidatedNode::InternalBranch {
                 depth,
                 prefix,
                 left,
@@ -4574,13 +4633,13 @@ pub mod patricia {
     }
 
     fn check_multiproof_child(
-        child: &ResolvedNode,
+        child: &ValidatedNode,
         queries: &[MultiproofQuery],
         parent_depth: usize,
     ) -> Result<(), MultiproofError> {
         match (child, queries.is_empty()) {
-            (ResolvedNode::Witness { .. }, true) => Ok(()),
-            (ResolvedNode::Witness { .. }, _) | (_, true) => Err(MultiproofError::NonMinimal),
+            (ValidatedNode::Witness { .. }, true) => Ok(()),
+            (ValidatedNode::Witness { .. }, _) | (_, true) => Err(MultiproofError::NonMinimal),
             (_, false) => check_multiproof_queries(child, queries, Some(parent_depth)),
         }
     }
@@ -4702,8 +4761,8 @@ pub mod patricia {
             validate_multiproof_queries(&self.queries)?;
             let query_count = self.queries.len();
             check_multiproof_shape(&self.root, query_count)?;
-            let resolved = resolve_multiproof_node(&self.root, None)?;
-            check_multiproof_queries(&resolved, &self.queries, None)?;
+            let validated = validate_multiproof_node(&self.root, None)?;
+            check_multiproof_queries(&validated, &self.queries, None)?;
             let node_count = self.root.node_count();
             let max_nodes = MAX_MULTIPROOF_NODES_PER_QUERY.saturating_mul(query_count);
             if node_count > max_nodes {
@@ -4789,6 +4848,7 @@ pub mod patricia {
                 &mut parsed_nodes,
                 &mut counts,
                 declared_nodes,
+                query_count,
                 None,
             )?;
             let max_internals = MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count);
@@ -4801,6 +4861,8 @@ pub mod patricia {
             if reader.pos != bytes.len() {
                 return Err(MultiproofError::TrailingBytes);
             }
+            let validated = validate_multiproof_node(&root, None)?;
+            check_multiproof_queries(&validated, &queries, None)?;
             Ok(Self { queries, root })
         }
     }
@@ -4816,6 +4878,7 @@ pub mod patricia {
         parsed_nodes: &mut usize,
         counts: &mut MultiproofCounts,
         limit: usize,
+        query_count: usize,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
         if *parsed_nodes >= limit {
@@ -4840,6 +4903,9 @@ pub mod patricia {
             }
             MP_TAG_LEAF => {
                 counts.terminals = counts.terminals.saturating_add(1);
+                if counts.terminals > query_count {
+                    return Err(MultiproofError::TooLarge);
+                }
                 let key = reader.read_hash()?;
                 Ok((
                     MultiproofNode::Leaf { key },
@@ -4868,10 +4934,27 @@ pub mod patricia {
                     },
                 ))
             }
-            MP_TAG_DIVERGED => parse_diverged_tag(reader, counts, parent_depth),
+            MP_TAG_DIVERGED => {
+                counts.terminals = counts.terminals.saturating_add(1);
+                if counts.terminals > query_count {
+                    return Err(MultiproofError::TooLarge);
+                }
+                parse_diverged_tag(reader, parent_depth)
+            }
             MP_TAG_INTERNAL => {
                 counts.internals = counts.internals.saturating_add(1);
-                parse_internal_tag(reader, parsed_nodes, counts, limit, parent_depth)
+                if counts.internals > MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count)
+                {
+                    return Err(MultiproofError::TooLarge);
+                }
+                parse_internal_tag(
+                    reader,
+                    parsed_nodes,
+                    counts,
+                    limit,
+                    query_count,
+                    parent_depth,
+                )
             }
             _ => Err(MultiproofError::InvalidTag),
         }
@@ -4879,10 +4962,8 @@ pub mod patricia {
 
     fn parse_diverged_tag(
         reader: &mut ByteReader<'_>,
-        counts: &mut MultiproofCounts,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
-        counts.terminals = counts.terminals.saturating_add(1);
         let depth = usize::from(reader.read_u16()?);
         if depth == 0 || depth >= CAUSAL_DEPTH {
             return Err(MultiproofError::InvalidDepth);
@@ -4931,6 +5012,7 @@ pub mod patricia {
         parsed_nodes: &mut usize,
         counts: &mut MultiproofCounts,
         limit: usize,
+        query_count: usize,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
         let depth = usize::from(reader.read_u16()?);
@@ -4942,10 +5024,22 @@ pub mod patricia {
                 return Err(MultiproofError::InvalidDepth);
             }
         }
-        let (left, left_meta) =
-            parse_multiproof_node(reader, parsed_nodes, counts, limit, Some(depth))?;
-        let (right, right_meta) =
-            parse_multiproof_node(reader, parsed_nodes, counts, limit, Some(depth))?;
+        let (left, left_meta) = parse_multiproof_node(
+            reader,
+            parsed_nodes,
+            counts,
+            limit,
+            query_count,
+            Some(depth),
+        )?;
+        let (right, right_meta) = parse_multiproof_node(
+            reader,
+            parsed_nodes,
+            counts,
+            limit,
+            query_count,
+            Some(depth),
+        )?;
 
         let mut prefix = None;
         if left_meta.known_bits != 0 {
@@ -6247,6 +6341,15 @@ pub mod patricia {
                 assert_eq!(query.kind, expected);
             }
             assert!(verify_multiproof(&proof, set.root(), set.count()).unwrap());
+            assert!(
+                verify_multiproof_for_keys(&proof, &requested, set.root(), set.count()).unwrap()
+            );
+            let mut wrong = requested.clone();
+            wrong.push([0x5A_u8; 32]);
+            assert_eq!(
+                verify_multiproof_for_keys(&proof, &wrong, set.root(), set.count()).unwrap_err(),
+                MultiproofError::QueryMismatch
+            );
         }
 
         #[test]
@@ -6271,21 +6374,37 @@ pub mod patricia {
 
         #[test]
         fn multiproof_mutations_never_verify_for_the_original_queries() {
-            let members = keys(0x7301_0000, 40);
-            let absent = keys(0x7302_0000, 8);
-            let set = build(&members);
-            let mut queries: Vec<_> = members
-                .iter()
-                .take(4)
-                .map(|key| MultiproofQuery {
-                    key: *key,
+            // Deterministic mix that exercises every non-empty tag:
+            // root Internal, left Internal + Witness, shared Leaf, and a
+            // root-level DivergedBranch on the right.
+            let member = [0_u8; 32];
+            let mut shared_leaf_query = member;
+            shared_leaf_query[31] = 0x01;
+            let mut unqueried = [0_u8; 32];
+            unqueried[1] = 0x80;
+            let mut right = [0_u8; 32];
+            right[0] = 0x80;
+            let mut right_other = [0_u8; 32];
+            right_other[0] = 0x80;
+            right_other[1] = 0xff;
+            let mut diverging = [0_u8; 32];
+            diverging[0] = 0x90;
+
+            let set = build(&[member, unqueried, right, right_other]);
+            let queries = vec![
+                MultiproofQuery {
+                    key: member,
                     kind: CausalQueryKind::Inclusion,
-                })
-                .collect();
-            queries.extend(absent.iter().take(2).map(|key| MultiproofQuery {
-                key: *key,
-                kind: CausalQueryKind::NonInclusion,
-            }));
+                },
+                MultiproofQuery {
+                    key: shared_leaf_query,
+                    kind: CausalQueryKind::NonInclusion,
+                },
+                MultiproofQuery {
+                    key: diverging,
+                    kind: CausalQueryKind::NonInclusion,
+                },
+            ];
             let proof = set.multiproof(&queries).unwrap();
             let bytes = proof.encode().unwrap();
 
