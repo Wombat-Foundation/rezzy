@@ -65,6 +65,11 @@ name = "causal_union"
 path = "causal_union.rs"
 harness = false
 
+[[bench]]
+name = "merkle_hash"
+path = "merkle_hash.rs"
+harness = false
+
 [[test]]
 name = "aesctr_crosscheck"
 path = "aesctr_crosscheck.rs"
