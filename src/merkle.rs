@@ -3534,11 +3534,25 @@ pub mod causal {
 /// public reference until the proof and multiproof codecs move over.
 pub mod patricia {
     use super::{hash_parts, Hash};
-    use alloc::{sync::Arc, vec::Vec};
+    use alloc::sync::Arc;
+    #[cfg(test)]
+    use alloc::vec::Vec;
 
     /// The number of key bits in the Patricia keyspace.
     pub const CAUSAL_DEPTH: usize = super::causal::CAUSAL_DEPTH;
 
+    /// The commitment of the empty causal set.
+    ///
+    /// This is `BLAKE3(b"msc4511:causal-empty:blake3:v1")`, pinned so the
+    /// empty set needs no allocation and `root()` is a constant copy. A unit
+    /// test recomputes it from the tag.
+    pub const EMPTY_HASH: Hash = [
+        0x16, 0xb6, 0x38, 0x38, 0xcc, 0xdc, 0x48, 0xd3, 0x48, 0x06, 0xe8, 0xa4, 0xee, 0xca, 0xa8,
+        0x73, 0x63, 0x4e, 0xa6, 0xee, 0x43, 0xd0, 0x16, 0xb3, 0x4b, 0x28, 0xaa, 0x68, 0x12, 0x79,
+        0xbc, 0xa6,
+    ];
+
+    #[cfg(test)]
     const CAUSAL_EMPTY_DST: &[u8] = b"msc4511:causal-empty:blake3:v1";
     const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
     const CAUSAL_BRANCH_DST: &[u8] = b"msc4511:causal-branch:blake3:v1";
@@ -3547,9 +3561,11 @@ pub mod patricia {
 
     /// Immutable Patricia node. Hashes and counts are stored so `root()` and
     /// `count()` are O(1) and untouched subtrees are never rehashed.
+    ///
+    /// There is no `Empty` variant: an empty set is `PatriciaCausalSet {
+    /// root: None }`, so a branch can never have an empty child.
     #[derive(Debug)]
     enum Node {
-        Empty,
         Leaf {
             key: Hash,
             hash: Hash,
@@ -3568,14 +3584,12 @@ pub mod patricia {
     impl Node {
         fn hash(&self) -> Hash {
             match self {
-                Self::Empty => empty_hash(),
                 Self::Leaf { hash, .. } | Self::Branch { hash, .. } => *hash,
             }
         }
 
         fn count(&self) -> u64 {
             match self {
-                Self::Empty => 0,
                 Self::Leaf { .. } => 1,
                 Self::Branch { count, .. } => *count,
             }
@@ -3583,7 +3597,6 @@ pub mod patricia {
 
         fn split_depth(&self) -> usize {
             match self {
-                Self::Empty => 0,
                 Self::Leaf { .. } => CAUSAL_DEPTH,
                 Self::Branch { depth, .. } => usize::from(*depth),
             }
@@ -3591,7 +3604,6 @@ pub mod patricia {
 
         fn prefix_bit(&self, bit: usize) -> u8 {
             match self {
-                Self::Empty => 0,
                 Self::Leaf { key, .. } => key_bit(key, bit),
                 Self::Branch { prefix, .. } => key_bit(prefix, bit),
             }
@@ -3600,55 +3612,77 @@ pub mod patricia {
         fn left(&self) -> &NodePtr {
             match self {
                 Self::Branch { left, .. } => left,
-                Self::Empty | Self::Leaf { .. } => unreachable!("left child of a non-branch"),
+                Self::Leaf { .. } => unreachable!("left child of a leaf"),
             }
         }
 
         fn right(&self) -> &NodePtr {
             match self {
                 Self::Branch { right, .. } => right,
-                Self::Empty | Self::Leaf { .. } => unreachable!("right child of a non-branch"),
+                Self::Leaf { .. } => unreachable!("right child of a leaf"),
             }
         }
     }
 
     /// A persistent causal set backed by the Patricia trie.
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     pub struct PatriciaCausalSet {
-        root: NodePtr,
-    }
-
-    impl Default for PatriciaCausalSet {
-        fn default() -> Self {
-            Self::empty()
-        }
+        root: Option<NodePtr>,
     }
 
     impl PatriciaCausalSet {
-        /// Creates the empty set.
+        /// Creates the empty set without allocating.
         #[must_use]
-        pub fn empty() -> Self {
-            Self {
-                root: Arc::new(Node::Empty),
-            }
+        pub const fn empty() -> Self {
+            Self { root: None }
         }
 
         /// Returns the committed root hash.
         #[must_use]
         pub fn root(&self) -> Hash {
-            self.root.hash()
+            self.root.as_ref().map_or(EMPTY_HASH, |node| node.hash())
         }
 
         /// Returns the committed key count.
         #[must_use]
         pub fn count(&self) -> u64 {
-            self.root.count()
+            self.root.as_ref().map_or(0, |node| node.count())
         }
 
         /// Returns `true` when the set has no keys.
         #[must_use]
         pub fn is_empty(&self) -> bool {
-            self.count() == 0
+            self.root.is_none()
+        }
+
+        /// Returns whether `key` is a member.
+        #[must_use]
+        pub fn contains(&self, key: &Hash) -> bool {
+            let Some(mut node) = self.root.as_deref() else {
+                return false;
+            };
+            loop {
+                match node {
+                    Node::Leaf { key: leaf_key, .. } => return leaf_key == key,
+                    Node::Branch {
+                        depth,
+                        prefix,
+                        left,
+                        right,
+                        ..
+                    } => {
+                        let depth_usize = usize::from(*depth);
+                        if first_differing_prefix_bit(key, prefix, depth_usize).is_some() {
+                            return false;
+                        }
+                        node = if key_bit(key, depth_usize) == 0 {
+                            left.as_ref()
+                        } else {
+                            right.as_ref()
+                        };
+                    }
+                }
+            }
         }
 
         /// Returns a new set with `key` inserted, sharing every untouched
@@ -3656,14 +3690,14 @@ pub mod patricia {
         #[must_use]
         pub fn insert(&self, key: Hash) -> Self {
             Self {
-                root: insert_node(Arc::clone(&self.root), key),
+                root: Some(insert_node(self.root.clone(), key)),
             }
         }
 
         /// Inserts `key` in place, returning whether the set changed.
         pub fn insert_mut(&mut self, key: Hash) -> bool {
             let before = self.count();
-            self.root = insert_node(Arc::clone(&self.root), key);
+            self.root = Some(insert_node(self.root.clone(), key));
             self.count() != before
         }
 
@@ -3679,13 +3713,9 @@ pub mod patricia {
         #[must_use]
         pub fn union(&self, other: &Self) -> Self {
             Self {
-                root: merge(Arc::clone(&self.root), Arc::clone(&other.root)),
+                root: merge(self.root.clone(), other.root.clone()),
             }
         }
-    }
-
-    fn empty_hash() -> Hash {
-        hash_parts(&[CAUSAL_EMPTY_DST])
     }
 
     fn leaf_node(key: Hash) -> NodePtr {
@@ -3694,10 +3724,9 @@ pub mod patricia {
     }
 
     /// Builds a branch and computes its commitment. `d` is a split bit in
-    /// `0..CAUSAL_DEPTH`; both children must be non-empty.
+    /// `0..CAUSAL_DEPTH`; both children are non-empty by construction.
     fn branch_node(depth: usize, prefix: [u8; 32], left: NodePtr, right: NodePtr) -> NodePtr {
         debug_assert!(depth < CAUSAL_DEPTH);
-        debug_assert!(left.count() > 0 && right.count() > 0);
         let left_hash = left.hash();
         let right_hash = right.hash();
         let left_count = left.count();
@@ -3759,7 +3788,6 @@ pub mod patricia {
                 }
                 masked
             }
-            Node::Empty => [0_u8; 32],
         }
     }
 
@@ -3776,21 +3804,47 @@ pub mod patricia {
         rem == 0 || ((a[bytes] ^ b[bytes]) & !(0xFF_u8 >> rem)) == 0
     }
 
+    /// Returns the first bit where `a` and `b` differ, or `CAUSAL_DEPTH`.
+    ///
+    /// Word-at-a-time: four `u64` XORs plus `leading_zeros`, not 256 bit
+    /// tests.
     fn first_differing_bit(a: &Hash, b: &Hash) -> usize {
-        for bit in 0..CAUSAL_DEPTH {
-            if key_bit(a, bit) != key_bit(b, bit) {
-                return bit;
+        for (index, (a_word, b_word)) in a.chunks_exact(8).zip(b.chunks_exact(8)).enumerate() {
+            let a_word = u64::from_be_bytes([
+                a_word[0], a_word[1], a_word[2], a_word[3], a_word[4], a_word[5], a_word[6],
+                a_word[7],
+            ]);
+            let b_word = u64::from_be_bytes([
+                b_word[0], b_word[1], b_word[2], b_word[3], b_word[4], b_word[5], b_word[6],
+                b_word[7],
+            ]);
+            let diff = a_word ^ b_word;
+            if diff != 0 {
+                let offset =
+                    usize::try_from(diff.leading_zeros()).expect("leading zeros fit in usize");
+                return index.saturating_mul(64).saturating_add(offset);
             }
         }
         CAUSAL_DEPTH
     }
 
+    /// The exact prefix of a node on `[0, split_depth())`; a leaf's key is
+    /// exact everywhere.
+    fn node_prefix(node: &Node) -> Hash {
+        match node {
+            Node::Leaf { key, .. } => *key,
+            Node::Branch { prefix, .. } => *prefix,
+        }
+    }
+
     fn first_differing_node_bit(a: &Node, b: &Node, limit: usize) -> Option<usize> {
-        (0..limit).find(|&bit| a.prefix_bit(bit) != b.prefix_bit(bit))
+        let depth = first_differing_bit(&node_prefix(a), &node_prefix(b));
+        (depth < limit).then_some(depth)
     }
 
     fn first_differing_prefix_bit(key: &Hash, prefix: &[u8; 32], limit: usize) -> Option<usize> {
-        (0..limit).find(|&bit| key_bit(key, bit) != key_bit(prefix, bit))
+        let depth = first_differing_bit(key, prefix);
+        (depth < limit).then_some(depth)
     }
 
     /// Orders two roots so that the one whose bit `bit` is 0 is on the left.
@@ -3803,22 +3857,29 @@ pub mod patricia {
     }
 
     /// `same` is pointer equality or the canonical hash/count equality. The
-    /// hash/count branch is what lets independently built subset unions return
-    /// the superset `Arc` without rehashing its spine.
+    /// count compare comes first so a new-key insert is rejected with one
+    /// `u64` compare instead of a 32-byte hash compare. The structural branch
+    /// is what lets independently built subset unions return the superset
+    /// `Arc` without rehashing its spine.
     fn same(a: &NodePtr, b: &NodePtr) -> bool {
-        Arc::ptr_eq(a, b) || (a.hash() == b.hash() && a.count() == b.count())
+        Arc::ptr_eq(a, b) || (a.count() == b.count() && a.hash() == b.hash())
     }
 
-    fn insert_node(node: NodePtr, key: Hash) -> NodePtr {
+    fn insert_node(node: Option<NodePtr>, key: Hash) -> NodePtr {
+        let Some(node) = node else {
+            return leaf_node(key);
+        };
         match &*node {
-            Node::Empty => leaf_node(key),
             Node::Leaf { key: existing, .. } => {
-                if *existing == key {
+                let existing = *existing;
+                if existing == key {
                     return node;
                 }
-                let depth = first_differing_bit(existing, &key);
+                let depth = first_differing_bit(&existing, &key);
                 let prefix = mask_prefix(&key, depth);
-                let (left, right) = ordered(leaf_node(*existing), leaf_node(key), depth);
+                // Reuse the existing leaf's `Arc`; rebuilding it would rehash
+                // the leaf and break snapshot sharing.
+                let (left, right) = ordered(node, leaf_node(key), depth);
                 branch_node(depth, prefix, left, right)
             }
             Node::Branch {
@@ -3837,15 +3898,13 @@ pub mod patricia {
                 }
                 let side = key_bit(&key, depth_usize);
                 let old_child = if side == 0 { left } else { right };
-                let new_child = insert_node(Arc::clone(old_child), key);
-                if same(&new_child, old_child) {
-                    return node;
-                }
+                let new_child = insert_node(Some(Arc::clone(old_child)), key);
                 replace_child(&node, side, new_child)
             }
         }
     }
 
+    /// Returns `node` unchanged when the child is structurally unchanged.
     fn replace_child(node: &NodePtr, side: u8, new_child: NodePtr) -> NodePtr {
         let Node::Branch {
             depth,
@@ -3855,7 +3914,7 @@ pub mod patricia {
             ..
         } = &**node
         else {
-            unreachable!("replace_child called on a non-branch");
+            unreachable!("replace_child called on a leaf");
         };
         let old_child = if side == 0 { left } else { right };
         if same(&new_child, old_child) {
@@ -3869,14 +3928,17 @@ pub mod patricia {
         branch_node(usize::from(*depth), *prefix, new_left, new_right)
     }
 
-    fn merge(a: NodePtr, b: NodePtr) -> NodePtr {
+    fn merge(a: Option<NodePtr>, b: Option<NodePtr>) -> Option<NodePtr> {
+        match (a, b) {
+            (None, None) => None,
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (Some(a), Some(b)) => Some(merge_nodes(a, b)),
+        }
+    }
+
+    fn merge_nodes(a: NodePtr, b: NodePtr) -> NodePtr {
         if same(&a, &b) {
-            return a;
-        }
-        if matches!(&*a, Node::Empty) {
-            return b;
-        }
-        if matches!(&*b, Node::Empty) {
             return a;
         }
 
@@ -3902,26 +3964,20 @@ pub mod patricia {
         if da < db {
             let side = b.prefix_bit(da);
             let old_child = Arc::clone(if side == 0 { a.left() } else { a.right() });
-            let new_child = merge(Arc::clone(&old_child), Arc::clone(&b));
-            if same(&new_child, &old_child) {
-                return a;
-            }
+            let new_child = merge_nodes(old_child, Arc::clone(&b));
             return replace_child(&a, side, new_child);
         }
 
         if db < da {
             let side = a.prefix_bit(db);
             let old_child = Arc::clone(if side == 0 { b.left() } else { b.right() });
-            let new_child = merge(Arc::clone(&a), Arc::clone(&old_child));
-            if same(&new_child, &old_child) {
-                return b;
-            }
+            let new_child = merge_nodes(Arc::clone(&a), old_child);
             return replace_child(&b, side, new_child);
         }
 
         // Equal depths with the same prefix: merge both children pairwise.
-        let left = merge(Arc::clone(a.left()), Arc::clone(b.left()));
-        let right = merge(Arc::clone(a.right()), Arc::clone(b.right()));
+        let left = merge_nodes(Arc::clone(a.left()), Arc::clone(b.left()));
+        let right = merge_nodes(Arc::clone(a.right()), Arc::clone(b.right()));
         if same(&left, a.left()) && same(&right, a.right()) {
             return a;
         }
@@ -3929,17 +3985,18 @@ pub mod patricia {
             return b;
         }
         let Node::Branch { depth, prefix, .. } = &*a else {
-            unreachable!("equal split depths on non-branches");
+            unreachable!("equal split depths on leaves");
         };
         branch_node(usize::from(*depth), *prefix, left, right)
     }
 
     /// Independent oracle: sort keys, then assemble the canonical trie from
     /// the first/last key of each range. It does not call `insert` or `merge`.
-    fn oracle_node(keys: &[Hash]) -> NodePtr {
+    #[cfg(test)]
+    fn oracle_node(keys: &[Hash]) -> Option<NodePtr> {
         match keys {
-            [] => Arc::new(Node::Empty),
-            [key] => leaf_node(*key),
+            [] => None,
+            [key] => Some(leaf_node(*key)),
             [first, .., last] => {
                 let depth = first_differing_bit(first, last);
                 let split = keys.partition_point(|key| key_bit(key, depth) == 0);
@@ -3947,24 +4004,34 @@ pub mod patricia {
                 let prefix = mask_prefix(first, depth);
                 let left = oracle_node(&keys[..split]);
                 let right = oracle_node(&keys[split..]);
-                branch_node(depth, prefix, left, right)
+                Some(branch_node(
+                    depth,
+                    prefix,
+                    left.expect("non-empty left half"),
+                    right.expect("non-empty right half"),
+                ))
             }
         }
     }
 
     /// Builds the canonical root from an unsorted key list. Duplicate keys are
     /// removed, matching `insert`'s distinct-key semantics.
-    #[must_use]
-    pub fn oracle_root(mut keys: Vec<Hash>) -> (Hash, u64) {
+    ///
+    /// Test-only: the public API must not depend on an oracle.
+    #[cfg(test)]
+    fn oracle_root(mut keys: Vec<Hash>) -> (Hash, u64) {
         keys.sort_unstable();
         keys.dedup();
-        let root = oracle_node(&keys);
-        (root.hash(), root.count())
+        match oracle_node(&keys) {
+            None => (EMPTY_HASH, 0),
+            Some(root) => (root.hash(), root.count()),
+        }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use alloc::{vec, vec::Vec};
 
         fn xorshift(state: &mut u64) -> u64 {
             *state ^= *state << 13;
@@ -3992,11 +4059,20 @@ pub mod patricia {
             set
         }
 
+        fn root_ptr(set: &PatriciaCausalSet) -> &NodePtr {
+            set.root.as_ref().expect("expected a non-empty set")
+        }
+
         fn sorted(keys: &[Hash]) -> Vec<Hash> {
             let mut keys = keys.to_vec();
             keys.sort_unstable();
             keys.dedup();
             keys
+        }
+
+        #[test]
+        fn empty_hash_matches_the_tag() {
+            assert_eq!(EMPTY_HASH, hash_parts(&[CAUSAL_EMPTY_DST]));
         }
 
         #[test]
@@ -4010,7 +4086,7 @@ pub mod patricia {
                 }
                 let rem = len % 8;
                 if rem != 0 {
-                    assert_eq!(prefix[bytes - 1], 0xFF << (8 - rem), "len={len}");
+                    assert_eq!(prefix[len / 8], 0xFF << (8 - rem), "len={len}");
                 } else {
                     for byte in &prefix[..bytes] {
                         assert_eq!(*byte, 0xFF, "len={len}");
@@ -4058,8 +4134,24 @@ pub mod patricia {
             let key = keys(7, 1)[0];
             let set = PatriciaCausalSet::empty().insert(key);
             let again = set.insert(key);
-            assert!(Arc::ptr_eq(&set.root, &again.root));
+            assert!(Arc::ptr_eq(root_ptr(&set), root_ptr(&again)));
             assert_eq!(again.count(), 1);
+        }
+
+        #[test]
+        fn split_reuses_the_existing_leaf_pointer() {
+            let first = [0_u8; 32];
+            let mut second = first;
+            second[0] = 0x80;
+            let one = PatriciaCausalSet::empty().insert(first);
+            let two = one.insert(second);
+            let Node::Branch { left, right, .. } = &**root_ptr(&two) else {
+                panic!("two keys must form a branch");
+            };
+            assert!(
+                Arc::ptr_eq(left, root_ptr(&one)) || Arc::ptr_eq(right, root_ptr(&one)),
+                "the original leaf Arc must survive the split"
+            );
         }
 
         #[test]
@@ -4092,9 +4184,9 @@ pub mod patricia {
             let base = build(&base_keys);
             let superset = base.insert(extra);
             let merged = base.union(&superset);
-            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
             let merged = superset.union(&base);
-            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
 
             // Independently built case: hash/count must short-circuit even
             // though the two roots share no pointers.
@@ -4103,16 +4195,74 @@ pub mod patricia {
             superset_keys.push(extra);
             let superset = build(&superset_keys);
             let merged = subset.union(&superset);
-            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
             let merged = superset.union(&subset);
-            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+        }
+
+        #[test]
+        fn subset_union_across_a_root_split_returns_superset() {
+            // Every subset key shares leading bit 0, so the subset root sits
+            // below d = 0 while the superset adds a leading-1 key and roots
+            // at d = 0. This exercises the da != db pointer-return path.
+            let mut base_keys = keys(0x1357_9000, 64);
+            for key in &mut base_keys {
+                key[0] &= 0x7F;
+            }
+            let mut extra = [0_u8; 32];
+            extra[0] = 0x80;
+
+            let subset = build(&base_keys);
+            let mut all_keys = base_keys;
+            all_keys.push(extra);
+            let superset = build(&all_keys);
+
+            let merged = subset.union(&superset);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            let merged = superset.union(&subset);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            assert_eq!((merged.root(), merged.count()), oracle_root(all_keys));
         }
 
         #[test]
         fn union_of_identical_sets_reuses_the_root() {
             let set = build(&keys(0xE55A_0000, 64));
             let merged = set.union(&set);
-            assert!(Arc::ptr_eq(&merged.root, &set.root));
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&set)));
+        }
+
+        #[test]
+        fn keys_sharing_255_bits_split_at_255() {
+            let first = [0_u8; 32];
+            let mut second = first;
+            second[31] = 0x01; // differ only at bit 255
+
+            let left = build(&[first]);
+            let right = build(&[second]);
+            let expected = oracle_root(vec![first, second]);
+            let merged = left.union(&right);
+            assert_eq!((merged.root(), merged.count()), expected);
+
+            let inserted = left.insert(second);
+            assert_eq!((inserted.root(), inserted.count()), expected);
+
+            let reversed = build(&[second, first]);
+            assert_eq!((reversed.root(), reversed.count()), expected);
+        }
+
+        #[test]
+        fn contains_tracks_membership_and_foreign_leaves() {
+            let member = keys(0x1122_3344, 1)[0];
+            let mut absent = member;
+            absent[31] ^= 0x01;
+            let set = build(&[member]);
+            assert!(set.contains(&member));
+            assert!(!set.contains(&absent));
+            assert!(!PatriciaCausalSet::empty().contains(&member));
+
+            let two = set.insert(absent);
+            assert!(two.contains(&member));
+            assert!(two.contains(&absent));
         }
 
         #[test]
@@ -4130,12 +4280,18 @@ pub mod patricia {
         fn empty_and_single_leaf_roots_are_stable() {
             let empty = PatriciaCausalSet::empty();
             assert_eq!(empty.count(), 0);
-            assert_eq!(empty.root(), empty_hash());
+            assert!(empty.is_empty());
+            assert_eq!(empty.root(), EMPTY_HASH);
 
             let key = [0xAB_u8; 32];
             let single = empty.insert(key);
             assert_eq!(single.count(), 1);
+            assert!(!single.is_empty());
             assert_eq!(single.root(), hash_parts(&[CAUSAL_LEAF_DST, &key]));
+
+            assert!(empty.union(&empty).is_empty());
+            let merged = empty.union(&single);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&single)));
         }
     }
 }
