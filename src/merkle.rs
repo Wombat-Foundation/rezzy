@@ -3565,7 +3565,7 @@ pub mod causal {
 /// The type is additive for now; the v1 [`causal::CausalSet`] remains the
 /// public reference until the proof and multiproof codecs move over.
 pub mod patricia {
-    use super::{hash_parts, Hash};
+    use super::{causal::CausalQueryKind, hash_parts, Hash};
     use alloc::{sync::Arc, vec::Vec};
 
     /// The number of key bits in the Patricia keyspace.
@@ -3706,6 +3706,7 @@ pub mod patricia {
         InvalidDivergence,
         UnmaskedPrefix,
         PrefixMismatch,
+        ClaimMismatch,
     }
 
     /// A persistent causal set backed by the Patricia trie.
@@ -3792,15 +3793,29 @@ pub mod patricia {
         /// `2k - 1` nodes instead of rehashing the top levels on every
         /// one of `k` inserts.
         pub fn extend<I: IntoIterator<Item = Hash>>(&mut self, keys: I) {
-            let batch: Vec<Hash> = keys.into_iter().collect();
-            if batch.len() >= BULK_INSERT_THRESHOLD {
-                let merged = self.union(&Self::from_keys(batch));
-                *self = merged;
+            let mut iter = keys.into_iter();
+            let mut buffer: [Option<Hash>; BULK_INSERT_THRESHOLD] = [None; BULK_INSERT_THRESHOLD];
+            let mut buffered = 0_usize;
+            for key in iter.by_ref() {
+                buffer[buffered] = Some(key);
+                buffered = buffered.saturating_add(1);
+                if buffered == BULK_INSERT_THRESHOLD {
+                    break;
+                }
+            }
+
+            if buffered < BULK_INSERT_THRESHOLD {
+                for key in buffer[..buffered].iter().flatten() {
+                    self.insert_mut(*key);
+                }
                 return;
             }
-            for key in batch {
-                self.insert_mut(key);
-            }
+
+            let mut batch = Vec::with_capacity(buffered.saturating_add(iter.size_hint().0));
+            batch.extend(buffer.iter().flatten().copied());
+            batch.extend(iter);
+            let merged = self.union(&Self::from_keys(batch));
+            *self = merged;
         }
 
         /// Builds the canonical trie for `keys` in one pass.
@@ -4174,45 +4189,24 @@ pub mod patricia {
         branch_node(usize::from(*depth), *prefix, left, right)
     }
 
-    /// Verifies a v2 single-key proof against `root` and `count`.
-    ///
-    /// Structural violations return `Err` before any parent hashing; a
-    /// well-formed proof that folds to a different root returns `Ok(false)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProofError`] when the step order, sibling counts, terminal
-    /// prefix, divergence range, or count sums violate the v2 proof rules.
-    pub fn verify_proof(
+    /// Validates a proof terminal and returns its `(hash, count)`.
+    fn terminal_commitment(
         key: &Hash,
-        proof: &CausalProof,
-        root: Hash,
-        count: u64,
-    ) -> Result<bool, ProofError> {
-        let mut previous_depth = None;
-        for step in &proof.steps {
-            if step.sibling_count == 0 {
-                return Err(ProofError::ZeroSiblingCount);
-            }
-            if previous_depth.is_some_and(|previous| step.depth <= previous) {
-                return Err(ProofError::NonIncreasingDepth);
-            }
-            previous_depth = Some(step.depth);
-        }
-
-        let parent_depth = proof.steps.last().map(|step| usize::from(step.depth));
-        let (mut hash, mut current_count) = match proof.terminal {
+        terminal: ProofTerminal,
+        parent_depth: Option<usize>,
+    ) -> Result<(Hash, u64), ProofError> {
+        match terminal {
             ProofTerminal::Empty => {
-                if !proof.steps.is_empty() {
+                if parent_depth.is_some() {
                     return Err(ProofError::EmptyWithSteps);
                 }
-                (EMPTY_HASH, 0)
+                Ok((EMPTY_HASH, 0))
             }
             ProofTerminal::Leaf { key: leaf_key } => {
                 if leaf_key != *key {
                     return Err(ProofError::PrefixMismatch);
                 }
-                (hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1)
+                Ok((hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1))
             }
             ProofTerminal::ForeignLeaf { key: leaf_key } => {
                 if leaf_key == *key {
@@ -4223,7 +4217,7 @@ pub mod patricia {
                         return Err(ProofError::PrefixMismatch);
                     }
                 }
-                (hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1)
+                Ok((hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1))
             }
             ProofTerminal::DivergedBranch {
                 depth,
@@ -4262,9 +4256,40 @@ pub mod patricia {
                     right_hash,
                     right_count,
                 );
-                (hash, total)
+                Ok((hash, total))
             }
-        };
+        }
+    }
+
+    /// Verifies a v2 single-key proof against `root` and `count`.
+    ///
+    /// Structural violations return `Err` before any parent hashing; a
+    /// well-formed proof that folds to a different root returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the step order, sibling counts, terminal
+    /// prefix, divergence range, or count sums violate the v2 proof rules.
+    pub fn verify_proof(
+        key: &Hash,
+        expected: CausalQueryKind,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        let mut previous_depth = None;
+        for step in &proof.steps {
+            if step.sibling_count == 0 {
+                return Err(ProofError::ZeroSiblingCount);
+            }
+            if previous_depth.is_some_and(|previous| step.depth <= previous) {
+                return Err(ProofError::NonIncreasingDepth);
+            }
+            previous_depth = Some(step.depth);
+        }
+
+        let parent_depth = proof.steps.last().map(|step| usize::from(step.depth));
+        let (mut hash, mut current_count) = terminal_commitment(key, proof.terminal, parent_depth)?;
 
         for step in proof.steps.iter().rev() {
             let depth = usize::from(step.depth);
@@ -4285,6 +4310,16 @@ pub mod patricia {
                 right_count,
             );
             current_count = total;
+        }
+
+        let proved = match proof.terminal {
+            ProofTerminal::Leaf { .. } => CausalQueryKind::Inclusion,
+            ProofTerminal::Empty
+            | ProofTerminal::ForeignLeaf { .. }
+            | ProofTerminal::DivergedBranch { .. } => CausalQueryKind::NonInclusion,
+        };
+        if proved != expected {
+            return Err(ProofError::ClaimMismatch);
         }
 
         Ok(hash == root && current_count == count)
@@ -4600,7 +4635,14 @@ pub mod patricia {
                 let proof = set.prove(key);
                 assert!(matches!(proof.terminal, ProofTerminal::Leaf { .. }));
                 assert!(
-                    verify_proof(key, &proof, set.root(), set.count()).unwrap(),
+                    verify_proof(
+                        key,
+                        CausalQueryKind::Inclusion,
+                        &proof,
+                        set.root(),
+                        set.count()
+                    )
+                    .unwrap(),
                     "membership proof failed"
                 );
             }
@@ -4608,7 +4650,14 @@ pub mod patricia {
                 let proof = set.prove(&key);
                 assert!(!matches!(proof.terminal, ProofTerminal::Leaf { .. }));
                 assert!(
-                    verify_proof(&key, &proof, set.root(), set.count()).unwrap(),
+                    verify_proof(
+                        &key,
+                        CausalQueryKind::NonInclusion,
+                        &proof,
+                        set.root(),
+                        set.count()
+                    )
+                    .unwrap(),
                     "non-inclusion proof failed"
                 );
             }
@@ -4616,11 +4665,25 @@ pub mod patricia {
             let empty = PatriciaCausalSet::empty();
             let proof = empty.prove(&members[0]);
             assert_eq!(proof.terminal, ProofTerminal::Empty);
-            assert!(verify_proof(&members[0], &proof, EMPTY_HASH, 0).unwrap());
+            assert!(verify_proof(
+                &members[0],
+                CausalQueryKind::NonInclusion,
+                &proof,
+                EMPTY_HASH,
+                0
+            )
+            .unwrap());
 
             let mut tampered = set.prove(&members[0]);
             tampered.steps[0].sibling_hash[0] ^= 1;
-            assert!(!verify_proof(&members[0], &tampered, set.root(), set.count()).unwrap());
+            assert!(!verify_proof(
+                &members[0],
+                CausalQueryKind::Inclusion,
+                &tampered,
+                set.root(),
+                set.count()
+            )
+            .unwrap());
         }
 
         #[test]
@@ -4633,7 +4696,14 @@ pub mod patricia {
             let one = build(&[member]);
             let proof = one.prove(&absent);
             assert!(matches!(proof.terminal, ProofTerminal::ForeignLeaf { .. }));
-            assert!(verify_proof(&absent, &proof, one.root(), one.count()).unwrap());
+            assert!(verify_proof(
+                &absent,
+                CausalQueryKind::NonInclusion,
+                &proof,
+                one.root(),
+                one.count()
+            )
+            .unwrap());
 
             // Two keys sharing 255 bits: the root branch is at d = 255, so a
             // query diverging above it is a DivergedBranch terminal.
@@ -4647,7 +4717,14 @@ pub mod patricia {
                 proof.terminal,
                 ProofTerminal::DivergedBranch { depth: 255, .. }
             ));
-            assert!(verify_proof(&diverging, &proof, two.root(), two.count()).unwrap());
+            assert!(verify_proof(
+                &diverging,
+                CausalQueryKind::NonInclusion,
+                &proof,
+                two.root(),
+                two.count()
+            )
+            .unwrap());
         }
 
         #[test]
@@ -4660,7 +4737,9 @@ pub mod patricia {
                 sibling_count: 1,
             };
             let leaf = ProofTerminal::Leaf { key };
-            let check = |proof: &CausalProof| verify_proof(&key, proof, EMPTY_HASH, 0).unwrap_err();
+            let check = |proof: &CausalProof| {
+                verify_proof(&key, CausalQueryKind::NonInclusion, proof, EMPTY_HASH, 0).unwrap_err()
+            };
 
             let empty_with_steps = CausalProof {
                 steps: vec![step(0)],
@@ -4735,6 +4814,24 @@ pub mod patricia {
                 terminal: ProofTerminal::Leaf { key: other },
             };
             assert_eq!(check(&leaf_mismatch), ProofError::PrefixMismatch);
+        }
+
+        #[test]
+        fn single_key_proof_rejects_the_wrong_claim_kind() {
+            let key = keys(0xABCD_0000, 1)[0];
+            let set = build(&[key]);
+            let proof = set.prove(&key);
+            assert_eq!(
+                verify_proof(
+                    &key,
+                    CausalQueryKind::NonInclusion,
+                    &proof,
+                    set.root(),
+                    set.count()
+                )
+                .unwrap_err(),
+                ProofError::ClaimMismatch
+            );
         }
 
         #[test]
