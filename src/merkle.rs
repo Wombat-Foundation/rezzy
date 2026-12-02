@@ -545,6 +545,13 @@ pub mod causal {
     /// level per bit of a 32-byte (256-bit) event-ID digest key.
     pub const CAUSAL_DEPTH: usize = 256;
 
+    /// Maximum number of keys accepted in one causal multiproof.
+    ///
+    /// This bounds verifier work to at most
+    /// `CAUSAL_DEPTH * MAX_MULTIPROOF_QUERIES` node hashes (262,144),
+    /// independent of how the proof is encoded.
+    pub const MAX_MULTIPROOF_QUERIES: usize = 1024;
+
     const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
     const CAUSAL_NODE_DST: &[u8] = b"msc4511:causal-node:blake3:v1";
     const CAUSAL_EMPTY_LEAF_DST: &[u8] = b"msc4511:causal-empty-leaf:blake3:v1";
@@ -684,6 +691,31 @@ pub mod causal {
     pub struct CausalProofStep {
         pub hash: Hash,
         pub count: u64,
+    }
+
+    /// Whether a causal multiproof query asks for membership or absence.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum CausalQueryKind {
+        Inclusion,
+        NonInclusion,
+    }
+
+    /// One sorted key claim in a causal multiproof.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct CausalQuery {
+        pub key: Hash,
+        pub kind: CausalQueryKind,
+        pub terminal_depth: u16,
+    }
+
+    /// A canonical shared-witness proof for several causal-trie queries.
+    ///
+    /// `queries` are strictly sorted by key bytes. `witnesses` follow the
+    /// root-first depth-first walk described by the MSC4511C multiproof note.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CausalMultiproof {
+        pub queries: Vec<CausalQuery>,
+        pub witnesses: Vec<CompressedCausalStep>,
     }
 
     impl CausalSet {
@@ -845,7 +877,7 @@ pub mod causal {
     /// Runs of consecutive canonical-empty siblings are collapsed into a
     /// single `EmptyRun` entry; non-empty steps are emitted individually
     /// as `Step`.
-    #[derive(Debug)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum CompressedCausalStep {
         /// A non-empty sibling step (hash and count are explicit).
         Step(CausalProofStep),
@@ -901,6 +933,22 @@ pub mod causal {
         /// that adjacent `EmptyRun` rejection does: every step in a
         /// compressed path is either non-empty or part of a maximal run.
         NonCanonicalStep,
+        /// A multiproof contains no queries.
+        NoQueries,
+        /// A multiproof contains more than [`MAX_MULTIPROOF_QUERIES`] queries.
+        TooManyQueries,
+        /// Query keys are duplicated or not in strictly ascending order.
+        UnsortedQueries,
+        /// Query terminals conflict within one shared trie prefix.
+        TerminalConflict,
+        /// A non-inclusion terminal could have stopped at a shallower depth.
+        NonMinimalTerminal,
+        /// An empty run extends beyond its maximal single-child segment.
+        RunCrossesSegment,
+        /// The binary encoding contains an unknown query or witness tag.
+        UnknownTag,
+        /// Untrusted sibling counts overflow while rebuilding a node.
+        CountOverflow,
     }
 
     impl core::fmt::Display for CausalProofError {
@@ -935,6 +983,25 @@ pub mod causal {
                     "causal proof: step carries canonical-empty value; \
                                  use EmptyRun instead",
                 ),
+                Self::NoQueries => f.write_str("causal multiproof: no queries"),
+                Self::TooManyQueries => write!(
+                    f,
+                    "causal multiproof: query count exceeds {MAX_MULTIPROOF_QUERIES}"
+                ),
+                Self::UnsortedQueries => {
+                    f.write_str("causal multiproof: query keys are not strictly sorted")
+                }
+                Self::TerminalConflict => {
+                    f.write_str("causal multiproof: conflicting query terminals")
+                }
+                Self::NonMinimalTerminal => {
+                    f.write_str("causal multiproof: non-minimal non-inclusion terminal")
+                }
+                Self::RunCrossesSegment => {
+                    f.write_str("causal multiproof: empty run crosses a proof-tree segment")
+                }
+                Self::UnknownTag => f.write_str("causal multiproof: unknown encoding tag"),
+                Self::CountOverflow => f.write_str("causal multiproof: subtree count overflow"),
             }
         }
     }
@@ -1149,6 +1216,676 @@ pub mod causal {
             root,
             count,
         ))
+    }
+
+    /// One witness slot in the multiproof walk, in the order the verifier
+    /// consumes it.
+    ///
+    /// `depth` is the sibling depth (the depth of the off-tree subtree).
+    /// `segment` identifies the maximal single-witness chain the slot
+    /// belongs to, so an `EmptyRun` cannot cross a branch or a terminal.
+    #[derive(Clone, Copy)]
+    struct MultiproofPlanSlot {
+        depth: u16,
+        segment: u32,
+    }
+
+    /// Validates the query set independent of any witness data.
+    fn validate_multiproof_queries(queries: &[CausalQuery]) -> Result<(), CausalProofError> {
+        if queries.is_empty() {
+            return Err(CausalProofError::NoQueries);
+        }
+        if queries.len() > MAX_MULTIPROOF_QUERIES {
+            return Err(CausalProofError::TooManyQueries);
+        }
+        for (index, query) in queries.iter().enumerate() {
+            if query.terminal_depth as usize > CAUSAL_DEPTH {
+                return Err(CausalProofError::InvalidDepth(query.terminal_depth));
+            }
+            if query.kind == CausalQueryKind::Inclusion
+                && query.terminal_depth as usize != CAUSAL_DEPTH
+            {
+                return Err(CausalProofError::InvalidDepth(query.terminal_depth));
+            }
+            if index > 0 && queries[index.saturating_sub(1)].key >= query.key {
+                return Err(CausalProofError::UnsortedQueries);
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds the ordered witness-slot plan from the queries alone.
+    ///
+    /// This mirrors the verifier's walk, so a run in the witness stream can
+    /// be checked against the exact segment it is allowed to cover. Segment
+    /// ids are allocated in depth-first order and must match the builder's
+    /// allocation; `next_segment` starts at 1 because 0 is the root chain.
+    fn plan_multiproof(
+        depth: usize,
+        queries: &[CausalQuery],
+        segment: u32,
+        next_segment: &mut u32,
+        slots: &mut Vec<MultiproofPlanSlot>,
+    ) -> Result<(), CausalProofError> {
+        debug_assert!(!queries.is_empty());
+        if queries
+            .iter()
+            .any(|query| query.terminal_depth as usize == depth)
+        {
+            if queries
+                .iter()
+                .any(|query| query.terminal_depth as usize != depth)
+            {
+                return Err(CausalProofError::TerminalConflict);
+            }
+            return Ok(());
+        }
+        if depth >= CAUSAL_DEPTH {
+            return Err(CausalProofError::TerminalConflict);
+        }
+        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+        let (left, right) = queries.split_at(cut);
+        if left.is_empty() || right.is_empty() {
+            slots.push(MultiproofPlanSlot {
+                depth: depth_u16(depth.wrapping_add(1)),
+                segment,
+            });
+            let child = if left.is_empty() { right } else { left };
+            plan_multiproof(depth.saturating_add(1), child, segment, next_segment, slots)?;
+        } else {
+            let left_segment = *next_segment;
+            *next_segment = next_segment.wrapping_add(1);
+            let right_segment = *next_segment;
+            *next_segment = next_segment.wrapping_add(1);
+            plan_multiproof(
+                depth.saturating_add(1),
+                left,
+                left_segment,
+                next_segment,
+                slots,
+            )?;
+            plan_multiproof(
+                depth.saturating_add(1),
+                right,
+                right_segment,
+                next_segment,
+                slots,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Expands compressed witnesses into one value per plan slot.
+    fn expand_multiproof_witnesses(
+        witnesses: &[CompressedCausalStep],
+        plan: &[MultiproofPlanSlot],
+    ) -> Result<Vec<CausalProofStep>, CausalProofError> {
+        let empty = empty_table();
+        let mut values: Vec<CausalProofStep> = Vec::with_capacity(plan.len());
+        let mut last_run_segment: Option<u32> = None;
+
+        for witness in witnesses {
+            if values.len() >= plan.len() {
+                return Err(CausalProofError::ExcessData);
+            }
+            let slot = plan[values.len()];
+            match *witness {
+                CompressedCausalStep::Step(step) => {
+                    let depth = slot.depth as usize;
+                    if step.count == 0 && step.hash == empty[depth] {
+                        return Err(CausalProofError::NonCanonicalStep);
+                    }
+                    values.push(step);
+                    last_run_segment = None;
+                }
+                CompressedCausalStep::EmptyRun {
+                    start_depth,
+                    length,
+                } => {
+                    let start = start_depth as usize;
+                    let len = length as usize;
+                    if len == 0 {
+                        return Err(CausalProofError::Truncated);
+                    }
+                    if start == 0 || start > CAUSAL_DEPTH {
+                        return Err(CausalProofError::InvalidDepth(start_depth));
+                    }
+                    if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
+                        return Err(CausalProofError::InvalidDepth(start_depth));
+                    }
+                    if start != slot.depth as usize {
+                        return Err(CausalProofError::NonContiguousRun {
+                            expected_sibling_depth: slot.depth as usize,
+                            actual_start: start,
+                        });
+                    }
+                    let segment = slot.segment;
+                    let remaining = plan[values.len()..]
+                        .iter()
+                        .take_while(|candidate| candidate.segment == segment)
+                        .count();
+                    if len > remaining {
+                        return Err(CausalProofError::RunCrossesSegment);
+                    }
+                    if last_run_segment == Some(segment) {
+                        return Err(CausalProofError::NonMaximalRun);
+                    }
+                    for offset in 0..len {
+                        values.push(CausalProofStep {
+                            hash: empty[start.saturating_add(offset)],
+                            count: 0,
+                        });
+                    }
+                    last_run_segment = Some(segment);
+                }
+            }
+        }
+
+        if values.len() != plan.len() {
+            return Err(CausalProofError::Truncated);
+        }
+        Ok(values)
+    }
+
+    /// Rebuilds a proof-tree node from the query slice and expanded witness
+    /// values, validating terminal consistency and non-minimality.
+    fn rebuild_multiproof_node(
+        depth: usize,
+        queries: &[CausalQuery],
+        values: &mut core::slice::Iter<'_, CausalProofStep>,
+        empty: &EmptyTable,
+    ) -> Result<(Hash, u64), CausalProofError> {
+        if queries
+            .iter()
+            .any(|query| query.terminal_depth as usize == depth)
+        {
+            if queries
+                .iter()
+                .any(|query| query.terminal_depth as usize != depth)
+            {
+                return Err(CausalProofError::TerminalConflict);
+            }
+            if depth == CAUSAL_DEPTH {
+                return match queries[0].kind {
+                    CausalQueryKind::Inclusion => Ok((causal_leaf(queries[0].key), 1)),
+                    CausalQueryKind::NonInclusion => Ok((empty[depth], 0)),
+                };
+            }
+            return Ok((empty[depth], 0));
+        }
+        if depth >= CAUSAL_DEPTH {
+            return Err(CausalProofError::TerminalConflict);
+        }
+
+        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+        let (left_queries, right_queries) = queries.split_at(cut);
+
+        let mut left: Option<(Hash, u64)> = None;
+        let mut right: Option<(Hash, u64)> = None;
+        if left_queries.is_empty() {
+            let step = values.next().ok_or(CausalProofError::Truncated)?;
+            left = Some((step.hash, step.count));
+        }
+        if right_queries.is_empty() {
+            let step = values.next().ok_or(CausalProofError::Truncated)?;
+            right = Some((step.hash, step.count));
+        }
+        if !left_queries.is_empty() {
+            left = Some(rebuild_multiproof_node(
+                depth.saturating_add(1),
+                left_queries,
+                values,
+                empty,
+            )?);
+        }
+        if !right_queries.is_empty() {
+            right = Some(rebuild_multiproof_node(
+                depth.saturating_add(1),
+                right_queries,
+                values,
+                empty,
+            )?);
+        }
+
+        let (left_hash, left_count) = left.ok_or(CausalProofError::Truncated)?;
+        let (right_hash, right_count) = right.ok_or(CausalProofError::Truncated)?;
+        let count = left_count
+            .checked_add(right_count)
+            .ok_or(CausalProofError::CountOverflow)?;
+        let hash = causal_node(
+            depth_u16(depth),
+            left_hash,
+            left_count,
+            right_hash,
+            right_count,
+        );
+        // A proof-tree node must not reconstruct to a canonical empty
+        // subtree: the walk should have terminated at its parent.
+        if count == 0 && hash == empty[depth] {
+            return Err(CausalProofError::NonMinimalTerminal);
+        }
+        Ok((hash, count))
+    }
+
+    /// Verifies a canonical causal multiproof against a trusted root/count.
+    ///
+    /// Structural failures return [`Err`]; a well-formed proof that rebuilds
+    /// a different root or count returns `Ok(false)`, matching the
+    /// single-key compressed verifiers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CausalProofError`] for a malformed or non-canonical proof.
+    pub fn verify_causal_multiproof(
+        proof: &CausalMultiproof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, CausalProofError> {
+        validate_multiproof_queries(&proof.queries)?;
+        let mut slots = Vec::new();
+        let mut next_segment = 1u32;
+        plan_multiproof(0, &proof.queries, 0, &mut next_segment, &mut slots)?;
+        let values = expand_multiproof_witnesses(&proof.witnesses, &slots)?;
+        let empty = empty_table();
+        let mut iter = values.iter();
+        let (hash, rebuilt_count) = rebuild_multiproof_node(0, &proof.queries, &mut iter, &empty)?;
+        if iter.next().is_some() {
+            return Err(CausalProofError::ExcessData);
+        }
+        Ok(hash == root && rebuilt_count == count)
+    }
+
+    fn flush_multiproof_run(
+        witnesses: &mut Vec<CompressedCausalStep>,
+        run: &mut Option<(u16, u16, u32)>,
+    ) {
+        if let Some((start_depth, length, _segment)) = run.take() {
+            witnesses.push(CompressedCausalStep::EmptyRun {
+                start_depth,
+                length,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_multiproof_witness(
+        witnesses: &mut Vec<CompressedCausalStep>,
+        run: &mut Option<(u16, u16, u32)>,
+        hash: Hash,
+        count: u64,
+        depth: u16,
+        segment: u32,
+        empty: &EmptyTable,
+    ) {
+        let is_empty = count == 0 && hash == empty[depth as usize];
+        if is_empty {
+            match run {
+                Some((start, length, run_segment))
+                    if *run_segment == segment && start.saturating_add(*length) == depth =>
+                {
+                    *length = length.saturating_add(1);
+                }
+                _ => {
+                    flush_multiproof_run(witnesses, run);
+                    *run = Some((depth, 1, segment));
+                }
+            }
+        } else {
+            flush_multiproof_run(witnesses, run);
+            witnesses.push(CompressedCausalStep::Step(CausalProofStep { hash, count }));
+        }
+    }
+
+    fn read_multiproof_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, CausalProofError> {
+        let byte = *bytes.get(*cursor).ok_or(CausalProofError::Truncated)?;
+        *cursor = cursor.wrapping_add(1);
+        Ok(byte)
+    }
+
+    fn read_multiproof_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, CausalProofError> {
+        let slice = bytes
+            .get(*cursor..cursor.saturating_add(2))
+            .ok_or(CausalProofError::Truncated)?;
+        *cursor = cursor.wrapping_add(2);
+        Ok(u16::from_be_bytes([slice[0], slice[1]]))
+    }
+
+    fn read_multiproof_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, CausalProofError> {
+        let slice = bytes
+            .get(*cursor..cursor.saturating_add(4))
+            .ok_or(CausalProofError::Truncated)?;
+        *cursor = cursor.wrapping_add(4);
+        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    fn read_multiproof_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, CausalProofError> {
+        let slice = bytes
+            .get(*cursor..cursor.saturating_add(8))
+            .ok_or(CausalProofError::Truncated)?;
+        *cursor = cursor.wrapping_add(8);
+        Ok(u64::from_be_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    }
+
+    fn read_multiproof_hash(bytes: &[u8], cursor: &mut usize) -> Result<Hash, CausalProofError> {
+        let slice = bytes
+            .get(*cursor..cursor.saturating_add(32))
+            .ok_or(CausalProofError::Truncated)?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(slice);
+        *cursor = cursor.wrapping_add(32);
+        Ok(hash)
+    }
+
+    impl CausalMultiproof {
+        /// Encodes the proof in the fixed big-endian layout from the design
+        /// note: `u16(q)`, queries, `u32(w)`, witnesses.
+        #[must_use]
+        pub fn encode(&self) -> Vec<u8> {
+            let capacity = 6_usize
+                .saturating_add(self.queries.len().saturating_mul(35))
+                .saturating_add(self.witnesses.len().saturating_mul(41));
+            let mut out = Vec::with_capacity(capacity);
+            let query_count = u16::try_from(self.queries.len()).unwrap_or(u16::MAX);
+            out.extend_from_slice(&query_count.to_be_bytes());
+            for query in &self.queries {
+                out.extend_from_slice(&query.key);
+                out.push(match query.kind {
+                    CausalQueryKind::Inclusion => 0x00,
+                    CausalQueryKind::NonInclusion => 0x01,
+                });
+                out.extend_from_slice(&query.terminal_depth.to_be_bytes());
+            }
+            let witness_count = u32::try_from(self.witnesses.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&witness_count.to_be_bytes());
+            for witness in &self.witnesses {
+                match *witness {
+                    CompressedCausalStep::Step(step) => {
+                        out.push(0x00);
+                        out.extend_from_slice(&step.hash);
+                        out.extend_from_slice(&step.count.to_be_bytes());
+                    }
+                    CompressedCausalStep::EmptyRun {
+                        start_depth,
+                        length,
+                    } => {
+                        out.push(0x01);
+                        out.extend_from_slice(&start_depth.to_be_bytes());
+                        out.extend_from_slice(&length.to_be_bytes());
+                    }
+                }
+            }
+            out
+        }
+
+        /// Decodes and structurally validates a proof from [`Self::encode`]
+        /// output. Trailing bytes and truncated input are rejected.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalProofError`] for malformed, non-canonical, or
+        /// incomplete input.
+        pub fn decode(bytes: &[u8]) -> Result<Self, CausalProofError> {
+            let mut cursor = 0usize;
+            let query_count = read_multiproof_u16(bytes, &mut cursor)? as usize;
+            if query_count == 0 {
+                return Err(CausalProofError::NoQueries);
+            }
+            if query_count > MAX_MULTIPROOF_QUERIES {
+                return Err(CausalProofError::TooManyQueries);
+            }
+
+            let mut queries = Vec::with_capacity(query_count);
+            for _ in 0..query_count {
+                let key = read_multiproof_hash(bytes, &mut cursor)?;
+                let kind = match read_multiproof_u8(bytes, &mut cursor)? {
+                    0x00 => CausalQueryKind::Inclusion,
+                    0x01 => CausalQueryKind::NonInclusion,
+                    _ => return Err(CausalProofError::UnknownTag),
+                };
+                let terminal_depth = read_multiproof_u16(bytes, &mut cursor)?;
+                queries.push(CausalQuery {
+                    key,
+                    kind,
+                    terminal_depth,
+                });
+            }
+            validate_multiproof_queries(&queries)?;
+
+            let witness_count = read_multiproof_u32(bytes, &mut cursor)? as usize;
+            // The hard size bound is derived from the query count: at most
+            // 256q Step entries and at most 256q + 2q - 1 EmptyRun entries.
+            // Check it before consuming attacker-controlled witness data.
+            let max_witnesses = query_count.saturating_mul(514).saturating_sub(1);
+            if witness_count > max_witnesses {
+                return Err(CausalProofError::ExcessData);
+            }
+            let mut witnesses = Vec::new();
+            for _ in 0..witness_count {
+                match read_multiproof_u8(bytes, &mut cursor)? {
+                    0x00 => {
+                        let hash = read_multiproof_hash(bytes, &mut cursor)?;
+                        let count = read_multiproof_u64(bytes, &mut cursor)?;
+                        witnesses.push(CompressedCausalStep::Step(CausalProofStep { hash, count }));
+                    }
+                    0x01 => {
+                        let start_depth = read_multiproof_u16(bytes, &mut cursor)?;
+                        let length = read_multiproof_u16(bytes, &mut cursor)?;
+                        if length == 0 {
+                            return Err(CausalProofError::Truncated);
+                        }
+                        if start_depth == 0 || start_depth as usize > CAUSAL_DEPTH {
+                            return Err(CausalProofError::InvalidDepth(start_depth));
+                        }
+                        if (start_depth as usize)
+                            .saturating_add(length as usize)
+                            .saturating_sub(1)
+                            > CAUSAL_DEPTH
+                        {
+                            return Err(CausalProofError::InvalidDepth(start_depth));
+                        }
+                        witnesses.push(CompressedCausalStep::EmptyRun {
+                            start_depth,
+                            length,
+                        });
+                    }
+                    _ => return Err(CausalProofError::UnknownTag),
+                }
+            }
+
+            if cursor != bytes.len() {
+                return Err(CausalProofError::ExcessData);
+            }
+            Ok(Self { queries, witnesses })
+        }
+    }
+
+    impl CausalSet {
+        /// Returns the minimal canonical-empty terminal depth for an absent
+        /// key: the first depth on its path whose subtree is empty.
+        fn non_inclusion_terminal_depth(&self, key: &Hash) -> usize {
+            if self.keys.is_empty() {
+                return 0;
+            }
+            let mut prefix = [0u8; 32];
+            for depth in 0..CAUSAL_DEPTH {
+                let child_depth = depth_u16(depth.wrapping_add(1));
+                let (_, child_prefix) = Self::step_prefixes(prefix, key, depth);
+                let is_empty = self
+                    .nodes
+                    .get(&(child_depth, child_prefix))
+                    .is_none_or(|(_, count)| *count == 0);
+                if is_empty {
+                    return depth.wrapping_add(1);
+                }
+                prefix = child_prefix;
+            }
+            CAUSAL_DEPTH
+        }
+
+        /// Builds the ascending query list for `keys`, choosing inclusion or
+        /// minimal non-inclusion from membership.
+        fn queries_for_multiproof(
+            &self,
+            keys: &[Hash],
+        ) -> Result<Vec<CausalQuery>, CausalProofError> {
+            if keys.is_empty() {
+                return Err(CausalProofError::NoQueries);
+            }
+            if keys.len() > MAX_MULTIPROOF_QUERIES {
+                return Err(CausalProofError::TooManyQueries);
+            }
+            for pair in keys.windows(2) {
+                if pair[0] >= pair[1] {
+                    return Err(CausalProofError::UnsortedQueries);
+                }
+            }
+
+            let mut queries = Vec::with_capacity(keys.len());
+            for key in keys {
+                if self.keys.contains(key) {
+                    queries.push(CausalQuery {
+                        key: *key,
+                        kind: CausalQueryKind::Inclusion,
+                        terminal_depth: depth_u16(CAUSAL_DEPTH),
+                    });
+                } else {
+                    queries.push(CausalQuery {
+                        key: *key,
+                        kind: CausalQueryKind::NonInclusion,
+                        terminal_depth: depth_u16(self.non_inclusion_terminal_depth(key)),
+                    });
+                }
+            }
+            Ok(queries)
+        }
+
+        /// Walks the trie alongside the query set, emitting off-tree
+        /// witnesses in witness-first depth-first order.
+        #[allow(clippy::too_many_arguments)]
+        fn emit_multiproof(
+            &self,
+            depth: usize,
+            prefix: [u8; 32],
+            queries: &[CausalQuery],
+            segment: u32,
+            next_segment: &mut u32,
+            empty: &EmptyTable,
+            witnesses: &mut Vec<CompressedCausalStep>,
+            run: &mut Option<(u16, u16, u32)>,
+        ) -> Result<(), CausalProofError> {
+            let terminates = queries
+                .iter()
+                .any(|query| query.terminal_depth as usize == depth);
+            if terminates {
+                flush_multiproof_run(witnesses, run);
+                return Ok(());
+            }
+            if depth >= CAUSAL_DEPTH {
+                return Err(CausalProofError::TerminalConflict);
+            }
+
+            let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+            let (left_queries, right_queries) = queries.split_at(cut);
+            let byte_idx = depth / 8;
+            let bit = 1_u8 << 7_usize.wrapping_sub(depth % 8);
+
+            if left_queries.is_empty() || right_queries.is_empty() {
+                let (sibling_prefix, child_prefix, child_queries) = if left_queries.is_empty() {
+                    let mut sibling_prefix = prefix;
+                    sibling_prefix[byte_idx] &= !bit;
+                    let mut child_prefix = prefix;
+                    child_prefix[byte_idx] |= bit;
+                    (sibling_prefix, child_prefix, right_queries)
+                } else {
+                    let mut sibling_prefix = prefix;
+                    sibling_prefix[byte_idx] |= bit;
+                    let mut child_prefix = prefix;
+                    child_prefix[byte_idx] &= !bit;
+                    (sibling_prefix, child_prefix, left_queries)
+                };
+                let child_depth = depth_u16(depth.wrapping_add(1));
+                let (hash, count) = self
+                    .nodes
+                    .get(&(child_depth, sibling_prefix))
+                    .copied()
+                    .unwrap_or((empty[depth.wrapping_add(1)], 0));
+                push_multiproof_witness(witnesses, run, hash, count, child_depth, segment, empty);
+                self.emit_multiproof(
+                    depth.saturating_add(1),
+                    child_prefix,
+                    child_queries,
+                    segment,
+                    next_segment,
+                    empty,
+                    witnesses,
+                    run,
+                )?;
+            } else {
+                flush_multiproof_run(witnesses, run);
+                let left_segment = *next_segment;
+                *next_segment = next_segment.wrapping_add(1);
+                let right_segment = *next_segment;
+                *next_segment = next_segment.wrapping_add(1);
+                let mut left_prefix = prefix;
+                left_prefix[byte_idx] &= !bit;
+                let mut right_prefix = prefix;
+                right_prefix[byte_idx] |= bit;
+                self.emit_multiproof(
+                    depth.saturating_add(1),
+                    left_prefix,
+                    left_queries,
+                    left_segment,
+                    next_segment,
+                    empty,
+                    witnesses,
+                    run,
+                )?;
+                self.emit_multiproof(
+                    depth.saturating_add(1),
+                    right_prefix,
+                    right_queries,
+                    right_segment,
+                    next_segment,
+                    empty,
+                    witnesses,
+                    run,
+                )?;
+            }
+            Ok(())
+        }
+
+        /// Builds a canonical multiproof for `keys`.
+        ///
+        /// `keys` must be strictly ascending; membership decides the query
+        /// kind and non-inclusion terminal depth. The returned proof is not
+        /// self-describing: supply `self.root()` and `self.count()` to
+        /// [`verify_causal_multiproof`].
+        ///
+        /// # Errors
+        ///
+        /// Returns [`CausalProofError`] if `keys` is empty, too long, or
+        /// not strictly ascending.
+        pub fn multiproof(&self, keys: &[Hash]) -> Result<CausalMultiproof, CausalProofError> {
+            let queries = self.queries_for_multiproof(keys)?;
+            let empty = empty_table();
+            let mut witnesses = Vec::new();
+            let mut next_segment = 1u32;
+            let mut run: Option<(u16, u16, u32)> = None;
+            self.emit_multiproof(
+                0,
+                [0u8; 32],
+                &queries,
+                0,
+                &mut next_segment,
+                &empty,
+                &mut witnesses,
+                &mut run,
+            )?;
+            flush_multiproof_run(&mut witnesses, &mut run);
+            Ok(CausalMultiproof { queries, witnesses })
+        }
     }
 
     impl CausalSet {
@@ -1990,6 +2727,430 @@ pub mod causal {
                 root,
                 count
             ));
+        }
+
+        // ---- Multiproofs ---------------------------------------------------
+
+        fn set_from_keys(keys: &[Hash]) -> CausalSet {
+            let mut set = CausalSet::empty();
+            for &key in keys {
+                set.insert_mut(key);
+            }
+            set
+        }
+
+        /// Builds and verifies a multiproof, then cross-checks every query
+        /// result against the independent single-key proof.
+        fn assert_multiproof_ok(set: &CausalSet, keys: &[Hash]) {
+            let proof = set.multiproof(keys).expect("build multiproof");
+            let verdict = verify_causal_multiproof(&proof, set.root(), set.count())
+                .expect("structurally valid multiproof");
+            assert!(verdict, "multiproof did not verify");
+
+            for query in &proof.queries {
+                match query.kind {
+                    CausalQueryKind::Inclusion => {
+                        let (path, root, count) =
+                            set.inclusion_proof(&query.key).expect("query is a member");
+                        assert!(verify_causal_inclusion(&query.key, &path, root, count));
+                    }
+                    CausalQueryKind::NonInclusion => {
+                        let (path, depth, root, count) = set
+                            .non_inclusion_proof(&query.key)
+                            .expect("query is absent");
+                        assert_eq!(depth, query.terminal_depth as usize);
+                        assert!(verify_causal_non_inclusion(
+                            &query.key, depth, &path, root, count
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn plan_and_expand(proof: &CausalMultiproof) -> Vec<CausalProofStep> {
+            let mut slots = Vec::new();
+            let mut next_segment = 1u32;
+            plan_multiproof(0, &proof.queries, 0, &mut next_segment, &mut slots).expect("plan");
+            expand_multiproof_witnesses(&proof.witnesses, &slots).expect("expand")
+        }
+
+        #[test]
+        fn multiproof_single_query_matches_single_key_path() {
+            let members = [bit_key(7), bit_key(8), bit_key(255)];
+            let set = set_from_keys(&members);
+
+            for &key in &members {
+                let proof = set.multiproof(&[key]).unwrap();
+                assert_eq!(proof.queries.len(), 1);
+                assert_eq!(proof.queries[0].kind, CausalQueryKind::Inclusion);
+                let (path, _, _) = set.inclusion_proof(&key).unwrap();
+                let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
+                assert_eq!(plan_and_expand(&proof), reversed);
+                assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+            }
+
+            let absent = bit_key(47);
+            let proof = set.multiproof(&[absent]).unwrap();
+            assert_eq!(proof.queries[0].kind, CausalQueryKind::NonInclusion);
+            let (path, depth, _, _) = set.non_inclusion_proof(&absent).unwrap();
+            assert_eq!(depth, proof.queries[0].terminal_depth as usize);
+            let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
+            assert_eq!(plan_and_expand(&proof), reversed);
+            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+        }
+
+        #[test]
+        fn multiproof_exhaustive_small_tries() {
+            let pool = [bit_key(0), bit_key(1), bit_key(2), bit_key(255)];
+            for membership in 0u8..16 {
+                let members: Vec<Hash> = pool
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| membership & (1 << index) != 0)
+                    .map(|(_, key)| *key)
+                    .collect();
+                let set = set_from_keys(&members);
+                for query_mask in 1u8..16 {
+                    let mut queries: Vec<Hash> = pool
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| query_mask & (1 << index) != 0)
+                        .map(|(_, key)| *key)
+                        .collect();
+                    queries.sort_unstable();
+                    assert_multiproof_ok(&set, &queries);
+                }
+            }
+        }
+
+        #[test]
+        fn multiproof_mixed_dense_verifies_and_size_bound_holds() {
+            let members = dense_keys(0x5EED_1234_ABCD_0001, 32);
+            let set = set_from_keys(&members);
+            let mut sorted = members.clone();
+            sorted.sort_unstable();
+
+            let mut queries: Vec<Hash> = sorted.iter().copied().step_by(3).collect();
+            queries.extend(dense_keys(0x5EED_1234_ABCD_0002, 8));
+            queries.sort_unstable();
+            queries.dedup();
+            assert_multiproof_ok(&set, &queries);
+
+            let proof = set.multiproof(&queries).unwrap();
+            let steps = proof
+                .witnesses
+                .iter()
+                .filter(|witness| matches!(witness, CompressedCausalStep::Step(_)))
+                .count();
+            let expanded: usize = proof
+                .witnesses
+                .iter()
+                .map(|witness| match witness {
+                    CompressedCausalStep::Step(_) => 1,
+                    CompressedCausalStep::EmptyRun { length, .. } => *length as usize,
+                })
+                .sum();
+            assert!(expanded <= CAUSAL_DEPTH * queries.len());
+            let encoded = proof.encode();
+            assert!(encoded.len() <= 1 + 45 * queries.len() + 46 * steps);
+
+            let decoded = CausalMultiproof::decode(&encoded).unwrap();
+            assert_eq!(decoded, proof);
+            assert_eq!(decoded.encode(), encoded);
+        }
+
+        #[test]
+        fn multiproof_mutations_never_verify() {
+            let key = bit_key(0);
+            let set = set_from_keys(&[key]);
+            let proof = set.multiproof(&[key]).unwrap();
+            let bytes = proof.encode();
+            for index in 0..bytes.len() {
+                for bit in 0..8 {
+                    let mut mutated = bytes.clone();
+                    mutated[index] ^= 1 << bit;
+                    if let Ok(decoded) = CausalMultiproof::decode(&mutated) {
+                        let verdict = verify_causal_multiproof(&decoded, set.root(), set.count())
+                            .unwrap_or(false);
+                        assert!(
+                            !verdict,
+                            "mutation at byte {index} bit {bit} still verified"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn multiproof_rejects_bad_query_sets() {
+            let set = set_from_keys(&[bit_key(7), bit_key(8)]);
+            assert!(matches!(
+                set.multiproof(&[]),
+                Err(CausalProofError::NoQueries)
+            ));
+            assert!(matches!(
+                set.multiproof(&[bit_key(0), [0u8; 32]]),
+                Err(CausalProofError::UnsortedQueries)
+            ));
+            assert!(matches!(
+                set.multiproof(&[bit_key(7), bit_key(7)]),
+                Err(CausalProofError::UnsortedQueries)
+            ));
+
+            let mut too_many = dense_keys(0x1111_2222_3333_4444, MAX_MULTIPROOF_QUERIES + 8);
+            too_many.sort_unstable();
+            too_many.dedup();
+            assert!(too_many.len() > MAX_MULTIPROOF_QUERIES);
+            assert!(matches!(
+                set.multiproof(&too_many),
+                Err(CausalProofError::TooManyQueries)
+            ));
+
+            let mut proof = set.multiproof(&[bit_key(7)]).unwrap();
+            proof.queries[0].terminal_depth = 100;
+            assert!(matches!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                Err(CausalProofError::InvalidDepth(100))
+            ));
+        }
+
+        #[test]
+        fn multiproof_rejects_non_minimal_terminal() {
+            let left = [0u8; 32];
+            let right = bit_key(0);
+            let proof = CausalMultiproof {
+                queries: alloc::vec![
+                    CausalQuery {
+                        key: left,
+                        kind: CausalQueryKind::NonInclusion,
+                        terminal_depth: 1,
+                    },
+                    CausalQuery {
+                        key: right,
+                        kind: CausalQueryKind::NonInclusion,
+                        terminal_depth: 1,
+                    },
+                ],
+                witnesses: Vec::new(),
+            };
+            let set = CausalSet::empty();
+            assert!(matches!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                Err(CausalProofError::NonMinimalTerminal)
+            ));
+        }
+
+        #[test]
+        fn multiproof_rejects_terminal_conflict() {
+            let shared = [0u8; 32];
+            let deeper = bit_key(1);
+            let proof = CausalMultiproof {
+                queries: alloc::vec![
+                    CausalQuery {
+                        key: shared,
+                        kind: CausalQueryKind::NonInclusion,
+                        terminal_depth: 1,
+                    },
+                    CausalQuery {
+                        key: deeper,
+                        kind: CausalQueryKind::NonInclusion,
+                        terminal_depth: 2,
+                    },
+                ],
+                witnesses: Vec::new(),
+            };
+            let set = CausalSet::empty();
+            assert!(matches!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                Err(CausalProofError::TerminalConflict)
+            ));
+        }
+
+        #[test]
+        fn multiproof_rejects_cross_segment_run() {
+            // Both keys go left at bit 0, so the root chain has one slot at
+            // depth 1; they branch at bit 1, so that segment ends there. A
+            // two-slot run starting at depth 1 crosses the branch.
+            let set = set_from_keys(&[[0u8; 32], bit_key(1)]);
+            let proof = CausalMultiproof {
+                queries: alloc::vec![
+                    CausalQuery {
+                        key: [0u8; 32],
+                        kind: CausalQueryKind::Inclusion,
+                        terminal_depth: 256,
+                    },
+                    CausalQuery {
+                        key: bit_key(1),
+                        kind: CausalQueryKind::Inclusion,
+                        terminal_depth: 256,
+                    },
+                ],
+                witnesses: alloc::vec![CompressedCausalStep::EmptyRun {
+                    start_depth: 1,
+                    length: 2,
+                }],
+            };
+            assert!(matches!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                Err(CausalProofError::RunCrossesSegment)
+            ));
+        }
+
+        #[test]
+        fn multiproof_rejects_noncanonical_step_and_nonmaximal_run() {
+            let key = bit_key(0);
+            let set = set_from_keys(&[key]);
+            let proof = set.multiproof(&[key]).unwrap();
+
+            let mut noncanonical = proof.clone();
+            noncanonical.witnesses[0] = CompressedCausalStep::Step(CausalProofStep {
+                hash: empty_table()[1],
+                count: 0,
+            });
+            assert!(matches!(
+                verify_causal_multiproof(&noncanonical, set.root(), set.count()),
+                Err(CausalProofError::NonCanonicalStep)
+            ));
+
+            let position = proof.witnesses.iter().position(|witness| {
+                matches!(witness, CompressedCausalStep::EmptyRun { length, .. } if *length >= 2)
+            });
+            if let Some(position) = position {
+                let mut split = proof.clone();
+                let CompressedCausalStep::EmptyRun {
+                    start_depth,
+                    length,
+                } = split.witnesses[position]
+                else {
+                    unreachable!();
+                };
+                split.witnesses[position] = CompressedCausalStep::EmptyRun {
+                    start_depth,
+                    length: 1,
+                };
+                split.witnesses.insert(
+                    position + 1,
+                    CompressedCausalStep::EmptyRun {
+                        start_depth: start_depth + 1,
+                        length: length - 1,
+                    },
+                );
+                assert!(matches!(
+                    verify_causal_multiproof(&split, set.root(), set.count()),
+                    Err(CausalProofError::NonMaximalRun)
+                ));
+            }
+        }
+
+        #[test]
+        fn multiproof_rejects_truncated_and_excess_witnesses() {
+            let key = bit_key(0);
+            let set = set_from_keys(&[key]);
+            let proof = set.multiproof(&[key]).unwrap();
+
+            let mut truncated = proof.clone();
+            truncated.witnesses.pop();
+            assert!(matches!(
+                verify_causal_multiproof(&truncated, set.root(), set.count()),
+                Err(CausalProofError::Truncated)
+            ));
+
+            let mut excess = proof.clone();
+            excess
+                .witnesses
+                .push(CompressedCausalStep::Step(CausalProofStep {
+                    hash: [7u8; 32],
+                    count: 1,
+                }));
+            assert!(matches!(
+                verify_causal_multiproof(&excess, set.root(), set.count()),
+                Err(CausalProofError::ExcessData)
+            ));
+        }
+
+        #[test]
+        fn multiproof_rejects_count_overflow() {
+            let key = bit_key(0);
+            let set = set_from_keys(&[key]);
+            let proof = CausalMultiproof {
+                queries: alloc::vec![CausalQuery {
+                    key,
+                    kind: CausalQueryKind::Inclusion,
+                    terminal_depth: 256,
+                }],
+                witnesses: alloc::vec![
+                    CompressedCausalStep::Step(CausalProofStep {
+                        hash: [9u8; 32],
+                        count: u64::MAX,
+                    }),
+                    CompressedCausalStep::EmptyRun {
+                        start_depth: 2,
+                        length: 255,
+                    },
+                ],
+            };
+            assert!(matches!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                Err(CausalProofError::CountOverflow)
+            ));
+        }
+
+        #[test]
+        fn multiproof_decode_rejects_unknown_tags_and_trailing_bytes() {
+            let mut unknown_query = Vec::new();
+            unknown_query.extend_from_slice(&1u16.to_be_bytes());
+            unknown_query.extend_from_slice(&[0u8; 32]);
+            unknown_query.push(0x02);
+            unknown_query.extend_from_slice(&256u16.to_be_bytes());
+            unknown_query.extend_from_slice(&0u32.to_be_bytes());
+            assert!(matches!(
+                CausalMultiproof::decode(&unknown_query),
+                Err(CausalProofError::UnknownTag)
+            ));
+
+            let mut unknown_witness = Vec::new();
+            unknown_witness.extend_from_slice(&1u16.to_be_bytes());
+            unknown_witness.extend_from_slice(&[0u8; 32]);
+            unknown_witness.push(0x00);
+            unknown_witness.extend_from_slice(&256u16.to_be_bytes());
+            unknown_witness.extend_from_slice(&1u32.to_be_bytes());
+            unknown_witness.push(0x02);
+            assert!(matches!(
+                CausalMultiproof::decode(&unknown_witness),
+                Err(CausalProofError::UnknownTag)
+            ));
+
+            let set = set_from_keys(&[bit_key(0)]);
+            let proof = set.multiproof(&[bit_key(0)]).unwrap();
+            let mut trailing = proof.encode();
+            trailing.push(0);
+            assert!(matches!(
+                CausalMultiproof::decode(&trailing),
+                Err(CausalProofError::ExcessData)
+            ));
+        }
+
+        #[test]
+        fn multiproof_shared_empty_terminal() {
+            let set = CausalSet::empty();
+            let mut queries = [bit_key(1), bit_key(2), bit_key(3)];
+            queries.sort_unstable();
+            let proof = set.multiproof(&queries).unwrap();
+            assert!(proof.witnesses.is_empty());
+            assert!(proof.queries.iter().all(|query| query.terminal_depth == 0));
+            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+        }
+
+        #[test]
+        fn multiproof_non_inclusion_at_depth_256() {
+            let member = bit_key(0);
+            let mut absent = member;
+            absent[31] |= 0x01; // differ only at bit 255
+            let set = set_from_keys(&[member]);
+            let proof = set.multiproof(&[absent]).unwrap();
+            assert_eq!(proof.queries[0].kind, CausalQueryKind::NonInclusion);
+            assert_eq!(proof.queries[0].terminal_depth as usize, CAUSAL_DEPTH);
+            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
         }
     }
 }
