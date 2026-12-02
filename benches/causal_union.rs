@@ -136,6 +136,12 @@ fn main() {
         measure_independent_overlap(n, seed);
         measure_shared_ancestor(n, 1, seed ^ 0xC6BC_2796_92B5_C323);
         measure_shared_ancestor(n, 64, seed ^ 0xA076_1D64_78BD_642F);
-        measure_disjoint(n, seed ^ 0xE703_7ED1_A0B4_28DB);
+        if n == 65_000 {
+            println!(
+                "independent-disjoint: skipped at n=65,000; v1 peak would include a 130k-key merged trie"
+            );
+        } else {
+            measure_disjoint(n, seed ^ 0xE703_7ED1_A0B4_28DB);
+        }
     }
 }
