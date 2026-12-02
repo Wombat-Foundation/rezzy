@@ -3957,6 +3957,7 @@ pub mod patricia {
         NonMinimal,
         ClaimMismatch,
         PrefixMismatch,
+        QueryMismatch,
         TooLarge,
     }
 
@@ -3994,18 +3995,70 @@ pub mod patricia {
                 root,
             })
         }
+
+        /// Builds a multiproof for keys, determining inclusion claims during
+        /// the trie walk.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MultiproofError`] for an empty, oversized, or duplicate
+        /// key list.
+        pub fn multiproof_for_keys(
+            &self,
+            keys: &[Hash],
+        ) -> Result<PatriciaMultiproof, MultiproofError> {
+            let max = super::causal::MAX_MULTIPROOF_QUERIES;
+            if keys.is_empty() {
+                return Err(MultiproofError::NoQueries);
+            }
+            if keys.len() > max {
+                return Err(MultiproofError::TooManyQueries);
+            }
+            let mut queries: Vec<_> = keys
+                .iter()
+                .copied()
+                .map(|key| MultiproofQuery {
+                    key,
+                    kind: CausalQueryKind::NonInclusion,
+                })
+                .collect();
+            queries.sort_unstable_by_key(|query| query.key);
+            if queries.windows(2).any(|pair| pair[0].key == pair[1].key) {
+                return Err(MultiproofError::DuplicateQuery);
+            }
+            let root = build_multiproof_node_infer(self.root.as_deref(), &mut queries)?;
+            Ok(PatriciaMultiproof { queries, root })
+        }
     }
 
     fn build_multiproof_node(
         node: Option<&Node>,
         queries: &[MultiproofQuery],
     ) -> Result<MultiproofNode, MultiproofError> {
+        let mut queries = queries.to_vec();
+        build_multiproof_node_inner(node, &mut queries, false)
+    }
+
+    fn build_multiproof_node_infer(
+        node: Option<&Node>,
+        queries: &mut [MultiproofQuery],
+    ) -> Result<MultiproofNode, MultiproofError> {
+        build_multiproof_node_inner(node, queries, true)
+    }
+
+    fn build_multiproof_node_inner(
+        node: Option<&Node>,
+        queries: &mut [MultiproofQuery],
+        infer_claims: bool,
+    ) -> Result<MultiproofNode, MultiproofError> {
         if queries.is_empty() {
             return Err(MultiproofError::NonMinimal);
         }
         let Some(node) = node else {
             for query in queries {
-                if query.kind == CausalQueryKind::Inclusion {
+                if infer_claims {
+                    query.kind = CausalQueryKind::NonInclusion;
+                } else if query.kind == CausalQueryKind::Inclusion {
                     return Err(MultiproofError::ClaimMismatch);
                 }
             }
@@ -4020,7 +4073,9 @@ pub mod patricia {
                     } else {
                         CausalQueryKind::NonInclusion
                     };
-                    if query.kind != expected {
+                    if infer_claims {
+                        query.kind = expected;
+                    } else if query.kind != expected {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                 }
@@ -4040,13 +4095,17 @@ pub mod patricia {
                         .partition_point(|query| prefix_eq(&query.key, prefix, depth_usize)),
                 );
 
-                for query in &queries[..low] {
-                    if query.kind == CausalQueryKind::Inclusion {
+                for query in &mut queries[..low] {
+                    if infer_claims {
+                        query.kind = CausalQueryKind::NonInclusion;
+                    } else if query.kind == CausalQueryKind::Inclusion {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                 }
-                for query in &queries[high..] {
-                    if query.kind == CausalQueryKind::Inclusion {
+                for query in &mut queries[high..] {
+                    if infer_claims {
+                        query.kind = CausalQueryKind::NonInclusion;
+                    } else if query.kind == CausalQueryKind::Inclusion {
                         return Err(MultiproofError::ClaimMismatch);
                     }
                 }
@@ -4062,23 +4121,26 @@ pub mod patricia {
                     });
                 }
 
-                let entered = &queries[low..high];
+                let entered_len = high.saturating_sub(low);
+                let (_, from_low) = queries.split_at_mut(low);
+                let (entered, _) = from_low.split_at_mut(entered_len);
                 let mid = entered.partition_point(|query| key_bit(&query.key, depth_usize) == 0);
+                let (left_queries, right_queries) = entered.split_at_mut(mid);
                 let left_node = if mid == 0 {
                     MultiproofNode::Witness {
                         hash: left.hash(),
                         count: left.count(),
                     }
                 } else {
-                    build_multiproof_node(Some(left), &entered[..mid])?
+                    build_multiproof_node_inner(Some(left), left_queries, infer_claims)?
                 };
-                let right_node = if mid == entered.len() {
+                let right_node = if mid == entered_len {
                     MultiproofNode::Witness {
                         hash: right.hash(),
                         count: right.count(),
                     }
                 } else {
-                    build_multiproof_node(Some(right), &entered[mid..])?
+                    build_multiproof_node_inner(Some(right), right_queries, infer_claims)?
                 };
                 Ok(MultiproofNode::InternalBranch {
                     depth: *depth,
@@ -4334,6 +4396,12 @@ pub mod patricia {
 
     /// Verifies a v2 multiproof against `root` and `count`.
     ///
+    /// This binds the proof to the queries embedded in `proof.queries`, not to
+    /// a caller-supplied request. A network caller that asked for a specific
+    /// set MUST compare `proof.queries` with its request, or use
+    /// [`verify_multiproof_queries`], or a peer can substitute another query
+    /// discharged by the same terminal.
+    ///
     /// Structural and claim violations return `Err`; a well-formed proof that
     /// reconstructs a different root or count returns `Ok(false)`.
     ///
@@ -4347,9 +4415,36 @@ pub mod patricia {
         count: u64,
     ) -> Result<bool, MultiproofError> {
         validate_multiproof_queries(&proof.queries)?;
+        check_multiproof_shape(&proof.root, proof.queries.len())?;
         let resolved = resolve_multiproof_node(&proof.root, None)?;
         check_multiproof_queries(&resolved, &proof.queries, None)?;
         Ok(resolved.hash() == root && resolved.count() == count)
+    }
+
+    /// Verifies a multiproof and binds it to the caller's expected queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError::QueryMismatch`] when the proof carries a
+    /// different query set, plus every error from [`verify_multiproof`].
+    pub fn verify_multiproof_queries(
+        proof: &PatriciaMultiproof,
+        expected: &[MultiproofQuery],
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, MultiproofError> {
+        let mut expected = expected.to_vec();
+        if expected.is_empty() {
+            return Err(MultiproofError::NoQueries);
+        }
+        expected.sort_unstable_by_key(|query| query.key);
+        if expected.windows(2).any(|pair| pair[0].key == pair[1].key) {
+            return Err(MultiproofError::DuplicateQuery);
+        }
+        if proof.queries != expected {
+            return Err(MultiproofError::QueryMismatch);
+        }
+        verify_multiproof(proof, root, count)
     }
 
     fn validate_multiproof_queries(queries: &[MultiproofQuery]) -> Result<(), MultiproofError> {
@@ -4497,7 +4592,41 @@ pub mod patricia {
     const MP_TAG_INTERNAL: u8 = 0x04;
 
     const MAX_MULTIPROOF_NODES_PER_QUERY: usize = 513;
+    const MAX_MULTIPROOF_INTERNALS_PER_QUERY: usize = 256;
     const MAX_MULTIPROOF_BODY_PER_QUERY: usize = 11_379;
+
+    #[derive(Default)]
+    struct MultiproofCounts {
+        terminals: usize,
+        internals: usize,
+    }
+
+    fn count_multiproof_shape(node: &MultiproofNode, counts: &mut MultiproofCounts) {
+        match node {
+            MultiproofNode::Leaf { .. } | MultiproofNode::DivergedBranch { .. } => {
+                counts.terminals = counts.terminals.saturating_add(1);
+            }
+            MultiproofNode::InternalBranch { left, right, .. } => {
+                counts.internals = counts.internals.saturating_add(1);
+                count_multiproof_shape(left, counts);
+                count_multiproof_shape(right, counts);
+            }
+            MultiproofNode::Empty | MultiproofNode::Witness { .. } => {}
+        }
+    }
+
+    fn check_multiproof_shape(
+        node: &MultiproofNode,
+        query_count: usize,
+    ) -> Result<(), MultiproofError> {
+        let mut counts = MultiproofCounts::default();
+        count_multiproof_shape(node, &mut counts);
+        let max_internals = MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count);
+        if counts.terminals > query_count || counts.internals > max_internals {
+            return Err(MultiproofError::TooLarge);
+        }
+        Ok(())
+    }
 
     impl MultiproofNode {
         fn node_count(&self) -> usize {
@@ -4572,6 +4701,9 @@ pub mod patricia {
         pub fn encode(&self) -> Result<Vec<u8>, MultiproofError> {
             validate_multiproof_queries(&self.queries)?;
             let query_count = self.queries.len();
+            check_multiproof_shape(&self.root, query_count)?;
+            let resolved = resolve_multiproof_node(&self.root, None)?;
+            check_multiproof_queries(&resolved, &self.queries, None)?;
             let node_count = self.root.node_count();
             let max_nodes = MAX_MULTIPROOF_NODES_PER_QUERY.saturating_mul(query_count);
             if node_count > max_nodes {
@@ -4621,6 +4753,12 @@ pub mod patricia {
             if query_count > max_queries {
                 return Err(MultiproofError::TooManyQueries);
             }
+            let max_total = 6_usize.saturating_add(
+                query_count.saturating_mul(33_usize.saturating_add(MAX_MULTIPROOF_BODY_PER_QUERY)),
+            );
+            if bytes.len() > max_total {
+                return Err(MultiproofError::TooLarge);
+            }
 
             let mut queries = Vec::with_capacity(query_count);
             for _ in 0..query_count {
@@ -4645,8 +4783,18 @@ pub mod patricia {
             }
 
             let mut parsed_nodes = 0_usize;
-            let (root, _) =
-                parse_multiproof_node(&mut reader, &mut parsed_nodes, declared_nodes, None)?;
+            let mut counts = MultiproofCounts::default();
+            let (root, _) = parse_multiproof_node(
+                &mut reader,
+                &mut parsed_nodes,
+                &mut counts,
+                declared_nodes,
+                None,
+            )?;
+            let max_internals = MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count);
+            if counts.terminals > query_count || counts.internals > max_internals {
+                return Err(MultiproofError::TooLarge);
+            }
             if parsed_nodes != declared_nodes {
                 return Err(MultiproofError::NodeCountMismatch);
             }
@@ -4666,6 +4814,7 @@ pub mod patricia {
     fn parse_multiproof_node(
         reader: &mut ByteReader<'_>,
         parsed_nodes: &mut usize,
+        counts: &mut MultiproofCounts,
         limit: usize,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
@@ -4690,6 +4839,7 @@ pub mod patricia {
                 ))
             }
             MP_TAG_LEAF => {
+                counts.terminals = counts.terminals.saturating_add(1);
                 let key = reader.read_hash()?;
                 Ok((
                     MultiproofNode::Leaf { key },
@@ -4718,16 +4868,21 @@ pub mod patricia {
                     },
                 ))
             }
-            MP_TAG_DIVERGED => parse_diverged_tag(reader, parent_depth),
-            MP_TAG_INTERNAL => parse_internal_tag(reader, parsed_nodes, limit, parent_depth),
+            MP_TAG_DIVERGED => parse_diverged_tag(reader, counts, parent_depth),
+            MP_TAG_INTERNAL => {
+                counts.internals = counts.internals.saturating_add(1);
+                parse_internal_tag(reader, parsed_nodes, counts, limit, parent_depth)
+            }
             _ => Err(MultiproofError::InvalidTag),
         }
     }
 
     fn parse_diverged_tag(
         reader: &mut ByteReader<'_>,
+        counts: &mut MultiproofCounts,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
+        counts.terminals = counts.terminals.saturating_add(1);
         let depth = usize::from(reader.read_u16()?);
         if depth == 0 || depth >= CAUSAL_DEPTH {
             return Err(MultiproofError::InvalidDepth);
@@ -4774,6 +4929,7 @@ pub mod patricia {
     fn parse_internal_tag(
         reader: &mut ByteReader<'_>,
         parsed_nodes: &mut usize,
+        counts: &mut MultiproofCounts,
         limit: usize,
         parent_depth: Option<usize>,
     ) -> Result<(MultiproofNode, ParsedMeta), MultiproofError> {
@@ -4786,8 +4942,10 @@ pub mod patricia {
                 return Err(MultiproofError::InvalidDepth);
             }
         }
-        let (left, left_meta) = parse_multiproof_node(reader, parsed_nodes, limit, Some(depth))?;
-        let (right, right_meta) = parse_multiproof_node(reader, parsed_nodes, limit, Some(depth))?;
+        let (left, left_meta) =
+            parse_multiproof_node(reader, parsed_nodes, counts, limit, Some(depth))?;
+        let (right, right_meta) =
+            parse_multiproof_node(reader, parsed_nodes, counts, limit, Some(depth))?;
 
         let mut prefix = None;
         if left_meta.known_bits != 0 {
@@ -6000,21 +6158,179 @@ pub mod patricia {
             right[0] = 0x01; // differs from left inside [0, d)
             right[1] = 0x80; // but sits on the right of d = 8
             let proof = PatriciaMultiproof {
-                queries: vec![MultiproofQuery {
-                    key: left,
-                    kind: CausalQueryKind::Inclusion,
-                }],
+                queries: vec![
+                    MultiproofQuery {
+                        key: left,
+                        kind: CausalQueryKind::Inclusion,
+                    },
+                    MultiproofQuery {
+                        key: right,
+                        kind: CausalQueryKind::Inclusion,
+                    },
+                ],
                 root: MultiproofNode::InternalBranch {
                     depth: 8,
                     left: Box::new(MultiproofNode::Leaf { key: left }),
                     right: Box::new(MultiproofNode::Leaf { key: right }),
                 },
             };
-            let bytes = proof.encode().unwrap();
+            assert_eq!(proof.encode().unwrap_err(), MultiproofError::PrefixMismatch);
+
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&2_u16.to_be_bytes());
+            bytes.extend_from_slice(&left);
+            bytes.push(0x00);
+            bytes.extend_from_slice(&right);
+            bytes.push(0x00);
+            bytes.extend_from_slice(&3_u32.to_be_bytes());
+            bytes.push(MP_TAG_INTERNAL);
+            bytes.extend_from_slice(&8_u16.to_be_bytes());
+            bytes.push(MP_TAG_LEAF);
+            bytes.extend_from_slice(&left);
+            bytes.push(MP_TAG_LEAF);
+            bytes.extend_from_slice(&right);
             assert_eq!(
                 PatriciaMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::PrefixMismatch
             );
+        }
+
+        #[test]
+        fn multiproof_enforces_terminal_and_length_caps() {
+            let left = [0_u8; 32];
+            let mut right = [0_u8; 32];
+            right[0] = 0x80;
+
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&1_u16.to_be_bytes());
+            bytes.extend_from_slice(&left);
+            bytes.push(0x00);
+            bytes.extend_from_slice(&3_u32.to_be_bytes());
+            bytes.push(MP_TAG_INTERNAL);
+            bytes.extend_from_slice(&0_u16.to_be_bytes());
+            bytes.push(MP_TAG_LEAF);
+            bytes.extend_from_slice(&left);
+            bytes.push(MP_TAG_LEAF);
+            bytes.extend_from_slice(&right);
+            assert_eq!(
+                PatriciaMultiproof::decode(&bytes).unwrap_err(),
+                MultiproofError::TooLarge
+            );
+
+            let mut oversized = vec![0_u8; 20_000];
+            oversized[..2].copy_from_slice(&1_u16.to_be_bytes());
+            assert_eq!(
+                PatriciaMultiproof::decode(&oversized).unwrap_err(),
+                MultiproofError::TooLarge
+            );
+        }
+
+        #[test]
+        fn multiproof_for_keys_infers_claims() {
+            let members = keys(0x7101_0000, 80);
+            let absent = keys(0x7102_0000, 8);
+            let set = build(&members);
+
+            let requested: Vec<Hash> = members
+                .iter()
+                .take(8)
+                .chain(absent.iter().take(4))
+                .copied()
+                .collect();
+            let proof = set.multiproof_for_keys(&requested).unwrap();
+            for query in &proof.queries {
+                let expected = if set.contains(&query.key) {
+                    CausalQueryKind::Inclusion
+                } else {
+                    CausalQueryKind::NonInclusion
+                };
+                assert_eq!(query.kind, expected);
+            }
+            assert!(verify_multiproof(&proof, set.root(), set.count()).unwrap());
+        }
+
+        #[test]
+        fn multiproof_binds_the_caller_query_set() {
+            let set = build(&keys(0x7201_0000, 40));
+            let absent = keys(0x7202_0000, 3);
+            let queries: Vec<_> = absent
+                .iter()
+                .map(|key| MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::NonInclusion,
+                })
+                .collect();
+            let proof = set.multiproof(&queries).unwrap();
+            assert!(verify_multiproof_queries(&proof, &queries, set.root(), set.count()).unwrap());
+            assert_eq!(
+                verify_multiproof_queries(&proof, &queries[..2], set.root(), set.count())
+                    .unwrap_err(),
+                MultiproofError::QueryMismatch
+            );
+        }
+
+        #[test]
+        fn multiproof_mutations_never_verify_for_the_original_queries() {
+            let members = keys(0x7301_0000, 40);
+            let absent = keys(0x7302_0000, 8);
+            let set = build(&members);
+            let mut queries: Vec<_> = members
+                .iter()
+                .take(4)
+                .map(|key| MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::Inclusion,
+                })
+                .collect();
+            queries.extend(absent.iter().take(2).map(|key| MultiproofQuery {
+                key: *key,
+                kind: CausalQueryKind::NonInclusion,
+            }));
+            let proof = set.multiproof(&queries).unwrap();
+            let bytes = proof.encode().unwrap();
+
+            for index in 0..bytes.len() {
+                for bit in 0..8_u8 {
+                    let mut mutated = bytes.clone();
+                    mutated[index] ^= 1_u8 << bit;
+                    if let Ok(decoded) = PatriciaMultiproof::decode(&mutated) {
+                        let verdict =
+                            verify_multiproof(&decoded, set.root(), set.count()).unwrap_or(false);
+                        assert!(
+                            !(verdict && decoded.queries == proof.queries),
+                            "bit {bit} of byte {index} produced a valid proof"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn multiproof_agrees_with_single_key_proofs() {
+            let members = keys(0x7401_0000, 60);
+            let absent = keys(0x7402_0000, 6);
+            let set = build(&members);
+            let queries: Vec<_> = members
+                .iter()
+                .take(6)
+                .map(|key| MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::Inclusion,
+                })
+                .chain(absent.iter().take(4).map(|key| MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::NonInclusion,
+                }))
+                .collect();
+            let proof = set.multiproof(&queries).unwrap();
+            assert!(verify_multiproof(&proof, set.root(), set.count()).unwrap());
+            for query in &proof.queries {
+                let single = set.prove(&query.key);
+                assert!(
+                    verify_proof(&query.key, query.kind, &single, set.root(), set.count()).unwrap(),
+                    "single-key proof disagreed with multiproof"
+                );
+            }
         }
 
         #[test]
