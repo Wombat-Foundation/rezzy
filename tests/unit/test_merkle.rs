@@ -501,3 +501,60 @@ fn canonical_json_rejects_wide_integers_and_negative_zero() {
         Err(merkle::MerkleError::UnsupportedNumber)
     );
 }
+
+/// MSC4511C "End-to-end redacted event vector": the event root and ID must be
+/// identical before and after redaction, since only `redactable_content_hash`
+/// is retained. Inputs mirror the MSC example's `m.room.member` invite.
+#[test]
+fn msc_redacted_event_vector() {
+    let header = merkle::header_root(&Header {
+        room_id: "!room:example.org".into(),
+        sender_localpart: "alice".into(),
+        sender_domain: "example.org".into(),
+        event_type: "m.room.member".into(),
+        state_key: Some("@bob:example.org".into()),
+        redacts: None,
+        depth: 7,
+        origin_server_ts: 1000,
+    })
+    .unwrap();
+    let prev = merkle::component_hash("prev_events", &json!(["$a:example.org"])).unwrap();
+    let auth = merkle::component_hash("auth_events", &json!(["$auth:example.org"])).unwrap();
+    let other =
+        merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
+    let redacted = merkle::redacted_content_hash(&json!({
+        "membership": "invite",
+        "third_party_invite": {"signed": {"mxid": "@bob:example.org", "token": "abc"}}
+    }))
+    .unwrap();
+    let redactable =
+        merkle::redactable_content_hash(&json!({"third_party_invite": {"display_name": "Bob"}}))
+            .unwrap();
+    let content = merkle::content_hash(redacted, redactable);
+    assert_eq!(
+        hex(content.0),
+        "2c6011803c36ea9d86e83a57e869def7d35aa3ab3992ea495aa8e7d6fe1ac6bc"
+    );
+
+    let root = |c: ContentHash| {
+        merkle::event_root(
+            PrevEventsHash(prev),
+            AuthEventsHash(auth),
+            header,
+            c,
+            OtherSignedFieldsHash(other),
+        )
+    };
+    let before = root(content);
+    // After redaction the server holds only the retained redactable hash.
+    let after = root(merkle::content_hash(redacted, redactable));
+    assert_eq!(before, after);
+    assert_eq!(
+        hex(before),
+        "e2bdfb4fbe6b58c0ac58487c88f3cc73a9782e3c924ba2cac341d6e152eae798"
+    );
+    assert_eq!(
+        merkle::event_id(before),
+        "$4r37T75rWMCsWEh8iPPMc6l4LjySS6LKw0HW4VLq55g"
+    );
+}
