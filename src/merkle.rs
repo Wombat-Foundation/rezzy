@@ -3566,9 +3566,7 @@ pub mod causal {
 /// public reference until the proof and multiproof codecs move over.
 pub mod patricia {
     use super::{hash_parts, Hash};
-    use alloc::sync::Arc;
-    #[cfg(test)]
-    use alloc::vec::Vec;
+    use alloc::{sync::Arc, vec::Vec};
 
     /// The number of key bits in the Patricia keyspace.
     pub const CAUSAL_DEPTH: usize = super::causal::CAUSAL_DEPTH;
@@ -3586,6 +3584,9 @@ pub mod patricia {
 
     #[cfg(test)]
     const CAUSAL_EMPTY_DST: &[u8] = b"msc4511:causal-empty:blake3:v1";
+
+    /// Minimum batch size that pays for a sorted bulk build plus one union.
+    const BULK_INSERT_THRESHOLD: usize = 16;
     const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
     const CAUSAL_BRANCH_DST: &[u8] = b"msc4511:causal-branch:blake3:v1";
 
@@ -3734,9 +3735,35 @@ pub mod patricia {
         }
 
         /// Inserts every key from `keys` in place.
+        ///
+        /// Batches at or above [`BULK_INSERT_THRESHOLD`] are built from a
+        /// sorted key list and merged once, which allocates exactly
+        /// `2k - 1` nodes instead of rehashing the top levels on every
+        /// one of `k` inserts.
         pub fn extend<I: IntoIterator<Item = Hash>>(&mut self, keys: I) {
-            for key in keys {
+            let batch: Vec<Hash> = keys.into_iter().collect();
+            if batch.len() >= BULK_INSERT_THRESHOLD {
+                let merged = self.union(&Self::from_keys(batch));
+                *self = merged;
+                return;
+            }
+            for key in batch {
                 self.insert_mut(key);
+            }
+        }
+
+        /// Builds the canonical trie for `keys` in one pass.
+        ///
+        /// Sorts and deduplicates, then splits each range on the first bit
+        /// where its first and last keys differ. Duplicate keys match
+        /// `insert`'s distinct-key semantics.
+        #[must_use]
+        pub fn from_keys<I: IntoIterator<Item = Hash>>(keys: I) -> Self {
+            let mut keys: Vec<Hash> = keys.into_iter().collect();
+            keys.sort_unstable();
+            keys.dedup();
+            Self {
+                root: build_sorted(&keys),
             }
         }
 
@@ -4022,10 +4049,10 @@ pub mod patricia {
         branch_node(usize::from(*depth), *prefix, left, right)
     }
 
-    /// Independent oracle: sort keys, then assemble the canonical trie from
-    /// the first/last key of each range. It does not call `insert` or `merge`.
-    #[cfg(test)]
-    fn oracle_node(keys: &[Hash]) -> Option<NodePtr> {
+    /// Builds the canonical trie from a sorted, deduplicated key slice.
+    /// Splits each range on the first bit where its first and last keys
+    /// differ, so it never consults `insert` or `merge`.
+    fn build_sorted(keys: &[Hash]) -> Option<NodePtr> {
         match keys {
             [] => None,
             [key] => Some(leaf_node(*key)),
@@ -4034,8 +4061,8 @@ pub mod patricia {
                 let split = keys.partition_point(|key| key_bit(key, depth) == 0);
                 debug_assert!(split > 0 && split < keys.len());
                 let prefix = mask_prefix(first, depth);
-                let left = oracle_node(&keys[..split]);
-                let right = oracle_node(&keys[split..]);
+                let left = build_sorted(&keys[..split]);
+                let right = build_sorted(&keys[split..]);
                 Some(branch_node(
                     depth,
                     prefix,
@@ -4054,7 +4081,7 @@ pub mod patricia {
     fn oracle_root(mut keys: Vec<Hash>) -> (Hash, u64) {
         keys.sort_unstable();
         keys.dedup();
-        match oracle_node(&keys) {
+        match build_sorted(&keys) {
             None => (EMPTY_HASH, 0),
             Some(root) => (root.hash(), root.count()),
         }
@@ -4156,6 +4183,18 @@ pub mod patricia {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn bulk_build_matches_insert_all() {
+            let keys = keys(0xB01D_0000, 300);
+            let mut with_dupes = keys.clone();
+            with_dupes.extend_from_slice(&keys[..20]);
+            let bulk = PatriciaCausalSet::from_keys(with_dupes);
+            let inserted = build(&keys);
+            assert_eq!(bulk.root(), inserted.root());
+            assert_eq!(bulk.count(), inserted.count());
+            assert!(bulk.contains(&keys[0]));
         }
 
         #[test]
