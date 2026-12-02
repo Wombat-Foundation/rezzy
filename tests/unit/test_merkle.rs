@@ -1,6 +1,6 @@
 use rezzy::merkle::{
     self, AuthEventsHash, ContentHash, Field, Header, MerkleError, OtherSignedFieldsHash,
-    PrevEventsHash, Side,
+    PrevEventsHash, Side, StatePredecessorsHash,
 };
 use rezzy::{json, JsonNumber as Number, JsonValue as Value};
 use std::fmt::Write;
@@ -179,9 +179,12 @@ fn event_root_and_id_stable_vector() {
     let other =
         merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
 
+    let state_preds =
+        merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
     let root = merkle::event_root(
         PrevEventsHash(prev),
         AuthEventsHash(auth),
+        StatePredecessorsHash(state_preds),
         header,
         ContentHash(content),
         OtherSignedFieldsHash(other),
@@ -189,11 +192,11 @@ fn event_root_and_id_stable_vector() {
 
     assert_eq!(
         hex(root),
-        "18c57c6c8b85c54155b0760db61f68bc500c2f1793413afd735081ff950af8ba"
+        "ed5f6e6d2da9f67b5ffac9b49caa55367a1dd5cb4192b1f267831c3af18b3363"
     );
     assert_eq!(
         merkle::event_id(root),
-        "$GMV8bIuFxUFVsHYNth9ovFAMLxeTQTr9c1CB_5UK-Lo"
+        "$7V9ubS2p9ntf-sm0nKpVNnod1ctBkrHyZ4McOvGLM2M"
     );
 }
 
@@ -502,11 +505,26 @@ fn canonical_json_rejects_wide_integers_and_negative_zero() {
     );
 }
 
-/// MSC4511C "End-to-end redacted event vector": the event root and ID must be
-/// identical before and after redaction, since only `redactable_content_hash`
-/// is retained. Inputs mirror the MSC example's `m.room.member` invite.
+/// MSC4511C "End-to-end redacted event vector". Builds an `m.room.member`
+/// invite in a State-DAG room, splits its content by the room's redaction
+/// rules, then rebuilds the event root from the *redacted* event plus the
+/// retained `redactable_content_hash`: the event ID must not change. Also
+/// checks the `sender_domain` leaf path and the `causal_set` inclusion proof
+/// the MSC vector lists. Inputs mirror the MSC vector block exactly.
 #[test]
 fn msc_redacted_event_vector() {
+    use rezzy::merkle::causal::CausalSet;
+
+    let header_fields = vec![
+        Field::new("room_id", json!("!room:example.org")),
+        Field::new("sender_localpart", json!("alice")),
+        Field::new("sender_domain", json!("example.org")),
+        Field::new("type", json!("m.room.member")),
+        Field::new("state_key", json!("@bob:example.org")),
+        Field::new("redacts", Value::Null),
+        Field::new("depth", json!(7)),
+        Field::new("origin_server_ts", json!(1000)),
+    ];
     let header = merkle::header_root(&Header {
         room_id: "!room:example.org".into(),
         sender_localpart: "alice".into(),
@@ -520,41 +538,92 @@ fn msc_redacted_event_vector() {
     .unwrap();
     let prev = merkle::component_hash("prev_events", &json!(["$a:example.org"])).unwrap();
     let auth = merkle::component_hash("auth_events", &json!(["$auth:example.org"])).unwrap();
-    let other =
-        merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
-    let redacted = merkle::redacted_content_hash(&json!({
-        "membership": "invite",
-        "third_party_invite": {"signed": {"mxid": "@bob:example.org", "token": "abc"}}
-    }))
-    .unwrap();
-    let redactable =
-        merkle::redactable_content_hash(&json!({"third_party_invite": {"display_name": "Bob"}}))
-            .unwrap();
-    let content = merkle::content_hash(redacted, redactable);
-    assert_eq!(
-        hex(content.0),
-        "2c6011803c36ea9d86e83a57e869def7d35aa3ab3992ea495aa8e7d6fe1ac6bc"
-    );
+    let state_preds =
+        merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
 
-    let root = |c: ContentHash| {
+    // Stand-in 32-byte keys for the `prev_events` predecessor A and the
+    // `prev_state_events` predecessor S. They are not real event_root-derived
+    // IDs. Both edge kinds belong to C(E), so this source event has C(E)={A,S}.
+    let key_a = merkle::component_hash("causal_vector_key", &json!("$a:example.org")).unwrap();
+    let key_s = merkle::component_hash("causal_vector_key", &json!("$s:example.org")).unwrap();
+    let causal = CausalSet::empty().insert(key_a).insert(key_s);
+    let causal_root_b64 = merkle::event_id(causal.root())[1..].to_owned();
+    let other = merkle::component_hash(
+        "other_signed_fields",
+        &json!({
+            "origin": "example.org",
+            "causal_set": {
+                "algorithm": "msc4511.sparse_merkle_sum.blake3.v1",
+                "root": causal_root_b64,
+                "count": 2
+            }
+        }),
+    )
+    .unwrap();
+    let root = |redacted: merkle::Hash, redactable: merkle::Hash| {
         merkle::event_root(
             PrevEventsHash(prev),
             AuthEventsHash(auth),
+            StatePredecessorsHash(state_preds),
             header,
-            c,
+            merkle::content_hash(redacted, redactable),
             OtherSignedFieldsHash(other),
         )
     };
-    let before = root(content);
-    // After redaction the server holds only the retained redactable hash.
-    let after = root(merkle::content_hash(redacted, redactable));
+
+    // Before redaction: split the full content by the room's redaction rules.
+    let full = json!({
+        "membership": "invite",
+        "third_party_invite": {
+            "display_name": "Bob",
+            "signed": {"mxid": "@bob:example.org", "token": "abc"}
+        }
+    });
+    let (redacted_hash, redactable_hash) =
+        merkle::split_content_hashes(&full, "m.room.member", "12").unwrap();
+    assert_eq!(
+        hex(redacted_hash),
+        "e5c45ea413cedfc8dde49a1933b1f85035d67882f2f4c9f512d1b4185f5dcc3f"
+    );
+    assert_eq!(
+        hex(redactable_hash),
+        "7560317e5b9d5e1e871750fef2fbf082726f3ff9fffdf94e2f597cc55d014fab"
+    );
+    let before = root(redacted_hash, redactable_hash);
+
+    // After redaction: the server holds only the redacted content plus the
+    // retained redactable hash. Re-split the redacted content: its redacted
+    // part must be unchanged, and nothing redactable remains.
+    let redacted_event = json!({
+        "membership": "invite",
+        "third_party_invite": {"signed": {"mxid": "@bob:example.org", "token": "abc"}}
+    });
+    let (redacted_again, _) =
+        merkle::split_content_hashes(&redacted_event, "m.room.member", "12").unwrap();
+    assert_eq!(redacted_again, redacted_hash);
+    let after = root(redacted_again, redactable_hash);
+
     assert_eq!(before, after);
     assert_eq!(
         hex(before),
-        "e2bdfb4fbe6b58c0ac58487c88f3cc73a9782e3c924ba2cac341d6e152eae798"
+        "c9229d886b7cdc207af5573f82e8a673e8a5815aa0178a331fb1df6ed48faa23"
     );
     assert_eq!(
         merkle::event_id(before),
-        "$4r37T75rWMCsWEh8iPPMc6l4LjySS6LKw0HW4VLq55g"
+        "$ySKdiGt83CB69Vc_guimc-ilgVqgF4ozH7HfbtSPqiM"
     );
+
+    // sender_domain leaf path proves against the header root.
+    let (path, proved_root) = merkle::leaf_path(&header_fields, "sender_domain").unwrap();
+    assert_eq!(proved_root, header.0);
+    let leaf = merkle::component_hash("sender_domain", &json!("example.org")).unwrap();
+    assert!(merkle::verify_leaf_path(leaf, &path, header.0));
+
+    // Causal inclusion of the predecessor.
+    let (steps, croot, count) = causal.inclusion_proof(&key_a).unwrap();
+    assert_eq!(croot, causal.root());
+    assert_eq!(count, 2);
+    assert!(merkle::causal::verify_causal_inclusion(
+        &key_a, &steps, croot, count
+    ));
 }

@@ -134,6 +134,13 @@ pub struct PrevEventsHash(pub Hash);
 #[derive(Clone, Copy)]
 pub struct AuthEventsHash(pub Hash);
 
+/// Typed wrapper for the `state_predecessors_hash` component in [`event_root`].
+///
+/// MSC4511C computes this over `prev_state_events` when the room version
+/// defines State DAGs, and over `prev_events` otherwise.
+#[derive(Clone, Copy)]
+pub struct StatePredecessorsHash(pub Hash);
+
 /// Typed wrapper for the event header root component in [`event_root`].
 #[derive(Clone, Copy)]
 pub struct EventHeaderRoot(pub Hash);
@@ -305,12 +312,13 @@ pub fn header_root(header: &Header) -> Result<EventHeaderRoot, MerkleError> {
 }
 
 /// Computes BLAKE3("msc4511:root:blake3:v1" || `prev_events_hash` ||
-/// `auth_events_hash` || `event_header_root` || `content_hash` ||
-/// `other_signed_fields_hash`).
+/// `auth_events_hash` || `state_predecessors_hash` || `event_header_root` ||
+/// `content_hash` || `other_signed_fields_hash`).
 #[must_use]
 pub fn event_root(
     prev_events_hash: PrevEventsHash,
     auth_events_hash: AuthEventsHash,
+    state_predecessors_hash: StatePredecessorsHash,
     event_header_root: EventHeaderRoot,
     content_hash: ContentHash,
     other_signed_fields_hash: OtherSignedFieldsHash,
@@ -319,6 +327,7 @@ pub fn event_root(
         ROOT_DST,
         &prev_events_hash.0,
         &auth_events_hash.0,
+        &state_predecessors_hash.0,
         &event_header_root.0,
         &content_hash.0,
         &other_signed_fields_hash.0,
@@ -1572,8 +1581,7 @@ pub mod causal {
                         return Err(CausalProofError::NonMaximalRun);
                     }
                     self.previous_was_run = true;
-                    self.pending_empty =
-                        u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX);
+                    self.pending_empty = u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX);
                     self.pending_depth = depth.saturating_add(1);
                     Ok(CausalProofStep {
                         hash: empty[depth],
