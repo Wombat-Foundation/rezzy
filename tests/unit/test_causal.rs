@@ -79,8 +79,8 @@ fn empty_causal_set_root_and_count() {
     // Fixed MSC4511 vector; this must not be derived through the implementation
     // under test, or an accidental hash/domain change would be tautological.
     let expected = [
-        71, 102, 51, 196, 116, 79, 222, 86, 123, 133, 66, 39, 222, 158, 246, 210, 38, 232, 71, 73,
-        234, 124, 38, 1, 177, 168, 45, 179, 213, 152, 182, 75,
+        164, 162, 207, 145, 199, 222, 222, 113, 40, 92, 170, 96, 108, 144, 146, 216, 30, 164, 60,
+        216, 12, 83, 105, 198, 53, 241, 47, 236, 239, 13, 49, 187,
     ];
     assert_eq!(empty_root(), expected);
     assert_eq!(empty.root(), expected);

@@ -5,16 +5,15 @@ use core::fmt;
 
 use crate::json::Value;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use sha2::{Digest, Sha256};
 
-/// SHA-256 digest size used by the local MSC4511 variant.
+/// BLAKE3 digest size (32 bytes) used by MSC4511.
 pub const HASH_SIZE: usize = 32;
 
-const LEAF_DST: &[u8] = b"msc4511:leaf:sha256:v1";
-const NODE_DST: &[u8] = b"msc4511:node:sha256:v1";
-const ROOT_DST: &[u8] = b"msc4511:root:sha256:v1";
+const LEAF_DST: &[u8] = b"msc4511:leaf:blake3:v1";
+const NODE_DST: &[u8] = b"msc4511:node:blake3:v1";
+const ROOT_DST: &[u8] = b"msc4511:root:blake3:v1";
 
-/// A SHA-256 digest.
+/// A 32-byte BLAKE3 digest.
 pub type Hash = [u8; HASH_SIZE];
 
 /// A Merkle root that nobody has signed.
@@ -166,7 +165,7 @@ pub fn canonical_json(value: &Value) -> Result<Vec<u8>, MerkleError> {
     })
 }
 
-/// Computes SHA-256("msc4511:leaf:sha256:v1" || `field_name` || "\x00" ||
+/// Computes BLAKE3("msc4511:leaf:blake3:v1" || `field_name` || "\x00" ||
 /// `canonical_value`).
 ///
 /// # Errors
@@ -305,7 +304,7 @@ pub fn header_root(header: &Header) -> Result<EventHeaderRoot, MerkleError> {
     .map(EventHeaderRoot)
 }
 
-/// Computes SHA-256("msc4511:root:sha256:v1" || `prev_events_hash` ||
+/// Computes BLAKE3("msc4511:root:blake3:v1" || `prev_events_hash` ||
 /// `auth_events_hash` || `event_header_root` || `content_hash` ||
 /// `other_signed_fields_hash`).
 #[must_use]
@@ -524,20 +523,20 @@ fn leaf_hash_unchecked(field_name: &[u8], canonical_value: &[u8]) -> Hash {
     hash_parts(&[LEAF_DST, field_name, &[0], canonical_value])
 }
 
-/// Concatenates `parts` and returns their SHA-256 digest.
+/// Concatenates `parts` and returns their 32-byte BLAKE3 digest.
 pub(crate) fn hash_parts(parts: &[&[u8]]) -> Hash {
-    let mut hasher = Sha256::new();
+    let mut hasher = blake3::Hasher::new();
     for part in parts {
         hasher.update(part);
     }
-    hasher.finalize().into()
+    *hasher.finalize().as_bytes()
 }
 
 /// MSC4511's causal sparse Merkle sum trie: a reference 256-level structure
 /// committing the set of event IDs in an event's strict causal past.
 ///
-/// This provides a reference implementation modelled on
-/// `gomatrixcrypto`'s `merkle.CausalSet`, but hashed with SHA-256.
+/// This is a reference implementation of the MSC4511C causal trie, hashed
+/// with BLAKE3.
 pub mod causal {
     use super::{hash_parts, Hash};
     use alloc::{collections::BTreeMap, collections::BTreeSet, vec::Vec};
@@ -546,16 +545,16 @@ pub mod causal {
     /// level per bit of a 32-byte (256-bit) event-ID digest key.
     pub const CAUSAL_DEPTH: usize = 256;
 
-    const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:sha256:v1";
-    const CAUSAL_NODE_DST: &[u8] = b"msc4511:causal-node:sha256:v1";
-    const CAUSAL_EMPTY_LEAF_DST: &[u8] = b"msc4511:causal-empty-leaf:sha256:v1";
+    const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
+    const CAUSAL_NODE_DST: &[u8] = b"msc4511:causal-node:blake3:v1";
+    const CAUSAL_EMPTY_LEAF_DST: &[u8] = b"msc4511:causal-empty-leaf:blake3:v1";
 
-    /// Computes SHA-256("msc4511:causal-leaf:sha256:v1" || `key`).
+    /// Computes BLAKE3("msc4511:causal-leaf:blake3:v1" || `key`).
     fn causal_leaf(key: Hash) -> Hash {
         hash_parts(&[CAUSAL_LEAF_DST, &key])
     }
 
-    /// Computes SHA-256("msc4511:causal-node:sha256:v1" || `u16be(depth)` ||
+    /// Computes BLAKE3("msc4511:causal-node:blake3:v1" || `u16be(depth)` ||
     /// `left_hash` || `u64be(left_count)` || `right_hash` ||
     /// `u64be(right_count)`).
     fn causal_node(

@@ -155,7 +155,7 @@ fn root_stable_vector() {
 
     assert_eq!(
         hex(root),
-        "36547e87f8a84f9178583715802a8f6d7bb1b930f8578148ef47a65de297dd7e"
+        "ca407cdc3bb8479c6e4c852acb67f10806ef95d90c9993ba48fb1d02dbbdb6d7"
     );
 }
 
@@ -165,7 +165,7 @@ fn header_root_uses_null_for_missing_optional_fields() {
 
     assert_eq!(
         hex(root.0),
-        "4758fe3d99fa12997c28b5074f2a4e5dad211ff5e7eb2018559ff81f7904bbde"
+        "ecbf5c3b65f80e4c81d32526931a2c949ee4a460b881b0096d10c33dc5613035"
     );
 }
 
@@ -189,11 +189,11 @@ fn event_root_and_id_stable_vector() {
 
     assert_eq!(
         hex(root),
-        "4864138b8e8b9d48cf2151433a6463aac7b88d68ce10a2adbffdcfabcb8d9b06"
+        "18c57c6c8b85c54155b0760db61f68bc500c2f1793413afd735081ff950af8ba"
     );
     assert_eq!(
         merkle::event_id(root),
-        "$SGQTi46LnUjPIVFDOmRjqse4jWjOEKKtv_3Pq8uNmwY"
+        "$GMV8bIuFxUFVsHYNth9ovFAMLxeTQTr9c1CB_5UK-Lo"
     );
 }
 
