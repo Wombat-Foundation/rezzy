@@ -512,6 +512,7 @@ fn canonical_json_rejects_wide_integers_and_negative_zero() {
 /// checks the `sender_domain` leaf path and the `causal_set` inclusion proof
 /// the MSC vector lists. Inputs mirror the MSC vector block exactly.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn msc_redacted_event_vector() {
     use rezzy::merkle::causal::CausalSet;
 
