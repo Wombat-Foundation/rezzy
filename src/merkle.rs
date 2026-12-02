@@ -1635,6 +1635,10 @@ pub mod causal {
             if query_count > MAX_MULTIPROOF_QUERIES {
                 return Err(CausalProofError::TooManyQueries);
             }
+            let max_encoded_size = 1_usize.saturating_add(11_821_usize.saturating_mul(query_count));
+            if bytes.len() > max_encoded_size {
+                return Err(CausalProofError::ExcessData);
+            }
 
             let mut queries = Vec::with_capacity(query_count);
             for _ in 0..query_count {
@@ -3118,6 +3122,19 @@ pub mod causal {
             assert!(matches!(
                 CausalMultiproof::decode(&unknown_witness),
                 Err(CausalProofError::UnknownTag)
+            ));
+
+            // q=1 admits at most 513 encoded witness entries under the hard
+            // size bound, so reject a larger declared count before parsing.
+            let mut oversized = Vec::new();
+            oversized.extend_from_slice(&1u16.to_be_bytes());
+            oversized.extend_from_slice(&[0u8; 32]);
+            oversized.push(0x00);
+            oversized.extend_from_slice(&256u16.to_be_bytes());
+            oversized.extend_from_slice(&514u32.to_be_bytes());
+            assert!(matches!(
+                CausalMultiproof::decode(&oversized),
+                Err(CausalProofError::ExcessData)
             ));
 
             let set = set_from_keys(&[bit_key(0)]);
