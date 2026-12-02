@@ -877,7 +877,7 @@ pub mod causal {
     /// Runs of consecutive canonical-empty siblings are collapsed into a
     /// single `EmptyRun` entry; non-empty steps are emitted individually
     /// as `Step`.
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CompressedCausalStep {
         /// A non-empty sibling step (hash and count are explicit).
         Step(CausalProofStep),
@@ -892,7 +892,7 @@ pub mod causal {
     }
 
     /// Error type for compressed causal-trie proof operations.
-    #[derive(Debug)]
+    #[derive(Debug, PartialEq, Eq)]
     pub enum CausalProofError {
         /// A compressed step references a sibling depth outside
         /// `1..=CAUSAL_DEPTH`, or `terminal_depth` itself exceeds
@@ -1224,6 +1224,7 @@ pub mod causal {
     /// `depth` is the sibling depth (the depth of the off-tree subtree).
     /// `segment` identifies the maximal single-witness chain the slot
     /// belongs to, so an `EmptyRun` cannot cross a branch or a terminal.
+    #[cfg(all(test, feature = "std"))]
     #[derive(Clone, Copy)]
     struct MultiproofPlanSlot {
         depth: u16,
@@ -1260,6 +1261,7 @@ pub mod causal {
     /// be checked against the exact segment it is allowed to cover. Segment
     /// ids are allocated in depth-first order and must match the builder's
     /// allocation; `next_segment` starts at 1 because 0 is the root chain.
+    #[cfg(all(test, feature = "std"))]
     fn plan_multiproof(
         depth: usize,
         queries: &[CausalQuery],
@@ -1316,6 +1318,7 @@ pub mod causal {
     }
 
     /// Expands compressed witnesses into one value per plan slot.
+    #[cfg(all(test, feature = "std"))]
     fn expand_multiproof_witnesses(
         witnesses: &[CompressedCausalStep],
         plan: &[MultiproofPlanSlot],
@@ -1389,6 +1392,7 @@ pub mod causal {
 
     /// Rebuilds a proof-tree node from the query slice and expanded witness
     /// values, validating terminal consistency and non-minimality.
+    #[cfg(all(test, feature = "std"))]
     fn rebuild_multiproof_node(
         depth: usize,
         queries: &[CausalQuery],
@@ -1467,16 +1471,291 @@ pub mod causal {
         Ok((hash, count))
     }
 
-    /// Verifies a canonical causal multiproof against a trusted root/count.
+    /// Streams witnesses into the proof-tree walk without materializing the
+    /// slot plan or an expanded witness vector.
     ///
-    /// Structural failures return [`Err`]; a well-formed proof that rebuilds
-    /// a different root or count returns `Ok(false)`, matching the
-    /// single-key compressed verifiers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CausalProofError`] for a malformed or non-canonical proof.
-    pub fn verify_causal_multiproof(
+    /// A run is held as a count of pending empty slots; the recursive walk
+    /// consumes them at the depths it is already visiting. This keeps peak
+    /// verifier memory at `O(CAUSAL_DEPTH)` instead of `O(proof-tree nodes)`.
+    struct MultiproofWitnessCursor<'a> {
+        witnesses: &'a [CompressedCausalStep],
+        next: usize,
+        pending_empty: u16,
+        pending_depth: usize,
+        previous_was_run: bool,
+    }
+
+    impl<'a> MultiproofWitnessCursor<'a> {
+        fn new(witnesses: &'a [CompressedCausalStep]) -> Self {
+            Self {
+                witnesses,
+                next: 0,
+                pending_empty: 0,
+                pending_depth: 0,
+                previous_was_run: false,
+            }
+        }
+
+        /// Ends the current single-witness segment. A run may not cross it,
+        /// and a run in the next segment is not "back to back" with one in
+        /// this segment even though the two are adjacent in the stream.
+        fn end_segment(&mut self) -> Result<(), CausalProofError> {
+            if self.pending_empty > 0 {
+                return Err(CausalProofError::RunCrossesSegment);
+            }
+            self.previous_was_run = false;
+            Ok(())
+        }
+
+        fn take(
+            &mut self,
+            depth: usize,
+            segment_remaining: usize,
+            empty: &EmptyTable,
+        ) -> Result<CausalProofStep, CausalProofError> {
+            debug_assert!(segment_remaining > 0);
+
+            if self.pending_empty > 0 {
+                if self.pending_depth != depth {
+                    return Err(CausalProofError::NonContiguousRun {
+                        expected_sibling_depth: depth,
+                        actual_start: self.pending_depth,
+                    });
+                }
+                self.pending_empty = self.pending_empty.saturating_sub(1);
+                self.pending_depth = self.pending_depth.saturating_add(1);
+                return Ok(CausalProofStep {
+                    hash: empty[depth],
+                    count: 0,
+                });
+            }
+
+            let witness = *self
+                .witnesses
+                .get(self.next)
+                .ok_or(CausalProofError::Truncated)?;
+            self.next = self.next.saturating_add(1);
+
+            match witness {
+                CompressedCausalStep::Step(step) => {
+                    if step.count == 0 && step.hash == empty[depth] {
+                        return Err(CausalProofError::NonCanonicalStep);
+                    }
+                    self.previous_was_run = false;
+                    Ok(step)
+                }
+                CompressedCausalStep::EmptyRun {
+                    start_depth,
+                    length,
+                } => {
+                    let start = start_depth as usize;
+                    let len = length as usize;
+                    if len == 0 {
+                        return Err(CausalProofError::Truncated);
+                    }
+                    if start == 0 || start > CAUSAL_DEPTH {
+                        return Err(CausalProofError::InvalidDepth(start_depth));
+                    }
+                    if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
+                        return Err(CausalProofError::InvalidDepth(start_depth));
+                    }
+                    if start != depth {
+                        return Err(CausalProofError::NonContiguousRun {
+                            expected_sibling_depth: depth,
+                            actual_start: start,
+                        });
+                    }
+                    if len > segment_remaining {
+                        return Err(CausalProofError::RunCrossesSegment);
+                    }
+                    if self.previous_was_run {
+                        return Err(CausalProofError::NonMaximalRun);
+                    }
+                    self.previous_was_run = true;
+                    self.pending_empty =
+                        u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX);
+                    self.pending_depth = depth.saturating_add(1);
+                    Ok(CausalProofStep {
+                        hash: empty[depth],
+                        count: 0,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Checks terminal consistency across the whole query tree before the
+    /// witness walk starts, so a proof with a terminal conflict reports that
+    /// error rather than a witness-stream error caused by consuming fewer
+    /// witnesses than the plan expects.
+    fn validate_multiproof_terminals(
+        depth: usize,
+        queries: &[CausalQuery],
+    ) -> Result<(), CausalProofError> {
+        if queries
+            .iter()
+            .any(|query| query.terminal_depth as usize == depth)
+        {
+            if queries
+                .iter()
+                .any(|query| query.terminal_depth as usize != depth)
+            {
+                return Err(CausalProofError::TerminalConflict);
+            }
+            return Ok(());
+        }
+        if depth >= CAUSAL_DEPTH {
+            return Err(CausalProofError::TerminalConflict);
+        }
+        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+        let (left, right) = queries.split_at(cut);
+        if !left.is_empty() {
+            validate_multiproof_terminals(depth.saturating_add(1), left)?;
+        }
+        if !right.is_empty() {
+            validate_multiproof_terminals(depth.saturating_add(1), right)?;
+        }
+        Ok(())
+    }
+
+    /// Counts the single-witness chain nodes from `depth` until a branch or
+    /// terminal. The result is the maximum run length plus explicit steps a
+    /// segment starting here can hold, computed once per segment.
+    fn multiproof_chain_len(mut depth: usize, mut queries: &[CausalQuery]) -> usize {
+        let mut len = 0usize;
+        loop {
+            if queries
+                .iter()
+                .any(|query| query.terminal_depth as usize == depth)
+                || depth >= CAUSAL_DEPTH
+            {
+                break;
+            }
+            let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+            let (left, right) = queries.split_at(cut);
+            if !left.is_empty() && !right.is_empty() {
+                break;
+            }
+            let child = if left.is_empty() { right } else { left };
+            if child.is_empty() {
+                break;
+            }
+            len = len.saturating_add(1);
+            depth = depth.saturating_add(1);
+            queries = child;
+        }
+        len
+    }
+
+    /// Streaming counterpart of [`rebuild_multiproof_node`]. `segment_remaining`
+    /// is the number of single-witness chain nodes left in the current
+    /// segment, including this one.
+    fn rebuild_multiproof_stream(
+        depth: usize,
+        queries: &[CausalQuery],
+        segment_remaining: usize,
+        cursor: &mut MultiproofWitnessCursor<'_>,
+        empty: &EmptyTable,
+    ) -> Result<(Hash, u64), CausalProofError> {
+        if queries
+            .iter()
+            .any(|query| query.terminal_depth as usize == depth)
+        {
+            if queries
+                .iter()
+                .any(|query| query.terminal_depth as usize != depth)
+            {
+                return Err(CausalProofError::TerminalConflict);
+            }
+            cursor.end_segment()?;
+            if depth == CAUSAL_DEPTH {
+                return match queries[0].kind {
+                    CausalQueryKind::Inclusion => Ok((causal_leaf(queries[0].key), 1)),
+                    CausalQueryKind::NonInclusion => Ok((empty[depth], 0)),
+                };
+            }
+            return Ok((empty[depth], 0));
+        }
+        if depth >= CAUSAL_DEPTH {
+            return Err(CausalProofError::TerminalConflict);
+        }
+
+        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+        let (left_queries, right_queries) = queries.split_at(cut);
+
+        if left_queries.is_empty() || right_queries.is_empty() {
+            let step = cursor.take(depth.saturating_add(1), segment_remaining, empty)?;
+            let child_queries = if left_queries.is_empty() {
+                right_queries
+            } else {
+                left_queries
+            };
+            let (child_hash, child_count) = rebuild_multiproof_stream(
+                depth.saturating_add(1),
+                child_queries,
+                segment_remaining.saturating_sub(1),
+                cursor,
+                empty,
+            )?;
+            let (left_hash, left_count, right_hash, right_count) = if left_queries.is_empty() {
+                (step.hash, step.count, child_hash, child_count)
+            } else {
+                (child_hash, child_count, step.hash, step.count)
+            };
+            let count = left_count
+                .checked_add(right_count)
+                .ok_or(CausalProofError::CountOverflow)?;
+            let hash = causal_node(
+                depth_u16(depth),
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            );
+            if count == 0 && hash == empty[depth] {
+                return Err(CausalProofError::NonMinimalTerminal);
+            }
+            return Ok((hash, count));
+        }
+
+        // A branch ends the parent segment; each child starts a new one.
+        cursor.end_segment()?;
+        let left_remaining = multiproof_chain_len(depth.saturating_add(1), left_queries);
+        let (left_hash, left_count) = rebuild_multiproof_stream(
+            depth.saturating_add(1),
+            left_queries,
+            left_remaining,
+            cursor,
+            empty,
+        )?;
+        let right_remaining = multiproof_chain_len(depth.saturating_add(1), right_queries);
+        let (right_hash, right_count) = rebuild_multiproof_stream(
+            depth.saturating_add(1),
+            right_queries,
+            right_remaining,
+            cursor,
+            empty,
+        )?;
+        let count = left_count
+            .checked_add(right_count)
+            .ok_or(CausalProofError::CountOverflow)?;
+        let hash = causal_node(
+            depth_u16(depth),
+            left_hash,
+            left_count,
+            right_hash,
+            right_count,
+        );
+        if count == 0 && hash == empty[depth] {
+            return Err(CausalProofError::NonMinimalTerminal);
+        }
+        Ok((hash, count))
+    }
+
+    /// Reference batch verifier retained for differential tests. It is not on
+    /// the public path; [`verify_causal_multiproof`] streams instead.
+    #[cfg(all(test, feature = "std"))]
+    fn verify_causal_multiproof_batch(
         proof: &CausalMultiproof,
         root: Hash,
         count: u64,
@@ -1490,6 +1769,40 @@ pub mod causal {
         let mut iter = values.iter();
         let (hash, rebuilt_count) = rebuild_multiproof_node(0, &proof.queries, &mut iter, &empty)?;
         if iter.next().is_some() {
+            return Err(CausalProofError::ExcessData);
+        }
+        Ok(hash == root && rebuilt_count == count)
+    }
+
+    /// Verifies a canonical causal multiproof against a trusted root/count.
+    ///
+    /// Structural failures return [`Err`]; a well-formed proof that rebuilds
+    /// a different root or count returns `Ok(false)`, matching the
+    /// single-key compressed verifiers.
+    ///
+    /// The walk is streaming: it holds only the witness cursor and one stack
+    /// frame per depth, not a materialized slot plan or expanded witness
+    /// vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CausalProofError`] for a malformed or non-canonical proof.
+    pub fn verify_causal_multiproof(
+        proof: &CausalMultiproof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, CausalProofError> {
+        validate_multiproof_queries(&proof.queries)?;
+        validate_multiproof_terminals(0, &proof.queries)?;
+        let empty = empty_table();
+        let remaining = multiproof_chain_len(0, &proof.queries);
+        let mut cursor = MultiproofWitnessCursor::new(&proof.witnesses);
+        let (hash, rebuilt_count) =
+            rebuild_multiproof_stream(0, &proof.queries, remaining, &mut cursor, &empty)?;
+        if cursor.pending_empty > 0 {
+            return Err(CausalProofError::RunCrossesSegment);
+        }
+        if cursor.next != proof.witnesses.len() {
             return Err(CausalProofError::ExcessData);
         }
         Ok(hash == root && rebuilt_count == count)
@@ -2801,6 +3114,36 @@ pub mod causal {
             let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
             assert_eq!(plan_and_expand(&proof), reversed);
             assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+        }
+
+        #[test]
+        fn multiproof_streaming_matches_batch() {
+            let members = dense_keys(0xA11C_E000_1234_5678, 24);
+            let set = set_from_keys(&members);
+            let mut queries = members.clone();
+            queries.extend(dense_keys(0xA11C_E000_8765_4321, 6));
+            queries.sort_unstable();
+            queries.dedup();
+
+            let proof = set.multiproof(&queries).unwrap();
+            assert_eq!(
+                verify_causal_multiproof(&proof, set.root(), set.count()),
+                verify_causal_multiproof_batch(&proof, set.root(), set.count())
+            );
+
+            // Mutations must fail identically, including the error class.
+            let bytes = proof.encode();
+            for index in (0..bytes.len()).step_by(7) {
+                let mut mutated = bytes.clone();
+                mutated[index] ^= 0x01;
+                if let Ok(decoded) = CausalMultiproof::decode(&mutated) {
+                    assert_eq!(
+                        verify_causal_multiproof(&decoded, set.root(), set.count()),
+                        verify_causal_multiproof_batch(&decoded, set.root(), set.count()),
+                        "streaming/batch mismatch at byte {index}"
+                    );
+                }
+            }
         }
 
         #[test]
