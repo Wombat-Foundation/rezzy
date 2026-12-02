@@ -3604,7 +3604,7 @@ pub mod patricia {
             hash: Hash,
         },
         Branch {
-            depth: u16,
+            depth: u8,
             /// Absolute bits `[0, depth)`, with unused low bits masked to zero.
             prefix: [u8; 32],
             left: NodePtr,
@@ -3655,6 +3655,57 @@ pub mod patricia {
                 Self::Leaf { .. } => unreachable!("right child of a leaf"),
             }
         }
+    }
+
+    /// One root-first branch step in a v2 single-key proof.
+    ///
+    /// `depth` is the branch's absolute split bit, and `sibling` is the child
+    /// not on the target's path. The side is derived from the target key, so
+    /// it is not transmitted.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct ProofStep {
+        pub depth: u8,
+        pub sibling_hash: Hash,
+        pub sibling_count: u64,
+    }
+
+    /// The terminal of a v2 single-key proof.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProofTerminal {
+        /// The empty set. Requires an empty step list.
+        Empty,
+        /// The target itself.
+        Leaf { key: Hash },
+        /// A different leaf reached by the target's bits.
+        ForeignLeaf { key: Hash },
+        /// A branch the target diverged from above its split depth.
+        DivergedBranch {
+            depth: u8,
+            prefix: [u8; 32],
+            left_hash: Hash,
+            left_count: u64,
+            right_hash: Hash,
+            right_count: u64,
+        },
+    }
+
+    /// A v2 single-key proof: root-first steps plus one terminal.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CausalProof {
+        pub steps: Vec<ProofStep>,
+        pub terminal: ProofTerminal,
+    }
+
+    /// Why a v2 single-key proof was structurally rejected.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ProofError {
+        EmptyWithSteps,
+        NonIncreasingDepth,
+        ZeroSiblingCount,
+        CountOverflow,
+        InvalidDivergence,
+        UnmaskedPrefix,
+        PrefixMismatch,
     }
 
     /// A persistent causal set backed by the Patricia trie.
@@ -3767,6 +3818,60 @@ pub mod patricia {
             }
         }
 
+        /// Builds the v2 single-key proof for `key`.
+        ///
+        /// Steps are collected root-first, so their depths strictly increase
+        /// and verification folds them from the terminal upward.
+        #[must_use]
+        pub fn prove(&self, key: &Hash) -> CausalProof {
+            let mut steps = Vec::new();
+            let mut node = self.root.as_deref();
+            let terminal = loop {
+                match node {
+                    None => break ProofTerminal::Empty,
+                    Some(Node::Leaf { key: leaf_key, .. }) => {
+                        break if leaf_key == key {
+                            ProofTerminal::Leaf { key: *leaf_key }
+                        } else {
+                            ProofTerminal::ForeignLeaf { key: *leaf_key }
+                        };
+                    }
+                    Some(Node::Branch {
+                        depth,
+                        prefix,
+                        left,
+                        right,
+                        ..
+                    }) => {
+                        let depth_usize = usize::from(*depth);
+                        if first_differing_prefix_bit(key, prefix, depth_usize).is_some() {
+                            break ProofTerminal::DivergedBranch {
+                                depth: *depth,
+                                prefix: *prefix,
+                                left_hash: left.hash(),
+                                left_count: left.count(),
+                                right_hash: right.hash(),
+                                right_count: right.count(),
+                            };
+                        }
+                        let side = key_bit(key, depth_usize);
+                        let sibling = if side == 0 { right } else { left };
+                        steps.push(ProofStep {
+                            depth: *depth,
+                            sibling_hash: sibling.hash(),
+                            sibling_count: sibling.count(),
+                        });
+                        node = Some(if side == 0 {
+                            left.as_ref()
+                        } else {
+                            right.as_ref()
+                        });
+                    }
+                }
+            };
+            CausalProof { steps, terminal }
+        }
+
         /// Returns the union, skipping equal subtrees by pointer or by
         /// hash/count equality.
         #[must_use]
@@ -3782,6 +3887,29 @@ pub mod patricia {
         Arc::new(Node::Leaf { key, hash })
     }
 
+    /// Computes a branch commitment from its parts.
+    fn branch_hash(
+        depth: usize,
+        prefix: [u8; 32],
+        left_hash: Hash,
+        left_count: u64,
+        right_hash: Hash,
+        right_count: u64,
+    ) -> Hash {
+        debug_assert!(depth < CAUSAL_DEPTH);
+        let prefix_bytes = depth.div_ceil(8);
+        let depth_u16 = u16::try_from(depth).expect("causal trie depth exceeds u16");
+        hash_parts(&[
+            CAUSAL_BRANCH_DST,
+            &depth_u16.to_be_bytes(),
+            &prefix[..prefix_bytes],
+            &left_hash,
+            &left_count.to_be_bytes(),
+            &right_hash,
+            &right_count.to_be_bytes(),
+        ])
+    }
+
     /// Builds a branch and computes its commitment. `d` is a split bit in
     /// `0..CAUSAL_DEPTH`; both children are non-empty by construction.
     fn branch_node(depth: usize, prefix: [u8; 32], left: NodePtr, right: NodePtr) -> NodePtr {
@@ -3793,19 +3921,17 @@ pub mod patricia {
         let count = left_count
             .checked_add(right_count)
             .expect("causal trie count overflow");
-        let prefix_bytes = depth.div_ceil(8);
-        let depth_u16 = u16::try_from(depth).expect("causal trie depth exceeds u16");
-        let hash = hash_parts(&[
-            CAUSAL_BRANCH_DST,
-            &depth_u16.to_be_bytes(),
-            &prefix[..prefix_bytes],
-            &left_hash,
-            &left_count.to_be_bytes(),
-            &right_hash,
-            &right_count.to_be_bytes(),
-        ]);
+        let hash = branch_hash(
+            depth,
+            prefix,
+            left_hash,
+            left_count,
+            right_hash,
+            right_count,
+        );
+        let depth_u8 = u8::try_from(depth).expect("causal trie depth exceeds u8");
         Arc::new(Node::Branch {
-            depth: depth_u16,
+            depth: depth_u8,
             prefix,
             left,
             right,
@@ -3852,7 +3978,6 @@ pub mod patricia {
 
     /// Compares the first `bits` bits of two keys. `bits` may be 0 or 256; it
     /// never indexes byte 32.
-    #[cfg(test)]
     fn prefix_eq(a: &Hash, b: &Hash, bits: usize) -> bool {
         debug_assert!(bits <= CAUSAL_DEPTH);
         let bytes = bits / 8;
@@ -4047,6 +4172,122 @@ pub mod patricia {
             unreachable!("equal split depths on leaves");
         };
         branch_node(usize::from(*depth), *prefix, left, right)
+    }
+
+    /// Verifies a v2 single-key proof against `root` and `count`.
+    ///
+    /// Structural violations return `Err` before any parent hashing; a
+    /// well-formed proof that folds to a different root returns `Ok(false)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the step order, sibling counts, terminal
+    /// prefix, divergence range, or count sums violate the v2 proof rules.
+    pub fn verify_proof(
+        key: &Hash,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        let mut previous_depth = None;
+        for step in &proof.steps {
+            if step.sibling_count == 0 {
+                return Err(ProofError::ZeroSiblingCount);
+            }
+            if previous_depth.is_some_and(|previous| step.depth <= previous) {
+                return Err(ProofError::NonIncreasingDepth);
+            }
+            previous_depth = Some(step.depth);
+        }
+
+        let parent_depth = proof.steps.last().map(|step| usize::from(step.depth));
+        let (mut hash, mut current_count) = match proof.terminal {
+            ProofTerminal::Empty => {
+                if !proof.steps.is_empty() {
+                    return Err(ProofError::EmptyWithSteps);
+                }
+                (EMPTY_HASH, 0)
+            }
+            ProofTerminal::Leaf { key: leaf_key } => {
+                if leaf_key != *key {
+                    return Err(ProofError::PrefixMismatch);
+                }
+                (hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1)
+            }
+            ProofTerminal::ForeignLeaf { key: leaf_key } => {
+                if leaf_key == *key {
+                    return Err(ProofError::PrefixMismatch);
+                }
+                if let Some(parent) = parent_depth {
+                    if !prefix_eq(&leaf_key, key, parent.saturating_add(1)) {
+                        return Err(ProofError::PrefixMismatch);
+                    }
+                }
+                (hash_parts(&[CAUSAL_LEAF_DST, &leaf_key]), 1)
+            }
+            ProofTerminal::DivergedBranch {
+                depth,
+                prefix,
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            } => {
+                let depth_usize = usize::from(depth);
+                if depth_usize == 0 || depth_usize >= CAUSAL_DEPTH {
+                    return Err(ProofError::InvalidDivergence);
+                }
+                if mask_prefix(&prefix, depth_usize) != prefix {
+                    return Err(ProofError::UnmaskedPrefix);
+                }
+                if left_count == 0 || right_count == 0 {
+                    return Err(ProofError::ZeroSiblingCount);
+                }
+                let low = parent_depth.map_or(0, |parent| parent.saturating_add(1));
+                if depth_usize <= low {
+                    return Err(ProofError::InvalidDivergence);
+                }
+                let divergence = first_differing_bit(&prefix, key);
+                if divergence < low || divergence >= depth_usize {
+                    return Err(ProofError::InvalidDivergence);
+                }
+                let total = left_count
+                    .checked_add(right_count)
+                    .ok_or(ProofError::CountOverflow)?;
+                let hash = branch_hash(
+                    depth_usize,
+                    prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                );
+                (hash, total)
+            }
+        };
+
+        for step in proof.steps.iter().rev() {
+            let depth = usize::from(step.depth);
+            let total = current_count
+                .checked_add(step.sibling_count)
+                .ok_or(ProofError::CountOverflow)?;
+            let (left_hash, left_count, right_hash, right_count) = if key_bit(key, depth) == 0 {
+                (hash, current_count, step.sibling_hash, step.sibling_count)
+            } else {
+                (step.sibling_hash, step.sibling_count, hash, current_count)
+            };
+            hash = branch_hash(
+                depth,
+                mask_prefix(key, depth),
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            );
+            current_count = total;
+        }
+
+        Ok(hash == root && current_count == count)
     }
 
     /// Builds the canonical trie from a sorted, deduplicated key slice.
@@ -4349,6 +4590,151 @@ pub mod patricia {
             let two = set.insert(absent);
             assert!(two.contains(&member));
             assert!(two.contains(&absent));
+        }
+
+        #[test]
+        fn single_key_proofs_roundtrip() {
+            let members = keys(0x9001_0000, 200);
+            let set = build(&members);
+            for key in &members {
+                let proof = set.prove(key);
+                assert!(matches!(proof.terminal, ProofTerminal::Leaf { .. }));
+                assert!(
+                    verify_proof(key, &proof, set.root(), set.count()).unwrap(),
+                    "membership proof failed"
+                );
+            }
+            for key in keys(0x9002_0000, 50) {
+                let proof = set.prove(&key);
+                assert!(!matches!(proof.terminal, ProofTerminal::Leaf { .. }));
+                assert!(
+                    verify_proof(&key, &proof, set.root(), set.count()).unwrap(),
+                    "non-inclusion proof failed"
+                );
+            }
+
+            let empty = PatriciaCausalSet::empty();
+            let proof = empty.prove(&members[0]);
+            assert_eq!(proof.terminal, ProofTerminal::Empty);
+            assert!(verify_proof(&members[0], &proof, EMPTY_HASH, 0).unwrap());
+
+            let mut tampered = set.prove(&members[0]);
+            tampered.steps[0].sibling_hash[0] ^= 1;
+            assert!(!verify_proof(&members[0], &tampered, set.root(), set.count()).unwrap());
+        }
+
+        #[test]
+        fn single_key_proof_at_the_depth_boundaries() {
+            // A one-key set: a query differing only at bit 255 is a foreign
+            // leaf with no steps.
+            let member = [0_u8; 32];
+            let mut absent = member;
+            absent[31] = 0x01;
+            let one = build(&[member]);
+            let proof = one.prove(&absent);
+            assert!(matches!(proof.terminal, ProofTerminal::ForeignLeaf { .. }));
+            assert!(verify_proof(&absent, &proof, one.root(), one.count()).unwrap());
+
+            // Two keys sharing 255 bits: the root branch is at d = 255, so a
+            // query diverging above it is a DivergedBranch terminal.
+            let mut sibling = member;
+            sibling[31] = 0x01;
+            let two = build(&[member, sibling]);
+            let mut diverging = [0_u8; 32];
+            diverging[0] = 0x40;
+            let proof = two.prove(&diverging);
+            assert!(matches!(
+                proof.terminal,
+                ProofTerminal::DivergedBranch { depth: 255, .. }
+            ));
+            assert!(verify_proof(&diverging, &proof, two.root(), two.count()).unwrap());
+        }
+
+        #[test]
+        fn single_key_proof_rejects_malformed() {
+            let key = [0xAB_u8; 32];
+            let zero = [0_u8; 32];
+            let step = |depth: u8| ProofStep {
+                depth,
+                sibling_hash: zero,
+                sibling_count: 1,
+            };
+            let leaf = ProofTerminal::Leaf { key };
+            let check = |proof: &CausalProof| verify_proof(&key, proof, EMPTY_HASH, 0).unwrap_err();
+
+            let empty_with_steps = CausalProof {
+                steps: vec![step(0)],
+                terminal: ProofTerminal::Empty,
+            };
+            assert_eq!(check(&empty_with_steps), ProofError::EmptyWithSteps);
+
+            let repeated = CausalProof {
+                steps: vec![step(5), step(5)],
+                terminal: leaf,
+            };
+            assert_eq!(check(&repeated), ProofError::NonIncreasingDepth);
+
+            let zero_count = CausalProof {
+                steps: vec![ProofStep {
+                    depth: 5,
+                    sibling_hash: zero,
+                    sibling_count: 0,
+                }],
+                terminal: leaf,
+            };
+            assert_eq!(check(&zero_count), ProofError::ZeroSiblingCount);
+
+            let overflow = CausalProof {
+                steps: vec![ProofStep {
+                    depth: 5,
+                    sibling_hash: zero,
+                    sibling_count: u64::MAX,
+                }],
+                terminal: leaf,
+            };
+            assert_eq!(check(&overflow), ProofError::CountOverflow);
+
+            let mut unmasked_prefix = zero;
+            unmasked_prefix[0] = 0x40;
+            let unmasked = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::DivergedBranch {
+                    depth: 1,
+                    prefix: unmasked_prefix,
+                    left_hash: zero,
+                    left_count: 1,
+                    right_hash: zero,
+                    right_count: 1,
+                },
+            };
+            assert_eq!(check(&unmasked), ProofError::UnmaskedPrefix);
+
+            let no_room = CausalProof {
+                steps: vec![step(5)],
+                terminal: ProofTerminal::DivergedBranch {
+                    depth: 6,
+                    prefix: mask_prefix(&key, 6),
+                    left_hash: zero,
+                    left_count: 1,
+                    right_hash: zero,
+                    right_count: 1,
+                },
+            };
+            assert_eq!(check(&no_room), ProofError::InvalidDivergence);
+
+            let foreign_equals_target = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::ForeignLeaf { key },
+            };
+            assert_eq!(check(&foreign_equals_target), ProofError::PrefixMismatch);
+
+            let mut other = key;
+            other[0] ^= 1;
+            let leaf_mismatch = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::Leaf { key: other },
+            };
+            assert_eq!(check(&leaf_mismatch), ProofError::PrefixMismatch);
         }
 
         #[test]
