@@ -540,6 +540,14 @@ fn msc_redacted_event_vector() {
     let auth = merkle::component_hash("auth_events", &json!(["$auth:example.org"])).unwrap();
     let state_preds =
         merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
+    assert_eq!(
+        hex(header.0),
+        "28c73abcb5f8998a3e3c019cf56509e38e120d1b09922a35a1b471d00f8cf10a"
+    );
+    assert_eq!(
+        hex(state_preds),
+        "98dc6acbc93218161b5d4d111702e311b66b85dff2043dbd6f947d5d80b5d97c"
+    );
 
     // Stand-in 32-byte keys for the `prev_events` predecessor A and the
     // `prev_state_events` predecessor S. They are not real event_root-derived
@@ -548,6 +556,10 @@ fn msc_redacted_event_vector() {
     let key_s = merkle::component_hash("causal_vector_key", &json!("$s:example.org")).unwrap();
     let causal = CausalSet::empty().insert(key_a).insert(key_s);
     let causal_root_b64 = merkle::event_id(causal.root())[1..].to_owned();
+    assert_eq!(
+        causal_root_b64,
+        "Lr5Ri5-yAYDQ7fPNeDjof_rQdwQKfuDF6zeMz0Xeemo"
+    );
     let other = merkle::component_hash(
         "other_signed_fields",
         &json!({
@@ -560,6 +572,10 @@ fn msc_redacted_event_vector() {
         }),
     )
     .unwrap();
+    assert_eq!(
+        hex(other),
+        "8d81a21bd1d7dd2320d146ff3bb38965e127ecdc92e5f6fc833836206826fe78"
+    );
     let root = |redacted: merkle::Hash, redactable: merkle::Hash| {
         merkle::event_root(
             PrevEventsHash(prev),
@@ -589,6 +605,10 @@ fn msc_redacted_event_vector() {
         hex(redactable_hash),
         "7560317e5b9d5e1e871750fef2fbf082726f3ff9fffdf94e2f597cc55d014fab"
     );
+    assert_eq!(
+        hex(merkle::content_hash(redacted_hash, redactable_hash).0),
+        "2c6011803c36ea9d86e83a57e869def7d35aa3ab3992ea495aa8e7d6fe1ac6bc"
+    );
     let before = root(redacted_hash, redactable_hash);
 
     // After redaction: the server holds only the redacted content plus the
@@ -598,9 +618,13 @@ fn msc_redacted_event_vector() {
         "membership": "invite",
         "third_party_invite": {"signed": {"mxid": "@bob:example.org", "token": "abc"}}
     });
-    let (redacted_again, _) =
+    let (redacted_again, redactable_again) =
         merkle::split_content_hashes(&redacted_event, "m.room.member", "12").unwrap();
     assert_eq!(redacted_again, redacted_hash);
+    assert_eq!(
+        redactable_again,
+        merkle::redactable_content_hash(&json!({})).unwrap()
+    );
     let after = root(redacted_again, redactable_hash);
 
     assert_eq!(before, after);
