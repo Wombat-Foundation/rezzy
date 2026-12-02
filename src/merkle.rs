@@ -532,8 +532,40 @@ fn leaf_hash_unchecked(field_name: &[u8], canonical_value: &[u8]) -> Hash {
     hash_parts(&[LEAF_DST, field_name, &[0], canonical_value])
 }
 
+/// Largest concatenation hashed through the stack fast path.
+///
+/// Every MSC4511 node is well under one 1,024-byte BLAKE3 chunk, so a
+/// single-chunk one-shot hash covers all protocol hashing.
+const HASH_STACK_LIMIT: usize = 256;
+
 /// Concatenates `parts` and returns their 32-byte BLAKE3 digest.
+///
+/// Short inputs (every Merkle node) take the one-shot API through a stack
+/// buffer, which skips `Hasher`'s ~1.9 KiB `cv_stack` and is measurably
+/// cheaper. Large payloads retain the streaming path.
 pub(crate) fn hash_parts(parts: &[&[u8]]) -> Hash {
+    let mut total = 0_usize;
+    for part in parts {
+        let Some(next) = total.checked_add(part.len()) else {
+            return hash_parts_streaming(parts);
+        };
+        if next > HASH_STACK_LIMIT {
+            return hash_parts_streaming(parts);
+        }
+        total = next;
+    }
+
+    let mut buf = [0_u8; HASH_STACK_LIMIT];
+    let mut pos = 0_usize;
+    for part in parts {
+        let end = pos.saturating_add(part.len());
+        buf[pos..end].copy_from_slice(part);
+        pos = end;
+    }
+    *blake3::hash(&buf[..total]).as_bytes()
+}
+
+fn hash_parts_streaming(parts: &[&[u8]]) -> Hash {
     let mut hasher = blake3::Hasher::new();
     for part in parts {
         hasher.update(part);
@@ -4073,6 +4105,21 @@ pub mod patricia {
         #[test]
         fn empty_hash_matches_the_tag() {
             assert_eq!(EMPTY_HASH, hash_parts(&[CAUSAL_EMPTY_DST]));
+        }
+
+        #[test]
+        fn hash_parts_matches_streaming_around_the_stack_threshold() {
+            for total in [0_usize, 1, 255, 256, 257, 300] {
+                let data = vec![0xA5_u8; total];
+                let split = total / 3;
+                let parts = [&data[..split], &data[split..]];
+                let mut hasher = blake3::Hasher::new();
+                for part in parts {
+                    hasher.update(part);
+                }
+                let expected = *hasher.finalize().as_bytes();
+                assert_eq!(hash_parts(&parts), expected, "total={total}");
+            }
         }
 
         #[test]
