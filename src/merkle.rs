@@ -3522,3 +3522,620 @@ pub mod causal {
         }
     }
 }
+
+/// Persistent, path-compressed causal trie (Patricia) over 256-bit keys.
+///
+/// This is the v2 logical model from `docs/msc4511_compressed_trie.md`: a
+/// canonical `Empty`/`Leaf`/`Branch` tree in final immutable `Arc` form. A
+/// branch commits its absolute `[0, d)` prefix, both child hashes and both
+/// child counts, so non-inclusion can stop at a diverged branch.
+///
+/// The type is additive for now; the v1 [`causal::CausalSet`] remains the
+/// public reference until the proof and multiproof codecs move over.
+pub mod patricia {
+    use super::{hash_parts, Hash};
+    use alloc::{sync::Arc, vec::Vec};
+
+    /// The number of key bits in the Patricia keyspace.
+    pub const CAUSAL_DEPTH: usize = super::causal::CAUSAL_DEPTH;
+
+    const CAUSAL_EMPTY_DST: &[u8] = b"msc4511:causal-empty:blake3:v1";
+    const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
+    const CAUSAL_BRANCH_DST: &[u8] = b"msc4511:causal-branch:blake3:v1";
+
+    type NodePtr = Arc<Node>;
+
+    /// Immutable Patricia node. Hashes and counts are stored so `root()` and
+    /// `count()` are O(1) and untouched subtrees are never rehashed.
+    #[derive(Debug)]
+    enum Node {
+        Empty,
+        Leaf {
+            key: Hash,
+            hash: Hash,
+        },
+        Branch {
+            depth: u16,
+            /// Absolute bits `[0, depth)`, with unused low bits masked to zero.
+            prefix: [u8; 32],
+            left: NodePtr,
+            right: NodePtr,
+            hash: Hash,
+            count: u64,
+        },
+    }
+
+    impl Node {
+        fn hash(&self) -> Hash {
+            match self {
+                Self::Empty => empty_hash(),
+                Self::Leaf { hash, .. } | Self::Branch { hash, .. } => *hash,
+            }
+        }
+
+        fn count(&self) -> u64 {
+            match self {
+                Self::Empty => 0,
+                Self::Leaf { .. } => 1,
+                Self::Branch { count, .. } => *count,
+            }
+        }
+
+        fn split_depth(&self) -> usize {
+            match self {
+                Self::Empty => 0,
+                Self::Leaf { .. } => CAUSAL_DEPTH,
+                Self::Branch { depth, .. } => usize::from(*depth),
+            }
+        }
+
+        fn prefix_bit(&self, bit: usize) -> u8 {
+            match self {
+                Self::Empty => 0,
+                Self::Leaf { key, .. } => key_bit(key, bit),
+                Self::Branch { prefix, .. } => key_bit(prefix, bit),
+            }
+        }
+
+        fn left(&self) -> &NodePtr {
+            match self {
+                Self::Branch { left, .. } => left,
+                Self::Empty | Self::Leaf { .. } => unreachable!("left child of a non-branch"),
+            }
+        }
+
+        fn right(&self) -> &NodePtr {
+            match self {
+                Self::Branch { right, .. } => right,
+                Self::Empty | Self::Leaf { .. } => unreachable!("right child of a non-branch"),
+            }
+        }
+    }
+
+    /// A persistent causal set backed by the Patricia trie.
+    #[derive(Clone)]
+    pub struct PatriciaCausalSet {
+        root: NodePtr,
+    }
+
+    impl Default for PatriciaCausalSet {
+        fn default() -> Self {
+            Self::empty()
+        }
+    }
+
+    impl PatriciaCausalSet {
+        /// Creates the empty set.
+        #[must_use]
+        pub fn empty() -> Self {
+            Self {
+                root: Arc::new(Node::Empty),
+            }
+        }
+
+        /// Returns the committed root hash.
+        #[must_use]
+        pub fn root(&self) -> Hash {
+            self.root.hash()
+        }
+
+        /// Returns the committed key count.
+        #[must_use]
+        pub fn count(&self) -> u64 {
+            self.root.count()
+        }
+
+        /// Returns `true` when the set has no keys.
+        #[must_use]
+        pub fn is_empty(&self) -> bool {
+            self.count() == 0
+        }
+
+        /// Returns a new set with `key` inserted, sharing every untouched
+        /// subtree with `self`.
+        #[must_use]
+        pub fn insert(&self, key: Hash) -> Self {
+            Self {
+                root: insert_node(Arc::clone(&self.root), key),
+            }
+        }
+
+        /// Inserts `key` in place, returning whether the set changed.
+        pub fn insert_mut(&mut self, key: Hash) -> bool {
+            let before = self.count();
+            self.root = insert_node(Arc::clone(&self.root), key);
+            self.count() != before
+        }
+
+        /// Inserts every key from `keys` in place.
+        pub fn extend<I: IntoIterator<Item = Hash>>(&mut self, keys: I) {
+            for key in keys {
+                self.insert_mut(key);
+            }
+        }
+
+        /// Returns the union, skipping equal subtrees by pointer or by
+        /// hash/count equality.
+        #[must_use]
+        pub fn union(&self, other: &Self) -> Self {
+            Self {
+                root: merge(Arc::clone(&self.root), Arc::clone(&other.root)),
+            }
+        }
+    }
+
+    fn empty_hash() -> Hash {
+        hash_parts(&[CAUSAL_EMPTY_DST])
+    }
+
+    fn leaf_node(key: Hash) -> NodePtr {
+        let hash = hash_parts(&[CAUSAL_LEAF_DST, &key]);
+        Arc::new(Node::Leaf { key, hash })
+    }
+
+    /// Builds a branch and computes its commitment. `d` is a split bit in
+    /// `0..CAUSAL_DEPTH`; both children must be non-empty.
+    fn branch_node(depth: usize, prefix: [u8; 32], left: NodePtr, right: NodePtr) -> NodePtr {
+        debug_assert!(depth < CAUSAL_DEPTH);
+        debug_assert!(left.count() > 0 && right.count() > 0);
+        let left_hash = left.hash();
+        let right_hash = right.hash();
+        let left_count = left.count();
+        let right_count = right.count();
+        let count = left_count
+            .checked_add(right_count)
+            .expect("causal trie count overflow");
+        let prefix_bytes = depth.div_ceil(8);
+        let depth_u16 = u16::try_from(depth).expect("causal trie depth exceeds u16");
+        let hash = hash_parts(&[
+            CAUSAL_BRANCH_DST,
+            &depth_u16.to_be_bytes(),
+            &prefix[..prefix_bytes],
+            &left_hash,
+            &left_count.to_be_bytes(),
+            &right_hash,
+            &right_count.to_be_bytes(),
+        ]);
+        Arc::new(Node::Branch {
+            depth: depth_u16,
+            prefix,
+            left,
+            right,
+            hash,
+            count,
+        })
+    }
+
+    fn key_bit(key: &Hash, bit: usize) -> u8 {
+        let byte = bit / 8;
+        let shift = 7_usize.saturating_sub(bit % 8);
+        (key[byte] >> shift) & 1
+    }
+
+    /// Returns the absolute `[0, len)` prefix of `key`, masked so unused bits
+    /// of the final byte are zero.
+    fn mask_prefix(key: &Hash, len: usize) -> [u8; 32] {
+        let mut prefix = [0_u8; 32];
+        let bytes = len.div_ceil(8);
+        prefix[..bytes].copy_from_slice(&key[..bytes]);
+        let rem = len % 8;
+        if rem != 0 {
+            prefix[len / 8] &= !(0xFF_u8 >> rem);
+        }
+        prefix
+    }
+
+    fn mask_prefix_of(node: &Node, len: usize) -> [u8; 32] {
+        match node {
+            Node::Leaf { key, .. } => mask_prefix(key, len),
+            Node::Branch { prefix, .. } => {
+                let mut masked = *prefix;
+                let rem = len % 8;
+                if rem != 0 {
+                    masked[len / 8] &= !(0xFF_u8 >> rem);
+                }
+                for byte in &mut masked[len.div_ceil(8)..] {
+                    *byte = 0;
+                }
+                masked
+            }
+            Node::Empty => [0_u8; 32],
+        }
+    }
+
+    /// Compares the first `bits` bits of two keys. `bits` may be 0 or 256; it
+    /// never indexes byte 32.
+    #[cfg(test)]
+    fn prefix_eq(a: &Hash, b: &Hash, bits: usize) -> bool {
+        debug_assert!(bits <= CAUSAL_DEPTH);
+        let bytes = bits / 8;
+        if a[..bytes] != b[..bytes] {
+            return false;
+        }
+        let rem = bits % 8;
+        rem == 0 || ((a[bytes] ^ b[bytes]) & !(0xFF_u8 >> rem)) == 0
+    }
+
+    fn first_differing_bit(a: &Hash, b: &Hash) -> usize {
+        for bit in 0..CAUSAL_DEPTH {
+            if key_bit(a, bit) != key_bit(b, bit) {
+                return bit;
+            }
+        }
+        CAUSAL_DEPTH
+    }
+
+    fn first_differing_node_bit(a: &Node, b: &Node, limit: usize) -> Option<usize> {
+        (0..limit).find(|&bit| a.prefix_bit(bit) != b.prefix_bit(bit))
+    }
+
+    fn first_differing_prefix_bit(key: &Hash, prefix: &[u8; 32], limit: usize) -> Option<usize> {
+        (0..limit).find(|&bit| key_bit(key, bit) != key_bit(prefix, bit))
+    }
+
+    /// Orders two roots so that the one whose bit `bit` is 0 is on the left.
+    fn ordered(a: NodePtr, b: NodePtr, bit: usize) -> (NodePtr, NodePtr) {
+        if a.prefix_bit(bit) == 0 {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    /// `same` is pointer equality or the canonical hash/count equality. The
+    /// hash/count branch is what lets independently built subset unions return
+    /// the superset `Arc` without rehashing its spine.
+    fn same(a: &NodePtr, b: &NodePtr) -> bool {
+        Arc::ptr_eq(a, b) || (a.hash() == b.hash() && a.count() == b.count())
+    }
+
+    fn insert_node(node: NodePtr, key: Hash) -> NodePtr {
+        match &*node {
+            Node::Empty => leaf_node(key),
+            Node::Leaf { key: existing, .. } => {
+                if *existing == key {
+                    return node;
+                }
+                let depth = first_differing_bit(existing, &key);
+                let prefix = mask_prefix(&key, depth);
+                let (left, right) = ordered(leaf_node(*existing), leaf_node(key), depth);
+                branch_node(depth, prefix, left, right)
+            }
+            Node::Branch {
+                depth,
+                prefix,
+                left,
+                right,
+                ..
+            } => {
+                let depth_usize = usize::from(*depth);
+                if let Some(new_depth) = first_differing_prefix_bit(&key, prefix, depth_usize) {
+                    let new_prefix = mask_prefix(&key, new_depth);
+                    let (new_left, new_right) =
+                        ordered(Arc::clone(&node), leaf_node(key), new_depth);
+                    return branch_node(new_depth, new_prefix, new_left, new_right);
+                }
+                let side = key_bit(&key, depth_usize);
+                let old_child = if side == 0 { left } else { right };
+                let new_child = insert_node(Arc::clone(old_child), key);
+                if same(&new_child, old_child) {
+                    return node;
+                }
+                replace_child(&node, side, new_child)
+            }
+        }
+    }
+
+    fn replace_child(node: &NodePtr, side: u8, new_child: NodePtr) -> NodePtr {
+        let Node::Branch {
+            depth,
+            prefix,
+            left,
+            right,
+            ..
+        } = &**node
+        else {
+            unreachable!("replace_child called on a non-branch");
+        };
+        let old_child = if side == 0 { left } else { right };
+        if same(&new_child, old_child) {
+            return Arc::clone(node);
+        }
+        let (new_left, new_right) = if side == 0 {
+            (new_child, Arc::clone(right))
+        } else {
+            (Arc::clone(left), new_child)
+        };
+        branch_node(usize::from(*depth), *prefix, new_left, new_right)
+    }
+
+    fn merge(a: NodePtr, b: NodePtr) -> NodePtr {
+        if same(&a, &b) {
+            return a;
+        }
+        if matches!(&*a, Node::Empty) {
+            return b;
+        }
+        if matches!(&*b, Node::Empty) {
+            return a;
+        }
+
+        if let (Node::Leaf { key: ka, .. }, Node::Leaf { key: kb, .. }) = (&*a, &*b) {
+            if ka == kb {
+                return a;
+            }
+            let depth = first_differing_bit(ka, kb);
+            let prefix = mask_prefix(ka, depth);
+            let (left, right) = ordered(a, b, depth);
+            return branch_node(depth, prefix, left, right);
+        }
+
+        let da = a.split_depth();
+        let db = b.split_depth();
+        let limit = da.min(db);
+        if let Some(depth) = first_differing_node_bit(&a, &b, limit) {
+            let prefix = mask_prefix_of(&a, depth);
+            let (left, right) = ordered(a, b, depth);
+            return branch_node(depth, prefix, left, right);
+        }
+
+        if da < db {
+            let side = b.prefix_bit(da);
+            let old_child = Arc::clone(if side == 0 { a.left() } else { a.right() });
+            let new_child = merge(Arc::clone(&old_child), Arc::clone(&b));
+            if same(&new_child, &old_child) {
+                return a;
+            }
+            return replace_child(&a, side, new_child);
+        }
+
+        if db < da {
+            let side = a.prefix_bit(db);
+            let old_child = Arc::clone(if side == 0 { b.left() } else { b.right() });
+            let new_child = merge(Arc::clone(&a), Arc::clone(&old_child));
+            if same(&new_child, &old_child) {
+                return b;
+            }
+            return replace_child(&b, side, new_child);
+        }
+
+        // Equal depths with the same prefix: merge both children pairwise.
+        let left = merge(Arc::clone(a.left()), Arc::clone(b.left()));
+        let right = merge(Arc::clone(a.right()), Arc::clone(b.right()));
+        if same(&left, a.left()) && same(&right, a.right()) {
+            return a;
+        }
+        if same(&left, b.left()) && same(&right, b.right()) {
+            return b;
+        }
+        let Node::Branch { depth, prefix, .. } = &*a else {
+            unreachable!("equal split depths on non-branches");
+        };
+        branch_node(usize::from(*depth), *prefix, left, right)
+    }
+
+    /// Independent oracle: sort keys, then assemble the canonical trie from
+    /// the first/last key of each range. It does not call `insert` or `merge`.
+    fn oracle_node(keys: &[Hash]) -> NodePtr {
+        match keys {
+            [] => Arc::new(Node::Empty),
+            [key] => leaf_node(*key),
+            [first, .., last] => {
+                let depth = first_differing_bit(first, last);
+                let split = keys.partition_point(|key| key_bit(key, depth) == 0);
+                debug_assert!(split > 0 && split < keys.len());
+                let prefix = mask_prefix(first, depth);
+                let left = oracle_node(&keys[..split]);
+                let right = oracle_node(&keys[split..]);
+                branch_node(depth, prefix, left, right)
+            }
+        }
+    }
+
+    /// Builds the canonical root from an unsorted key list. Duplicate keys are
+    /// removed, matching `insert`'s distinct-key semantics.
+    #[must_use]
+    pub fn oracle_root(mut keys: Vec<Hash>) -> (Hash, u64) {
+        keys.sort_unstable();
+        keys.dedup();
+        let root = oracle_node(&keys);
+        (root.hash(), root.count())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn xorshift(state: &mut u64) -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        }
+
+        fn keys(seed: u64, count: usize) -> Vec<Hash> {
+            let mut state = if seed == 0 { 1 } else { seed };
+            (0..count)
+                .map(|_| {
+                    let mut key = [0_u8; 32];
+                    for chunk in key.chunks_exact_mut(8) {
+                        chunk.copy_from_slice(&xorshift(&mut state).to_be_bytes());
+                    }
+                    key
+                })
+                .collect()
+        }
+
+        fn build(keys: &[Hash]) -> PatriciaCausalSet {
+            let mut set = PatriciaCausalSet::empty();
+            set.extend(keys.iter().copied());
+            set
+        }
+
+        fn sorted(keys: &[Hash]) -> Vec<Hash> {
+            let mut keys = keys.to_vec();
+            keys.sort_unstable();
+            keys.dedup();
+            keys
+        }
+
+        #[test]
+        fn prefix_masking_covers_bit_boundaries() {
+            let key = [0xFF_u8; 32];
+            for len in [0_usize, 1, 7, 8, 9, 255, 256] {
+                let prefix = mask_prefix(&key, len);
+                let bytes = len.div_ceil(8);
+                for byte in &prefix[bytes..] {
+                    assert_eq!(*byte, 0, "len={len}");
+                }
+                let rem = len % 8;
+                if rem != 0 {
+                    assert_eq!(prefix[bytes - 1], 0xFF << (8 - rem), "len={len}");
+                } else {
+                    for byte in &prefix[..bytes] {
+                        assert_eq!(*byte, 0xFF, "len={len}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn prefix_eq_handles_zero_through_256_bits() {
+            let a = [0_u8; 32];
+            for bit in [0_usize, 1, 7, 8, 9, 254, 255] {
+                let mut b = a;
+                b[bit / 8] |= 0x80 >> (bit % 8);
+                for bits in [0_usize, 1, 7, 8, 9, 255, 256] {
+                    assert_eq!(
+                        prefix_eq(&a, &b, bits),
+                        bit >= bits,
+                        "bit={bit} bits={bits}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn insert_order_matches_independent_oracle() {
+            let keys = keys(0x4511_CAFE, 256);
+            let expected = oracle_root(keys.clone());
+            let forward = build(&keys);
+            let mut reversed = keys.clone();
+            reversed.reverse();
+            let reverse = build(&reversed);
+            let mut interleaved = keys.clone();
+            interleaved.sort_unstable_by_key(|key| key[0]);
+            let interleaved = build(&interleaved);
+
+            for set in [&forward, &reverse, &interleaved] {
+                assert_eq!((set.root(), set.count()), expected);
+            }
+            assert_eq!(forward.count(), keys.len() as u64);
+        }
+
+        #[test]
+        fn insert_existing_key_is_noop() {
+            let key = keys(7, 1)[0];
+            let set = PatriciaCausalSet::empty().insert(key);
+            let again = set.insert(key);
+            assert!(Arc::ptr_eq(&set.root, &again.root));
+            assert_eq!(again.count(), 1);
+        }
+
+        #[test]
+        fn union_matches_insert_all() {
+            let base = keys(0xA11C_E000, 300);
+            let extras = keys(0xB22D_F000, 64);
+            let left_keys: Vec<_> = base.iter().chain(extras[..32].iter()).copied().collect();
+            let right_keys: Vec<_> = base.iter().chain(extras[32..].iter()).copied().collect();
+            let all_keys: Vec<_> = base.iter().chain(extras.iter()).copied().collect();
+
+            let left = build(&left_keys);
+            let right = build(&right_keys);
+            let expected = oracle_root(all_keys);
+            let merged = left.union(&right);
+            assert_eq!((merged.root(), merged.count()), expected);
+
+            let disjoint_left = build(&extras[..32]);
+            let disjoint_right = build(&extras[32..]);
+            let disjoint_expected = oracle_root(extras.clone());
+            let disjoint = disjoint_left.union(&disjoint_right);
+            assert_eq!((disjoint.root(), disjoint.count()), disjoint_expected);
+        }
+
+        #[test]
+        fn subset_union_returns_superset_pointer_both_orders() {
+            let base_keys = keys(0xC33E_0000, 128);
+            let extra = keys(0xD44F_0000, 1)[0];
+
+            // Shared-ancestor case.
+            let base = build(&base_keys);
+            let superset = base.insert(extra);
+            let merged = base.union(&superset);
+            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            let merged = superset.union(&base);
+            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+
+            // Independently built case: hash/count must short-circuit even
+            // though the two roots share no pointers.
+            let subset = build(&base_keys);
+            let mut superset_keys = base_keys;
+            superset_keys.push(extra);
+            let superset = build(&superset_keys);
+            let merged = subset.union(&superset);
+            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+            let merged = superset.union(&subset);
+            assert!(Arc::ptr_eq(&merged.root, &superset.root));
+        }
+
+        #[test]
+        fn union_of_identical_sets_reuses_the_root() {
+            let set = build(&keys(0xE55A_0000, 64));
+            let merged = set.union(&set);
+            assert!(Arc::ptr_eq(&merged.root, &set.root));
+        }
+
+        #[test]
+        fn oracle_dedups_and_counts_distinct_keys() {
+            let mut keys = keys(0xF66B_0000, 32);
+            let duplicate = keys[0];
+            keys.push(duplicate);
+            let set = build(&keys);
+            let unique = sorted(&keys);
+            assert_eq!(set.count(), unique.len() as u64);
+            assert_eq!(set.root(), oracle_root(keys).0);
+        }
+
+        #[test]
+        fn empty_and_single_leaf_roots_are_stable() {
+            let empty = PatriciaCausalSet::empty();
+            assert_eq!(empty.count(), 0);
+            assert_eq!(empty.root(), empty_hash());
+
+            let key = [0xAB_u8; 32];
+            let single = empty.insert(key);
+            assert_eq!(single.count(), 1);
+            assert_eq!(single.root(), hash_parts(&[CAUSAL_LEAF_DST, &key]));
+        }
+    }
+}
