@@ -3895,6 +3895,38 @@ pub mod patricia {
                 root: merge(self.root.clone(), other.root.clone()),
             }
         }
+
+        /// Unions several sets in one depth-partitioned traversal.
+        ///
+        /// Equal subtrees are reused, and a result equal to one input keeps
+        /// that input's root pointer. This avoids repeatedly rebuilding a
+        /// growing accumulator when an event has several causal parents.
+        #[must_use]
+        pub fn union_all(sets: &[Self]) -> Self {
+            let roots: Vec<NodePtr> = sets.iter().filter_map(|set| set.root.clone()).collect();
+            if roots.len() == 2 {
+                return Self {
+                    root: merge(Some(roots[0].clone()), Some(roots[1].clone())),
+                };
+            }
+            if let [root] = roots.as_slice() {
+                return Self {
+                    root: Some(root.clone()),
+                };
+            }
+            Self {
+                root: merge_many(&roots),
+            }
+        }
+
+        /// Builds `⋃ (parent causal set ∪ {parent ID})` in one multiway merge.
+        #[must_use]
+        pub fn from_predecessors(parents: &[Self], predecessor_ids: &[Hash]) -> Self {
+            let mut sets = Vec::with_capacity(parents.len().saturating_add(1));
+            sets.extend(parents.iter().cloned());
+            sets.push(Self::from_keys(predecessor_ids.iter().copied()));
+            Self::union_all(&sets)
+        }
     }
 
     /// One key claim in a v2 multiproof.
@@ -5382,6 +5414,61 @@ pub mod patricia {
         }
     }
 
+    fn merge_many(roots: &[NodePtr]) -> Option<NodePtr> {
+        let first = roots.first()?;
+        if roots.iter().skip(1).all(|root| same(first, root)) {
+            return Some(first.clone());
+        }
+
+        let min_depth = roots
+            .iter()
+            .map(|root| root.split_depth())
+            .min()
+            .unwrap_or(CAUSAL_DEPTH);
+        let divergence = roots
+            .iter()
+            .skip(1)
+            .filter_map(|root| first_differing_node_bit(first, root, min_depth))
+            .min();
+        let depth = divergence.unwrap_or(min_depth);
+        if depth == CAUSAL_DEPTH {
+            // All roots are leaves. Distinct leaf keys must have diverged
+            // above, so this is the duplicate-key/equal-root case.
+            return Some(first.clone());
+        }
+
+        let mut left_roots = Vec::with_capacity(roots.len());
+        let mut right_roots = Vec::with_capacity(roots.len());
+        let mut maximum_count_root = first;
+        for root in roots {
+            if root.count() > maximum_count_root.count() {
+                maximum_count_root = root;
+            }
+            if root.split_depth() == depth {
+                left_roots.push(root.left().clone());
+                right_roots.push(root.right().clone());
+            } else if root.prefix_bit(depth) == 0 {
+                left_roots.push(root.clone());
+            } else {
+                right_roots.push(root.clone());
+            }
+        }
+        debug_assert!(!left_roots.is_empty() && !right_roots.is_empty());
+
+        let left = merge_many(&left_roots).expect("non-empty left partition");
+        let right = merge_many(&right_roots).expect("non-empty right partition");
+
+        if maximum_count_root.split_depth() == depth
+            && same(&left, maximum_count_root.left())
+            && same(&right, maximum_count_root.right())
+        {
+            return Some(maximum_count_root.clone());
+        }
+
+        let prefix = mask_prefix(&node_prefix(first), depth);
+        Some(branch_node(depth, prefix, left, right))
+    }
+
     fn merge_nodes(a: NodePtr, b: NodePtr) -> NodePtr {
         if same(&a, &b) {
             return a;
@@ -5509,13 +5596,15 @@ pub mod patricia {
 
     /// Verifies a v2 single-key proof against `root` and `count`.
     ///
-    /// Structural violations return `Err` before any parent hashing; a
-    /// well-formed proof that folds to a different root returns `Ok(false)`.
+    /// Structural and claim violations return `Err`; a well-formed proof that
+    /// folds to a different root or count returns `Ok(false)`. Count overflow
+    /// can be detected while folding parent steps.
     ///
     /// # Errors
     ///
     /// Returns [`ProofError`] when the step order, sibling counts, terminal
-    /// prefix, divergence range, or count sums violate the v2 proof rules.
+    /// prefix, divergence range, claim kind, or count sums violate the v2
+    /// proof rules.
     pub fn verify_proof(
         key: &Hash,
         expected: CausalQueryKind,
@@ -5830,6 +5919,48 @@ pub mod patricia {
             let merged = superset.union(&subset);
             assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
             assert_eq!((merged.root(), merged.count()), oracle_root(all_keys));
+        }
+
+        #[test]
+        fn union_all_matches_pairwise_and_preserves_superset_root() {
+            let a = build(&keys(0xA110_0000, 90));
+            let b = build(&keys(0xB220_0000, 75));
+            let c = build(&keys(0xC330_0000, 64));
+            let sets = [a.clone(), b.clone(), c.clone()];
+            let expected = sets
+                .iter()
+                .skip(1)
+                .fold(sets[0].clone(), |acc, set| acc.union(set));
+            let actual = PatriciaCausalSet::union_all(&sets);
+            assert_eq!(
+                (actual.root(), actual.count()),
+                (expected.root(), expected.count())
+            );
+
+            let base_keys = keys(0xA110_0000, 90);
+            let superset = build(&base_keys);
+            let subset = build(&base_keys[..24]);
+            let merged = PatriciaCausalSet::union_all(&[subset, superset.clone()]);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+        }
+
+        #[test]
+        fn from_predecessors_unions_parent_sets_and_parent_ids() {
+            let first_id = keys(0xA440_0000, 1)[0];
+            let second_id = keys(0xA550_0000, 1)[0];
+            let first_past = build(&keys(0xA660_0000, 20));
+            let second_past = build(&keys(0xA770_0000, 18));
+            let actual = PatriciaCausalSet::from_predecessors(
+                &[first_past.clone(), second_past.clone()],
+                &[first_id, second_id],
+            );
+            let expected = first_past
+                .union(&second_past)
+                .union(&PatriciaCausalSet::from_keys([first_id, second_id]));
+            assert_eq!(
+                (actual.root(), actual.count()),
+                (expected.root(), expected.count())
+            );
         }
 
         #[test]

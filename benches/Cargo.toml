@@ -66,6 +66,11 @@ path = "causal_union.rs"
 harness = false
 
 [[bench]]
+name = "patricia_union_all"
+path = "patricia_union_all.rs"
+harness = false
+
+[[bench]]
 name = "merkle_hash"
 path = "merkle_hash.rs"
 harness = false
