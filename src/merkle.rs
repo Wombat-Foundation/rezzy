@@ -1640,13 +1640,17 @@ pub mod causal {
 
     /// Verifies a multiproof and binds it to the caller's expected queries.
     ///
-    /// Adds an `O(q log q)` sort of the expected queries to
-    /// `verify_multiproof`'s cost.
+    /// Runs in `O(q log q + nodes + V log q)` for `q` queries, `V` visited
+    /// internal branches, and `nodes` in the proof tree, including at most
+    /// `257q` BLAKE3 hashes. A well-formed proof that reconstructs a different
+    /// root or count returns `Ok(false)`; structural and claim violations
+    /// return `Err`.
     ///
     /// # Errors
     ///
     /// Returns [`MultiproofError::QueryMismatch`] when the proof carries a
-    /// different query set, plus every error from `verify_multiproof`.
+    /// different query set, plus every structural, claim, depth, prefix, or
+    /// count error from multiproof verification.
     pub fn verify_multiproof_queries(
         proof: &CausalMultiproof,
         expected: &[MultiproofQuery],
@@ -1675,13 +1679,17 @@ pub mod causal {
     /// The proof's query kinds may differ, since the verifier does not know
     /// presence in advance; only the sorted keys must match.
     ///
-    /// Adds an `O(q log q)` sort of the expected keys to
-    /// `verify_multiproof`'s cost.
+    /// Runs in `O(q log q + nodes + V log q)` for `q` keys, `V` visited
+    /// internal branches, and `nodes` in the proof tree, including at most
+    /// `257q` BLAKE3 hashes. A well-formed proof that reconstructs a different
+    /// root or count returns `Ok(false)`; structural and claim violations
+    /// return `Err`.
     ///
     /// # Errors
     ///
     /// Returns [`MultiproofError::QueryMismatch`] when the key list differs,
-    /// plus every error from `verify_multiproof`.
+    /// plus every structural, claim, depth, prefix, or count error from
+    /// multiproof verification.
     pub fn verify_multiproof_for_keys(
         proof: &CausalMultiproof,
         keys: &[Hash],
@@ -1948,8 +1956,9 @@ pub mod causal {
     impl CausalMultiproof {
         /// Encodes the proof in the wire format.
         ///
-        /// Runs in `O(nodes · log q + q)` validation plus the encoded body
-        /// size, where `q` is the query count.
+        /// Runs in `O(nodes + V log q)` validation plus the encoded body size,
+        /// where `q` is the query count and `V` is the number of visited
+        /// internal branches. Encoding performs zero hashes.
         ///
         /// # Errors
         ///
@@ -1993,8 +2002,8 @@ pub mod causal {
 
         /// Decodes the wire format, enforcing the full structural shape.
         ///
-        /// Runs in `O(bytes + nodes · log q + q)` validation for `q` queries
-        /// and performs zero hashes.
+        /// Runs in `O(bytes + nodes + V log q)` validation for `q` queries and
+        /// `V` visited internal branches, and performs zero hashes.
         ///
         /// # Errors
         ///
@@ -2907,11 +2916,13 @@ pub mod causal {
     ///
     /// # Errors
     ///
-    /// Returns [`ProofError`] when the proof is malformed for a non-inclusion
-    /// claim, or [`ProofError::ParentMismatch`] when it is well formed but does
-    /// not authenticate `parent_root`/`parent_count`. Unlike
-    /// [`verify_proof`], which returns `Ok(false)`, this function returns a
-    /// value rather than a verdict, so a mismatched parent is an error.
+    /// Returns [`ProofError::ClaimMismatch`] when `proof` is an inclusion
+    /// proof for `key`, [`ProofError::CountOverflow`] when a count would
+    /// exceed `u64::MAX`, or [`ProofError::ParentMismatch`] when the proof is
+    /// well formed but does not authenticate `parent_root`/`parent_count`.
+    /// Unlike [`verify_proof`], which returns `Ok(false)`, this function
+    /// returns a value rather than a verdict, so a mismatched parent is an
+    /// error.
     pub fn apply_insert(
         key: &Hash,
         proof: &CausalProof,
