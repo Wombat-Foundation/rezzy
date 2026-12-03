@@ -1,11 +1,32 @@
 use rezzy::merkle::causal::{
-    verify_causal_inclusion, verify_causal_non_inclusion, verify_multiproof_for_keys,
+    verify_causal_inclusion, verify_causal_non_inclusion, verify_multiproof_for_keys, CausalProof,
     CausalQueryKind, CausalSet, MultiproofQuery, ProofError,
 };
 use rezzy::merkle::Hash;
 
 fn key(byte: u8) -> Hash {
     [byte; 32]
+}
+
+/// Asserts that `proof` verifies as inclusion of `key` against `root`/`count`,
+/// and that the same proof is rejected when checked as non-inclusion.
+pub(crate) fn assert_inclusion_claim(proof: &CausalProof, key: &Hash, root: Hash, count: u64) {
+    assert!(verify_causal_inclusion(key, proof, root, count).unwrap());
+    assert_eq!(
+        verify_causal_non_inclusion(key, proof, root, count).unwrap_err(),
+        ProofError::ClaimMismatch
+    );
+}
+
+/// Asserts that `proof` verifies as non-inclusion of `key` against
+/// `root`/`count`, and that the same proof is rejected when checked as
+/// inclusion.
+pub(crate) fn assert_non_inclusion_claim(proof: &CausalProof, key: &Hash, root: Hash, count: u64) {
+    assert!(verify_causal_non_inclusion(key, proof, root, count).unwrap());
+    assert_eq!(
+        verify_causal_inclusion(key, proof, root, count).unwrap_err(),
+        ProofError::ClaimMismatch
+    );
 }
 
 fn set(keys: &[Hash]) -> CausalSet {
@@ -58,18 +79,10 @@ fn inclusion_and_non_inclusion_proofs_round_trip() {
     let (root, count) = (causal.root(), causal.count());
 
     let proof = causal.prove(&member);
-    assert!(verify_causal_inclusion(&member, &proof, root, count).unwrap());
-    assert_eq!(
-        verify_causal_non_inclusion(&member, &proof, root, count).unwrap_err(),
-        ProofError::ClaimMismatch
-    );
+    assert_inclusion_claim(&proof, &member, root, count);
 
     let proof = causal.prove(&absent);
-    assert!(verify_causal_non_inclusion(&absent, &proof, root, count).unwrap());
-    assert_eq!(
-        verify_causal_inclusion(&absent, &proof, root, count).unwrap_err(),
-        ProofError::ClaimMismatch
-    );
+    assert_non_inclusion_claim(&proof, &absent, root, count);
     assert_eq!(
         verify_causal_non_inclusion(&absent, &proof, root, count + 1),
         Ok(false)

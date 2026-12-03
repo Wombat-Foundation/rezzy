@@ -423,9 +423,8 @@ fn leaf_path_single_field_and_empty() {
 
 #[test]
 fn causal_proofs_round_trip() {
-    use merkle::causal::{
-        verify_causal_inclusion, verify_causal_non_inclusion, CausalSet, ProofError,
-    };
+    use super::test_causal::{assert_inclusion_claim, assert_non_inclusion_claim};
+    use merkle::causal::CausalSet;
 
     let mut set = CausalSet::default();
     let keys: Vec<merkle::Hash> = (0_u8..5)
@@ -442,21 +441,13 @@ fn causal_proofs_round_trip() {
 
     for k in &keys {
         let proof = set.prove(k);
-        assert!(verify_causal_inclusion(k, &proof, root, count).unwrap());
-        assert_eq!(
-            verify_causal_non_inclusion(k, &proof, root, count).unwrap_err(),
-            ProofError::ClaimMismatch
-        );
+        assert_inclusion_claim(&proof, k, root, count);
     }
 
     let mut absent = [0xFF_u8; 32];
     absent[0] = 0xAA;
     let proof = set.prove(&absent);
-    assert!(verify_causal_non_inclusion(&absent, &proof, root, count).unwrap());
-    assert_eq!(
-        verify_causal_inclusion(&absent, &proof, root, count).unwrap_err(),
-        ProofError::ClaimMismatch
-    );
+    assert_non_inclusion_claim(&proof, &absent, root, count);
 }
 
 #[test]

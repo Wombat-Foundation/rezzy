@@ -2090,16 +2090,15 @@ where
 /// # Errors
 /// Returns [`HamtMutateError`] if `resolver` fails or the tree is malformed.
 #[allow(clippy::too_many_lines)]
-pub fn persist_mutations_batch<K, V, I, F, E>(
+pub fn persist_mutations_batch<K, V, F, E>(
     prev_root: &NodePtr<K, V>,
     structural_key: &[u8],
-    mutations: I,
+    mutations: impl IntoIterator<Item = (K, Option<V>)>,
     resolver: &mut F,
 ) -> PersistMutationsResult<K, V, E>
 where
     K: HamtKey,
     V: HamtValue,
-    I: IntoIterator<Item = (K, Option<V>)>,
     F: NodeResolver<K, V, E>,
 {
     let mutations = mutations.into_iter().collect::<Vec<_>>();
