@@ -2386,6 +2386,8 @@ pub mod causal {
         pub members: Vec<UnionMemberBatch>,
     }
 
+    type UnionCommitments = BTreeMap<Hash, UnionPredecessor>;
+
     /// Maximum insertion steps accepted before a union witness falls back.
     pub const MAX_UNION_WITNESS_STEPS: usize = 4096;
 
@@ -2463,10 +2465,10 @@ pub mod causal {
     /// proved against a maximal predecessor, and each maximal predecessor gets
     /// one chain of non-inclusion proofs ending at the same union root.
     ///
-    /// Builder only: runs in `O(k² · depth + n log n + m · n · depth)`, where
-    /// `k` is the number of predecessors, `n` the distinct union keys,
-    /// and `m` is the number of maximal predecessors. Key collection sorts the
-    /// union, then each maximal chain scans it and performs tree operations.
+    /// Builder only: runs in `O(k² · depth + m · n · depth)`, where `k` is
+    /// the number of predecessors (bounded by the room-version edge limits),
+    /// `n` the distinct union keys, and `m` the number of maximal predecessors.
+    /// The `m · n · depth` chain scans dominate for large causal sets.
     ///
     /// # Errors
     ///
@@ -2686,10 +2688,12 @@ pub mod causal {
         expected_root: Hash,
         expected_count: u64,
     ) -> Result<(), UnionWitnessError> {
-        let commitments = verify_union_predecessors(witness, trusted_predecessors)?;
+        let (commitments, witness_entries) =
+            verify_union_predecessors(witness, trusted_predecessors)?;
         verify_union_step_cap(witness)?;
         let covered = verify_union_covers(witness, &commitments)?;
         let maximal = union_maximal_set(&commitments, &covered)?;
+        verify_union_commitment_roles(&witness_entries, &maximal, &commitments)?;
         verify_union_cover_targets(witness, &maximal)?;
         let chains = index_union_chains(witness, &maximal)?;
         let inserted = verify_union_chains(&chains, &commitments, expected_root, expected_count)?;
@@ -2700,7 +2704,7 @@ pub mod causal {
     fn verify_union_predecessors(
         witness: &UnionWitness,
         trusted_predecessors: &[UnionPredecessor],
-    ) -> Result<BTreeMap<Hash, UnionPredecessor>, UnionWitnessError> {
+    ) -> Result<(UnionCommitments, UnionCommitments), UnionWitnessError> {
         if witness.predecessors.is_empty() {
             return Err(UnionWitnessError::NoPredecessors);
         }
@@ -2715,13 +2719,10 @@ pub mod causal {
             if commitments.insert(predecessor.id, *predecessor).is_some() {
                 return Err(UnionWitnessError::DuplicatePredecessor);
             }
-            let Some(authenticated) = trusted.get(&predecessor.id) else {
+            if !trusted.contains_key(&predecessor.id) {
                 return Err(UnionWitnessError::UnknownPredecessor);
-            };
-            if predecessor.root.is_some() != predecessor.count.is_some()
-                || predecessor.root != authenticated.root
-                || predecessor.count != authenticated.count
-            {
+            }
+            if predecessor.root.is_some() != predecessor.count.is_some() {
                 return Err(UnionWitnessError::PredecessorMismatch);
             }
         }
@@ -2733,7 +2734,33 @@ pub mod causal {
                 return Err(UnionWitnessError::PredecessorMismatch);
             }
         }
-        Ok(trusted)
+        Ok((trusted, commitments))
+    }
+
+    fn verify_union_commitment_roles(
+        witness_entries: &BTreeMap<Hash, UnionPredecessor>,
+        maximal: &BTreeSet<Hash>,
+        trusted: &BTreeMap<Hash, UnionPredecessor>,
+    ) -> Result<(), UnionWitnessError> {
+        for (id, entry) in witness_entries {
+            if maximal.contains(id) {
+                let trusted = trusted
+                    .get(id)
+                    .ok_or(UnionWitnessError::UnknownPredecessor)?;
+                if entry.root.is_none()
+                    || entry.count.is_none()
+                    || entry.root != trusted.root
+                    || entry.count != trusted.count
+                {
+                    return Err(UnionWitnessError::PredecessorMismatch);
+                }
+            } else if entry.root.is_some() || entry.count.is_some() {
+                // Covered predecessors must not carry witness-side roots;
+                // trusted roots are allowed and ignored.
+                return Err(UnionWitnessError::PredecessorMismatch);
+            }
+        }
+        Ok(())
     }
 
     fn verify_union_step_cap(witness: &UnionWitness) -> Result<(), UnionWitnessError> {
@@ -4546,6 +4573,26 @@ pub mod causal {
             assert_eq!(covered.chains.len(), 1);
             assert_eq!(covered.covers.len(), 1);
             verify_union_witness(&covered, &trusted, expected.root(), expected.count()).unwrap();
+
+            // A verifier with full history supplies every root, including the
+            // covered predecessor's. The witness still omits that covered root.
+            let p_set = build(&[a, s]);
+            let s_set = build(&[a]);
+            let full_trusted = vec![
+                UnionPredecessor {
+                    id: p,
+                    root: Some(p_set.root()),
+                    count: Some(p_set.count()),
+                },
+                UnionPredecessor {
+                    id: s,
+                    root: Some(s_set.root()),
+                    count: Some(s_set.count()),
+                },
+            ];
+            verify_union_witness(&covered, &full_trusted, expected.root(), expected.count())
+                .unwrap();
+
             let mut member_against_covered = covered.clone();
             member_against_covered.members.push(UnionMemberBatch {
                 against: s,
@@ -4586,8 +4633,18 @@ pub mod causal {
                 verify_union_witness(&fork, &trusted, [0_u8; 32], expected.count()).unwrap_err(),
                 UnionWitnessError::ChainRootMismatch
             );
+        }
 
-            // Three-parent merge: one chain per maximal parent.
+        #[test]
+        #[allow(clippy::many_single_char_names)]
+        fn union_witness_handles_a_three_parent_merge() {
+            let a = key(0xA1);
+            let b = key(0xB2);
+            let c = key(0xC3);
+            let p = key(0xE1);
+            let q = key(0xE2);
+            let left = build(&[a, b]);
+            let right = build(&[b, c]);
             let third = build(&[c, key(0xD4)]);
             let triple = build_union_witness(&[
                 (p, left.clone()),
@@ -4604,6 +4661,32 @@ pub mod causal {
                 .insert(key(0xE4));
             assert_eq!(triple.chains.len(), 3);
             verify_union_witness(&triple, &trusted, expected.root(), expected.count()).unwrap();
+        }
+
+        #[test]
+        #[allow(clippy::many_single_char_names)]
+        fn union_witness_accepts_full_trusted_covered_roots() {
+            let a = key(0xA1);
+            let p = key(0xE1);
+            let s = key(0xE2);
+            let covered = build_union_witness(&[(p, build(&[a, s])), (s, build(&[a]))]).unwrap();
+            let p_set = build(&[a, s]);
+            let s_set = build(&[a]);
+            let full_trusted = vec![
+                UnionPredecessor {
+                    id: p,
+                    root: Some(p_set.root()),
+                    count: Some(p_set.count()),
+                },
+                UnionPredecessor {
+                    id: s,
+                    root: Some(s_set.root()),
+                    count: Some(s_set.count()),
+                },
+            ];
+            let expected = p_set.insert(p);
+            verify_union_witness(&covered, &full_trusted, expected.root(), expected.count())
+                .unwrap();
         }
 
         #[test]
