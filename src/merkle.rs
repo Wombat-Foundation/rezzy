@@ -3903,29 +3903,50 @@ pub mod patricia {
         /// growing accumulator when an event has several causal parents.
         #[must_use]
         pub fn union_all(sets: &[Self]) -> Self {
-            let roots: Vec<NodePtr> = sets.iter().filter_map(|set| set.root.clone()).collect();
-            if roots.len() == 2 {
-                return Self {
-                    root: merge(Some(roots[0].clone()), Some(roots[1].clone())),
-                };
-            }
-            if let [root] = roots.as_slice() {
-                return Self {
-                    root: Some(root.clone()),
-                };
-            }
-            Self {
-                root: merge_many(&roots),
+            match sets {
+                [] => Self::empty(),
+                [only] => Self {
+                    root: only.root.clone(),
+                },
+                [first, second] => Self {
+                    root: merge(first.root.clone(), second.root.clone()),
+                },
+                many => {
+                    let roots: Vec<NodePtr> =
+                        many.iter().filter_map(|set| set.root.clone()).collect();
+                    match roots.as_slice() {
+                        [] => Self::empty(),
+                        [root] => Self {
+                            root: Some(root.clone()),
+                        },
+                        [first, second] => Self {
+                            root: merge(Some(first.clone()), Some(second.clone())),
+                        },
+                        _ => Self {
+                            root: merge_many(&roots),
+                        },
+                    }
+                }
             }
         }
 
         /// Builds `⋃ (parent causal set ∪ {parent ID})` in one multiway merge.
         #[must_use]
         pub fn from_predecessors(parents: &[Self], predecessor_ids: &[Hash]) -> Self {
-            let mut sets = Vec::with_capacity(parents.len().saturating_add(1));
-            sets.extend(parents.iter().cloned());
-            sets.push(Self::from_keys(predecessor_ids.iter().copied()));
-            Self::union_all(&sets)
+            match (parents, predecessor_ids) {
+                // The overwhelmingly common event has one parent and one
+                // predecessor ID; insert into it directly instead of building
+                // a one-key set and allocating a union input vector.
+                ([], ids) => Self::from_keys(ids.iter().copied()),
+                ([parent], [id]) => parent.insert(*id),
+                (parents, []) => Self::union_all(parents),
+                (parents, ids) => {
+                    let mut sets = Vec::with_capacity(parents.len().saturating_add(1));
+                    sets.extend(parents.iter().cloned());
+                    sets.push(Self::from_keys(ids.iter().copied()));
+                    Self::union_all(&sets)
+                }
+            }
         }
     }
 
@@ -5414,6 +5435,32 @@ pub mod patricia {
         }
     }
 
+    /// Pushes `candidate` unless an equal subtree is already present.
+    ///
+    /// Shared parents contribute the same `Arc` to a partition at every level
+    /// above their fork, so deduplicating here keeps the merge from carrying
+    /// `k - 1` copies of one subtree down the whole shared spine. Matrix caps
+    /// `prev_events` at 20, so the quadratic scan is bounded to a handful of
+    /// pointers; larger partitions skip it and stay linear.
+    fn push_unique(part: &mut Vec<NodePtr>, candidate: NodePtr) {
+        const DEDUP_LIMIT: usize = 32;
+        if part.len() < DEDUP_LIMIT && part.iter().any(|seen| same(seen, &candidate)) {
+            return;
+        }
+        part.push(candidate);
+    }
+
+    /// Merges one non-empty partition, using the zero-allocation binary path
+    /// when deduplication has reduced it to one or two subtrees.
+    fn merge_partition(roots: &[NodePtr]) -> NodePtr {
+        match roots {
+            [] => unreachable!("empty merge partition"),
+            [only] => only.clone(),
+            [a, b] => merge_nodes(a.clone(), b.clone()),
+            many => merge_many(many).expect("non-empty merge partition"),
+        }
+    }
+
     fn merge_many(roots: &[NodePtr]) -> Option<NodePtr> {
         let first = roots.first()?;
         if roots.iter().skip(1).all(|root| same(first, root)) {
@@ -5445,18 +5492,18 @@ pub mod patricia {
                 maximum_count_root = root;
             }
             if root.split_depth() == depth {
-                left_roots.push(root.left().clone());
-                right_roots.push(root.right().clone());
+                push_unique(&mut left_roots, root.left().clone());
+                push_unique(&mut right_roots, root.right().clone());
             } else if root.prefix_bit(depth) == 0 {
-                left_roots.push(root.clone());
+                push_unique(&mut left_roots, root.clone());
             } else {
-                right_roots.push(root.clone());
+                push_unique(&mut right_roots, root.clone());
             }
         }
         debug_assert!(!left_roots.is_empty() && !right_roots.is_empty());
 
-        let left = merge_many(&left_roots).expect("non-empty left partition");
-        let right = merge_many(&right_roots).expect("non-empty right partition");
+        let left = merge_partition(&left_roots);
+        let right = merge_partition(&right_roots);
 
         if maximum_count_root.split_depth() == depth
             && same(&left, maximum_count_root.left())
@@ -5937,11 +5984,93 @@ pub mod patricia {
                 (expected.root(), expected.count())
             );
 
+            // Three inputs force the multiway merge, so its superset
+            // short-circuit is exercised rather than the binary fast path.
             let base_keys = keys(0xA110_0000, 90);
             let superset = build(&base_keys);
-            let subset = build(&base_keys[..24]);
-            let merged = PatriciaCausalSet::union_all(&[subset, superset.clone()]);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            let subset_a = build(&base_keys[..24]);
+            let subset_b = build(&base_keys[24..60]);
+            for sets in [
+                [subset_a.clone(), subset_b.clone(), superset.clone()],
+                [superset.clone(), subset_a.clone(), subset_b.clone()],
+            ] {
+                let merged = PatriciaCausalSet::union_all(&sets);
+                assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+                assert_eq!(merged.count(), superset.count());
+            }
+
+            // Duplicate roots are deduplicated inside each partition.
+            let duplicated = PatriciaCausalSet::union_all(&[
+                superset.clone(),
+                subset_a,
+                superset.clone(),
+                subset_b,
+            ]);
+            assert!(Arc::ptr_eq(root_ptr(&duplicated), root_ptr(&superset)));
+        }
+
+        #[test]
+        fn union_all_handles_empty_and_singleton_inputs() {
+            let empty = PatriciaCausalSet::union_all(&[]);
+            assert_eq!((empty.root(), empty.count()), (EMPTY_HASH, 0));
+
+            let set = build(&keys(0xD00D_0000, 4));
+            let singleton = PatriciaCausalSet::union_all(core::slice::from_ref(&set));
+            assert!(Arc::ptr_eq(root_ptr(&singleton), root_ptr(&set)));
+
+            let with_empty =
+                PatriciaCausalSet::union_all(&[PatriciaCausalSet::empty(), set.clone()]);
+            assert!(Arc::ptr_eq(root_ptr(&with_empty), root_ptr(&set)));
+        }
+
+        #[test]
+        fn union_all_merges_three_leaves_that_diverge_above_the_minimum_depth() {
+            let first = [0_u8; 32];
+            let mut second = [0_u8; 32];
+            let mut third = [0_u8; 32];
+            second[0] = 0x40;
+            third[0] = 0x80;
+
+            let sets = [build(&[first]), build(&[second]), build(&[third])];
+            let merged = PatriciaCausalSet::union_all(&sets);
+            assert_eq!(
+                (merged.root(), merged.count()),
+                oracle_root(vec![first, second, third])
+            );
+        }
+
+        #[test]
+        fn from_predecessors_fast_paths_match_the_general_merge() {
+            let id = keys(0xA440_0000, 1)[0];
+            let other_id = keys(0xA550_0000, 1)[0];
+            let parent = build(&keys(0xA660_0000, 20));
+            let second_parent = build(&keys(0xA770_0000, 18));
+
+            let genesis = PatriciaCausalSet::from_predecessors(&[], &[]);
+            assert_eq!((genesis.root(), genesis.count()), (EMPTY_HASH, 0));
+
+            let no_parents = PatriciaCausalSet::from_predecessors(&[], &[id, other_id]);
+            let expected = PatriciaCausalSet::from_keys([id, other_id]);
+            assert_eq!(
+                (no_parents.root(), no_parents.count()),
+                (expected.root(), expected.count())
+            );
+
+            let single =
+                PatriciaCausalSet::from_predecessors(core::slice::from_ref(&parent), &[id]);
+            let expected = parent.insert(id);
+            assert_eq!(
+                (single.root(), single.count()),
+                (expected.root(), expected.count())
+            );
+
+            let no_ids =
+                PatriciaCausalSet::from_predecessors(&[parent.clone(), second_parent.clone()], &[]);
+            let expected = PatriciaCausalSet::union_all(&[parent, second_parent]);
+            assert_eq!(
+                (no_ids.root(), no_ids.count()),
+                (expected.root(), expected.count())
+            );
         }
 
         #[test]
