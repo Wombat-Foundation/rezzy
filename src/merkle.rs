@@ -586,6 +586,7 @@ fn hash_parts_streaming(parts: &[&[u8]]) -> Hash {
 pub mod causal {
     use super::{hash_parts, Hash, UnsignedRoot};
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
+    use core::fmt;
 
     /// The number of key bits in the causal keyspace.
     pub const CAUSAL_DEPTH: usize = 256;
@@ -746,6 +747,24 @@ pub mod causal {
         PrefixMismatch,
         ClaimMismatch,
     }
+
+    impl fmt::Display for ProofError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let message = match self {
+                Self::EmptyWithSteps => "empty proof has steps",
+                Self::NonIncreasingDepth => "proof depths are not increasing",
+                Self::ZeroSiblingCount => "proof sibling has zero count",
+                Self::CountOverflow => "proof count overflow",
+                Self::InvalidDivergence => "invalid divergence terminal",
+                Self::UnmaskedPrefix => "divergence prefix is not masked",
+                Self::PrefixMismatch => "divergence prefix mismatch",
+                Self::ClaimMismatch => "proof claim mismatch",
+            };
+            f.write_str(message)
+        }
+    }
+
+    impl core::error::Error for ProofError {}
 
     /// A persistent causal set backed by the Patricia trie.
     #[derive(Clone, Default)]
@@ -1063,6 +1082,35 @@ pub mod causal {
         QueryMismatch,
         TooLarge,
     }
+
+    impl fmt::Display for MultiproofError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let message = match self {
+                Self::NoQueries => "multiproof has no queries",
+                Self::TooManyQueries => "multiproof has too many queries",
+                Self::DuplicateQuery => "multiproof has duplicate queries",
+                Self::UnsortedQueries => "multiproof queries are not sorted",
+                Self::InvalidTag => "multiproof has an invalid tag",
+                Self::Truncated => "multiproof is truncated",
+                Self::TrailingBytes => "multiproof has trailing bytes",
+                Self::NodeCountMismatch => "multiproof node count mismatch",
+                Self::NestedEmpty => "multiproof has a nested empty node",
+                Self::InvalidDepth => "multiproof has an invalid depth",
+                Self::UnmaskedPrefix => "multiproof prefix is not masked",
+                Self::ZeroCount => "multiproof has a zero count",
+                Self::CountOverflow => "multiproof count overflow",
+                Self::InvalidDivergence => "multiproof has an invalid divergence",
+                Self::NonMinimal => "multiproof is not minimal",
+                Self::ClaimMismatch => "multiproof claim mismatch",
+                Self::PrefixMismatch => "multiproof prefix mismatch",
+                Self::QueryMismatch => "multiproof query mismatch",
+                Self::TooLarge => "multiproof is too large",
+            };
+            f.write_str(message)
+        }
+    }
+
+    impl core::error::Error for MultiproofError {}
 
     impl CausalSet {
         /// Builds the causal multiproof for `queries`.
