@@ -5467,12 +5467,12 @@ pub mod patricia {
     /// `k - 1` copies of one subtree down the whole shared spine. Matrix caps
     /// `prev_events` at 20, so the quadratic scan is bounded to a handful of
     /// pointers; larger partitions skip it and stay linear.
-    fn push_unique(part: &mut Vec<NodePtr>, candidate: NodePtr) {
+    fn push_unique(part: &mut Vec<NodePtr>, candidate: &NodePtr) {
         const DEDUP_LIMIT: usize = 32;
-        if part.len() < DEDUP_LIMIT && part.iter().any(|seen| same(seen, &candidate)) {
+        if part.len() < DEDUP_LIMIT && part.iter().any(|seen| same(seen, candidate)) {
             return;
         }
-        part.push(candidate);
+        part.push(Arc::clone(candidate));
     }
 
     /// Merges one non-empty partition, using the zero-allocation binary path
@@ -5517,12 +5517,12 @@ pub mod patricia {
                 maximum_count_root = root;
             }
             if root.split_depth() == depth {
-                push_unique(&mut left_roots, root.left().clone());
-                push_unique(&mut right_roots, root.right().clone());
+                push_unique(&mut left_roots, root.left());
+                push_unique(&mut right_roots, root.right());
             } else if root.prefix_bit(depth) == 0 {
-                push_unique(&mut left_roots, root.clone());
+                push_unique(&mut left_roots, root);
             } else {
-                push_unique(&mut right_roots, root.clone());
+                push_unique(&mut right_roots, root);
             }
         }
         debug_assert!(!left_roots.is_empty() && !right_roots.is_empty());
@@ -5813,6 +5813,32 @@ pub mod patricia {
         #[test]
         fn empty_hash_matches_the_tag() {
             assert_eq!(EMPTY_HASH, hash_parts(&[CAUSAL_EMPTY_DST]));
+        }
+
+        #[test]
+        fn roots_match_independent_python_blake3_vectors() {
+            let a = [0xA1; 32];
+            let b = [0xB2; 32];
+            let c = [0xC3; 32];
+            let expected_a = [
+                0xF1, 0x55, 0xBF, 0xE8, 0x67, 0x34, 0xA1, 0x3A, 0x44, 0xBB, 0x26, 0x73, 0x57, 0x24,
+                0x33, 0xFF, 0xA4, 0xFE, 0xCF, 0x61, 0xDD, 0x67, 0x4D, 0x04, 0x3D, 0xC6, 0x15, 0x38,
+                0xE7, 0x5E, 0x44, 0x3C,
+            ];
+            let expected_ab = [
+                0xF2, 0x05, 0x1A, 0xB4, 0xF4, 0x17, 0x4F, 0xDE, 0x64, 0x3C, 0xCC, 0xE4, 0x06, 0x4B,
+                0xBA, 0x99, 0x66, 0xF5, 0x96, 0x3B, 0x80, 0xC0, 0x06, 0x79, 0xCA, 0xFC, 0xBD, 0x25,
+                0xA8, 0xBF, 0x11, 0xC3,
+            ];
+            let expected_abc = [
+                0xCD, 0xBC, 0x6E, 0x82, 0xF3, 0x12, 0x77, 0xED, 0xA2, 0x34, 0x65, 0x10, 0x4B, 0x26,
+                0xE5, 0x9C, 0xC6, 0x43, 0x3A, 0x3E, 0x0E, 0x9E, 0xA6, 0xE2, 0x64, 0xE0, 0x22, 0x44,
+                0x77, 0x45, 0x12, 0x37,
+            ];
+
+            assert_eq!(PatriciaCausalSet::from_keys([a]).root(), expected_a);
+            assert_eq!(PatriciaCausalSet::from_keys([a, b]).root(), expected_ab);
+            assert_eq!(PatriciaCausalSet::from_keys([a, b, c]).root(), expected_abc);
         }
 
         #[test]
