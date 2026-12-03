@@ -153,8 +153,8 @@ pub struct AuthEventsHash(pub Hash);
 
 /// Typed wrapper for the `state_predecessors_hash` component in [`event_root`].
 ///
-/// MSC4511C computes this over `prev_state_events` when the room version
-/// defines State DAGs, and over `prev_events` otherwise.
+/// This hashes `prev_state_events`; in rooms without State DAGs it hashes the
+/// empty JSON array, matching the absent `depth_state = 0` sentinel.
 #[derive(Clone, Copy)]
 pub struct StatePredecessorsHash(pub Hash);
 
@@ -169,6 +169,34 @@ pub struct ContentHash(pub Hash);
 /// Typed wrapper for the `other_signed_fields` component hash in [`event_root`].
 #[derive(Clone, Copy)]
 pub struct OtherSignedFieldsHash(pub Hash);
+
+/// Header proofs needed to establish that a structural bundle's empty-parent
+/// base case is the room's create event.
+#[derive(Debug, Clone)]
+pub struct CreateHeaderProof {
+    pub event_type: Vec<ProofStep>,
+    pub state_key: Vec<ProofStep>,
+}
+
+/// Compact event material for checking the structural event-root commitment.
+/// Parent IDs are raw event roots; their canonical JSON event IDs are rebuilt
+/// locally before hashing the predecessor arrays.
+#[derive(Clone)]
+pub struct StructuralBundle {
+    pub depth: u64,
+    /// Zero when State DAGs are not enabled and the JSON field is omitted.
+    pub depth_state: u64,
+    pub prev_events: Vec<Hash>,
+    /// Empty when State DAGs are not enabled.
+    pub prev_state_events: Vec<Hash>,
+    pub causal_set: CausalSetCommitment,
+    pub auth_events_hash: Hash,
+    pub event_header_root: Hash,
+    pub content_hash: Hash,
+    pub other_signed_fields_hash: Hash,
+    /// Present only for the empty-parent base case.
+    pub create_header_proof: Option<CreateHeaderProof>,
+}
 
 struct Leaf {
     name: String,
@@ -385,6 +413,22 @@ pub fn event_id(event_root: Hash) -> String {
     )
 }
 
+/// Hashes an event-ID array while accepting its members as raw 32-byte event
+/// roots. The input order is preserved exactly.
+///
+/// This is useful for compact structural bundles: the wire format can carry
+/// raw IDs, while the commitment remains the canonical JSON array of `$` plus
+/// unpadded base64url event IDs.
+///
+/// # Errors
+///
+/// Returns [`MerkleError`] if `field_name` is invalid or the array cannot be
+/// encoded as Matrix Canonical JSON.
+pub fn event_id_list_hash(field_name: &str, ids: &[Hash]) -> Result<Hash, MerkleError> {
+    let value = Value::Array(ids.iter().copied().map(event_id).map(Value::from).collect());
+    component_hash(field_name, &value)
+}
+
 /// Which side a sibling hash sits on relative to the running hash in a
 /// [`ProofStep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,6 +482,87 @@ pub fn verify_leaf_path(leaf_hash: Hash, path: &[ProofStep], root: Hash) -> bool
         };
     }
     cur == root
+}
+
+/// Recomputes a structural bundle's event root and checks its event ID.
+///
+/// For a room without State DAGs, `depth_state` and `prev_state_events` must
+/// both be absent-value representations (`0` and an empty list); the empty
+/// list is hashed under `prev_state_events`. For a State-DAG room, non-create
+/// bundles must include state predecessors. An empty `prev_events` list is
+/// accepted only with proofs that the header says `m.room.create` and the
+/// empty state key, and with the corresponding depth base values.
+///
+/// This authenticates the bundle fields against the event ID. Callers must
+/// still check the depth recurrences against authenticated parent bundles.
+///
+/// # Errors
+///
+/// Returns [`MerkleError`] if a predecessor list cannot be encoded as Matrix
+/// Canonical JSON. A structurally invalid bundle or mismatching event ID
+/// returns `Ok(false)`.
+pub fn verify_structural_bundle(
+    bundle: &StructuralBundle,
+    expected_event_id: &str,
+    state_dag: bool,
+) -> Result<bool, MerkleError> {
+    if bundle.depth == 0 || bundle.depth > crate::basespec::event_types::MAX_SAFE_JSON_INTEGER {
+        return Ok(false);
+    }
+
+    let is_create = bundle.prev_events.is_empty();
+    if is_create {
+        let Some(proof) = &bundle.create_header_proof else {
+            return Ok(false);
+        };
+        if !verify_create_header_proof(bundle.event_header_root, proof)? || bundle.depth != 1 {
+            return Ok(false);
+        }
+        let expected_state_depth = u64::from(state_dag);
+        if bundle.depth_state != expected_state_depth || !bundle.prev_state_events.is_empty() {
+            return Ok(false);
+        }
+    } else {
+        if bundle.create_header_proof.is_some() {
+            return Ok(false);
+        }
+        if state_dag {
+            if bundle.prev_state_events.is_empty()
+                || bundle.depth_state == 0
+                || bundle.depth_state > crate::basespec::event_types::MAX_SAFE_JSON_INTEGER
+            {
+                return Ok(false);
+            }
+        } else if bundle.depth_state != 0 || !bundle.prev_state_events.is_empty() {
+            return Ok(false);
+        }
+    }
+
+    let prev_events_hash = event_id_list_hash("prev_events", &bundle.prev_events)?;
+    let state_predecessors_hash =
+        event_id_list_hash("prev_state_events", &bundle.prev_state_events)?;
+    let root = event_root(&EventRootParts {
+        depth: bundle.depth,
+        depth_state: bundle.depth_state,
+        prev_events_hash: PrevEventsHash(prev_events_hash),
+        auth_events_hash: AuthEventsHash(bundle.auth_events_hash),
+        state_predecessors_hash: StatePredecessorsHash(state_predecessors_hash),
+        causal_set: bundle.causal_set,
+        event_header_root: EventHeaderRoot(bundle.event_header_root),
+        content_hash: ContentHash(bundle.content_hash),
+        other_signed_fields_hash: OtherSignedFieldsHash(bundle.other_signed_fields_hash),
+    });
+    Ok(event_id(root) == expected_event_id)
+}
+
+fn verify_create_header_proof(
+    header_root: Hash,
+    proof: &CreateHeaderProof,
+) -> Result<bool, MerkleError> {
+    let type_leaf = component_hash("type", &Value::from("m.room.create"))?;
+    let state_key_leaf = component_hash("state_key", &Value::from(""))?;
+    Ok(verify_leaf_path(type_leaf, &proof.event_type, header_root)
+        && verify_leaf_path(state_key_leaf, &proof.state_key, header_root))
 }
 
 /// Computes the RFC 6962 root over `hashes` and the ordered (leaf-to-root)
