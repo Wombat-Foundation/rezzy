@@ -16,6 +16,11 @@ pub const HASH_SIZE: usize = 32;
 const LEAF_DST: &[u8] = b"msc4511:leaf:blake3:v1";
 const NODE_DST: &[u8] = b"msc4511:node:blake3:v1";
 const ROOT_DST: &[u8] = b"msc4511:root:blake3:v1";
+const STRUCT_DST: &[u8] = b"msc4511:struct:blake3:v1";
+const PREV_DAG_DST: &[u8] = b"msc4511:pdag:blake3:v1";
+const STATE_DAG_DST: &[u8] = b"msc4511:sdag:blake3:v1";
+const CAUSAL_DST: &[u8] = b"msc4511:causal:blake3:v1";
+const BODY_DST: &[u8] = b"msc4511:body:blake3:v1";
 
 /// A 32-byte BLAKE3 digest.
 pub type Hash = [u8; HASH_SIZE];
@@ -126,8 +131,16 @@ pub struct Header {
     pub event_type: String,
     pub state_key: Option<String>,
     pub redacts: Option<String>,
-    pub depth: i64,
     pub origin_server_ts: i64,
+}
+
+/// The causal-set commitment included in the structural event-root subtree.
+#[derive(Clone, Copy)]
+pub struct CausalSetCommitment {
+    /// Root of the event's causal-set Patricia trie.
+    pub root: Hash,
+    /// Number of keys committed at `root`.
+    pub count: u64,
 }
 
 /// Typed wrapper for the `prev_events` component hash in [`event_root`].
@@ -279,8 +292,10 @@ pub fn root(fields: &[Field]) -> Result<Hash, MerkleError> {
 }
 
 /// Computes `header_root` over `room_id`, `sender_localpart`,
-/// `sender_domain`, `type`, `state_key`, `redacts`, `depth`, and
-/// `origin_server_ts`. Missing optional fields are encoded as `null`.
+/// `sender_domain`, `type`, `state_key`, `redacts`, and `origin_server_ts`.
+/// `depth` and `depth_state` are committed in the structural event-root
+/// subtree, not in this header tree. Missing optional fields are encoded as
+/// `null`.
 ///
 /// Returns the typed [`EventHeaderRoot`] rather than a bare [`type@Hash`] --
 /// this root's only legitimate use is as an [`event_root`] component, so
@@ -294,7 +309,6 @@ pub fn root(fields: &[Field]) -> Result<Hash, MerkleError> {
 /// encoded.
 pub fn header_root(header: &Header) -> Result<EventHeaderRoot, MerkleError> {
     root(&[
-        Field::new("depth", Value::from(header.depth)),
         Field::new("origin_server_ts", Value::from(header.origin_server_ts)),
         Field::new(
             "redacts",
@@ -315,27 +329,51 @@ pub fn header_root(header: &Header) -> Result<EventHeaderRoot, MerkleError> {
     .map(EventHeaderRoot)
 }
 
-/// Computes BLAKE3("msc4511:root:blake3:v1" || `prev_events_hash` ||
-/// `auth_events_hash` || `state_predecessors_hash` || `event_header_root` ||
-/// `content_hash` || `other_signed_fields_hash`).
+/// Inputs to [`event_root`].
+///
+/// `depth_state` is `0` when the room version has no State DAG and the field
+/// is omitted from the event; valid State-DAG values are `1..=2^53 - 1`, so
+/// the sentinel cannot alias a real state depth.
+pub struct EventRootParts {
+    pub depth: u64,
+    pub depth_state: u64,
+    pub prev_events_hash: PrevEventsHash,
+    pub auth_events_hash: AuthEventsHash,
+    pub state_predecessors_hash: StatePredecessorsHash,
+    pub causal_set: CausalSetCommitment,
+    pub event_header_root: EventHeaderRoot,
+    pub content_hash: ContentHash,
+    pub other_signed_fields_hash: OtherSignedFieldsHash,
+}
+
+/// Computes the split MSC4511 event root. `depth`, `depth_state`, and the
+/// causal-set root/count are committed in the structural subtree exactly once;
+/// the reduced header root, authorization events, content, and remaining
+/// signed fields are committed in the body subtree. Pass `depth_state = 0`
+/// when the room version has no State DAG and omits the `depth_state` field;
+/// an explicit field in such a room is invalid and must be rejected by the
+/// event validator.
 #[must_use]
-pub fn event_root(
-    prev_events_hash: PrevEventsHash,
-    auth_events_hash: AuthEventsHash,
-    state_predecessors_hash: StatePredecessorsHash,
-    event_header_root: EventHeaderRoot,
-    content_hash: ContentHash,
-    other_signed_fields_hash: OtherSignedFieldsHash,
-) -> Hash {
-    hash_parts(&[
-        ROOT_DST,
-        &prev_events_hash.0,
-        &auth_events_hash.0,
-        &state_predecessors_hash.0,
-        &event_header_root.0,
-        &content_hash.0,
-        &other_signed_fields_hash.0,
-    ])
+pub fn event_root(parts: &EventRootParts) -> Hash {
+    let depth = parts.depth.to_be_bytes();
+    let depth_state = parts.depth_state.to_be_bytes();
+    let count = parts.causal_set.count.to_be_bytes();
+    let prev_dag = hash_parts(&[PREV_DAG_DST, &depth, &parts.prev_events_hash.0]);
+    let state_dag = hash_parts(&[
+        STATE_DAG_DST,
+        &depth_state,
+        &parts.state_predecessors_hash.0,
+    ]);
+    let causal = hash_parts(&[CAUSAL_DST, &parts.causal_set.root, &count]);
+    let struct_root = hash_parts(&[STRUCT_DST, &prev_dag, &state_dag, &causal]);
+    let body_root = hash_parts(&[
+        BODY_DST,
+        &parts.auth_events_hash.0,
+        &parts.event_header_root.0,
+        &parts.content_hash.0,
+        &parts.other_signed_fields_hash.0,
+    ]);
+    hash_parts(&[ROOT_DST, &struct_root, &body_root])
 }
 
 /// Derives "$" || unpadded base64url(`event_root`).

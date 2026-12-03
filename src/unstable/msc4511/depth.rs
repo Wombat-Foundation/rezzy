@@ -44,6 +44,16 @@ pub enum DepthError<Id> {
     CreateWithPrevEvents,
     /// A non-create event has no `prev_events`.
     EmptyPrevEvents,
+    /// An `m.room.create` event carries `prev_state_events` in a State-DAG room.
+    CreateWithPrevStateEvents,
+    /// A non-create event has no `prev_state_events` in a State-DAG room.
+    EmptyPrevStateEvents,
+    /// A non-State-DAG event carries `prev_state_events`.
+    UnexpectedPrevStateEvents,
+    /// A State-DAG event omitted its required `depth_state` field.
+    MissingDepthState,
+    /// A non-State-DAG event carried the forbidden `depth_state` field.
+    UnexpectedDepthState { actual: u64 },
     /// `1 + max(prev depth)` exceeds `2^53 - 1`, the largest canonical JSON
     /// integer. The event is rejected; depth is never clamped.
     Overflow,
@@ -72,6 +82,17 @@ impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
             }
             Self::CreateWithPrevEvents => f.write_str("m.room.create has prev_events"),
             Self::EmptyPrevEvents => f.write_str("non-create event has no prev_events"),
+            Self::CreateWithPrevStateEvents => f.write_str("m.room.create has prev_state_events"),
+            Self::EmptyPrevStateEvents => {
+                f.write_str("non-create State-DAG event has no prev_state_events")
+            }
+            Self::UnexpectedPrevStateEvents => {
+                f.write_str("non-State-DAG event carries prev_state_events")
+            }
+            Self::MissingDepthState => f.write_str("State-DAG event has no depth_state"),
+            Self::UnexpectedDepthState { actual } => {
+                write!(f, "non-State-DAG event carries depth_state {actual}")
+            }
             Self::Overflow => f.write_str("depth exceeds 2^53 - 1"),
         }
     }
@@ -105,6 +126,64 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
     match max.checked_add(1) {
         Some(d) if d <= MAX_SAFE_JSON_INTEGER => Ok(d),
         _ => Err(DepthError::Overflow),
+    }
+}
+
+/// Checks `depth_state` for a State-DAG event, or enforces its omission in a
+/// room without State DAGs. In non-State-DAG rooms, callers pass `None` and
+/// commit `u64be(0)` in `sdag`; an explicitly present field is rejected.
+///
+/// # Errors
+///
+/// Returns [`DepthError::MissingDepthState`] or
+/// [`DepthError::UnexpectedDepthState`] for a field-presence mismatch,
+/// [`DepthError::InvalidDepth`] for an out-of-range claim,
+/// [`DepthError::CreateWithPrevStateEvents`] or
+/// [`DepthError::EmptyPrevStateEvents`] or
+/// [`DepthError::UnexpectedPrevStateEvents`] for invalid predecessor shape,
+/// [`DepthError::MissingPrev`] if a parent is unavailable, or
+/// [`DepthError::Overflow`] if the recurrence exceeds the canonical JSON
+/// integer limit.
+pub fn check_state_depth<Id: Clone>(
+    actual: Option<u64>,
+    state_dag: bool,
+    is_create: bool,
+    prev_state_events: &[Id],
+    prev_depth: impl FnMut(&Id) -> Option<u64>,
+) -> Result<(), DepthError<Id>> {
+    if !state_dag {
+        return match actual {
+            Some(actual) => Err(DepthError::UnexpectedDepthState { actual }),
+            None if prev_state_events.is_empty() => Ok(()),
+            None => Err(DepthError::UnexpectedPrevStateEvents),
+        };
+    }
+
+    let actual = actual.ok_or(DepthError::MissingDepthState)?;
+    if actual == 0 || actual > MAX_SAFE_JSON_INTEGER {
+        return Err(DepthError::InvalidDepth { actual });
+    }
+    if is_create {
+        if !prev_state_events.is_empty() {
+            return Err(DepthError::CreateWithPrevStateEvents);
+        }
+        return if actual == 1 {
+            Ok(())
+        } else {
+            Err(DepthError::Mismatch {
+                expected: 1,
+                actual,
+            })
+        };
+    }
+    if prev_state_events.is_empty() {
+        return Err(DepthError::EmptyPrevStateEvents);
+    }
+    let expected = expected_depth(prev_state_events, prev_depth)?;
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(DepthError::Mismatch { expected, actual })
     }
 }
 
@@ -248,6 +327,80 @@ mod tests {
     fn one_plus_max_of_parents() {
         let m = depths(&[("a", 3), ("b", 9), ("c", 5)]);
         assert_eq!(exp(&["a", "b", "c"], &m), Ok(10));
+    }
+
+    #[test]
+    fn state_depth_checks_both_room_shapes() {
+        let empty: [&str; 0] = [];
+        assert_eq!(
+            check_state_depth(None, false, true, &empty, |_| None),
+            Ok(())
+        );
+        assert_eq!(
+            check_state_depth(Some(1), false, false, &empty, |_| None),
+            Err(DepthError::UnexpectedDepthState { actual: 1 })
+        );
+        assert_eq!(
+            check_state_depth(None, false, false, &["p"], |_| Some(1)),
+            Err(DepthError::UnexpectedPrevStateEvents)
+        );
+
+        assert_eq!(
+            check_state_depth(Some(1), true, true, &empty, |_| None),
+            Ok(())
+        );
+        assert_eq!(
+            check_state_depth(None, true, true, &empty, |_| None),
+            Err(DepthError::MissingDepthState)
+        );
+        assert_eq!(
+            check_state_depth(Some(2), true, true, &empty, |_| None),
+            Err(DepthError::Mismatch {
+                expected: 1,
+                actual: 2,
+            })
+        );
+        assert_eq!(
+            check_state_depth(Some(1), true, true, &["p"], |_| Some(1)),
+            Err(DepthError::CreateWithPrevStateEvents)
+        );
+        assert_eq!(
+            check_state_depth(Some(1), true, false, &empty, |_| None),
+            Err(DepthError::EmptyPrevStateEvents)
+        );
+
+        let parents = depths(&[("p", 2), ("q", 6)]);
+        assert_eq!(
+            check_state_depth(Some(7), true, false, &["p", "q"], |id| {
+                parents.get(id).copied()
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            check_state_depth(Some(6), true, false, &["p", "q"], |id| {
+                parents.get(id).copied()
+            }),
+            Err(DepthError::Mismatch {
+                expected: 7,
+                actual: 6,
+            })
+        );
+        assert_eq!(
+            check_state_depth(Some(0), true, false, &["p"], |_| Some(1)),
+            Err(DepthError::InvalidDepth { actual: 0 })
+        );
+        assert_eq!(
+            check_state_depth(Some(MAX_SAFE_JSON_INTEGER + 1), true, false, &["p"], |_| {
+                Some(1)
+            },),
+            Err(DepthError::InvalidDepth {
+                actual: MAX_SAFE_JSON_INTEGER + 1,
+            })
+        );
+        assert_eq!(
+            check_state_depth(Some(3), true, false, &["missing"], |_| None),
+            Err(DepthError::MissingPrev("missing"))
+        );
     }
 
     #[test]

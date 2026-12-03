@@ -1,6 +1,6 @@
 use rezzy::merkle::{
-    self, AuthEventsHash, ContentHash, Field, Header, MerkleError, OtherSignedFieldsHash,
-    PrevEventsHash, Side, StatePredecessorsHash,
+    self, AuthEventsHash, CausalSetCommitment, ContentHash, EventRootParts, Field, Header,
+    MerkleError, OtherSignedFieldsHash, PrevEventsHash, Side, StatePredecessorsHash,
 };
 use rezzy::{json, JsonNumber as Number, JsonValue as Value};
 use std::fmt::Write;
@@ -22,7 +22,6 @@ fn sample_header() -> Header {
         event_type: "m.room.message".into(),
         state_key: None,
         redacts: None,
-        depth: 42,
         origin_server_ts: 123_456_789,
     }
 }
@@ -165,7 +164,7 @@ fn header_root_uses_null_for_missing_optional_fields() {
 
     assert_eq!(
         hex(root.0),
-        "ecbf5c3b65f80e4c81d32526931a2c949ee4a460b881b0096d10c33dc5613035"
+        "dafc4733f15e7ca6c6e99b8dcce355a0579d52753a68ee573547a8e359a42860"
     );
 }
 
@@ -181,22 +180,28 @@ fn event_root_and_id_stable_vector() {
 
     let state_preds =
         merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
-    let root = merkle::event_root(
-        PrevEventsHash(prev),
-        AuthEventsHash(auth),
-        StatePredecessorsHash(state_preds),
-        header,
-        ContentHash(content),
-        OtherSignedFieldsHash(other),
-    );
+    let root = merkle::event_root(&EventRootParts {
+        depth: 42,
+        depth_state: 7,
+        prev_events_hash: PrevEventsHash(prev),
+        auth_events_hash: AuthEventsHash(auth),
+        state_predecessors_hash: StatePredecessorsHash(state_preds),
+        causal_set: CausalSetCommitment {
+            root: [0x11; 32],
+            count: 3,
+        },
+        event_header_root: header,
+        content_hash: ContentHash(content),
+        other_signed_fields_hash: OtherSignedFieldsHash(other),
+    });
 
     assert_eq!(
         hex(root),
-        "ed5f6e6d2da9f67b5ffac9b49caa55367a1dd5cb4192b1f267831c3af18b3363"
+        "bc54c8829b0d124e3435c1bb441d827eb758c9dc0db655d1ea3ed0c07f93868d"
     );
     assert_eq!(
         merkle::event_id(root),
-        "$7V9ubS2p9ntf-sm0nKpVNnod1ctBkrHyZ4McOvGLM2M"
+        "$vFTIgpsNEk40NcG7RB2CfrdYydwNtlXR6j7QwH-Tho0"
     );
 }
 
@@ -497,7 +502,6 @@ fn msc_redacted_event_vector() {
         Field::new("type", json!("m.room.member")),
         Field::new("state_key", json!("@bob:example.org")),
         Field::new("redacts", Value::Null),
-        Field::new("depth", json!(7)),
         Field::new("origin_server_ts", json!(1000)),
     ];
     let header = merkle::header_root(&Header {
@@ -507,7 +511,6 @@ fn msc_redacted_event_vector() {
         event_type: "m.room.member".into(),
         state_key: Some("@bob:example.org".into()),
         redacts: None,
-        depth: 7,
         origin_server_ts: 1000,
     })
     .unwrap();
@@ -517,7 +520,7 @@ fn msc_redacted_event_vector() {
         merkle::component_hash("prev_state_events", &json!(["$s:example.org"])).unwrap();
     assert_eq!(
         hex(header.0),
-        "28c73abcb5f8998a3e3c019cf56509e38e120d1b09922a35a1b471d00f8cf10a"
+        "d6e52471bf6705a0785391e657d06360098f5e48f0bdcef73c81b83fd3e99233"
     );
     assert_eq!(
         hex(state_preds),
@@ -535,31 +538,27 @@ fn msc_redacted_event_vector() {
         causal_root_b64,
         "FmZ05HKxw5WAvOkRU6eSS3JoMpuUJTDTwnLRm-BLLX8"
     );
-    let other = merkle::component_hash(
-        "other_signed_fields",
-        &json!({
-            "origin": "example.org",
-            "causal_set": {
-                "algorithm": "msc4511.patricia_merkle_sum.blake3.v1",
-                "root": causal_root_b64,
-                "count": 2
-            }
-        }),
-    )
-    .unwrap();
+    let other =
+        merkle::component_hash("other_signed_fields", &json!({"origin": "example.org"})).unwrap();
     assert_eq!(
         hex(other),
-        "f9a8a668f16695d1ad141bdb9ba79fea59047ea2373ddde9ac3365d1d09f20f3"
+        "a35596c4f2334d9012fff3efae25fec2ed11480244325f882ec667fb4d04dff9"
     );
     let root = |redacted: merkle::Hash, redactable: merkle::Hash| {
-        merkle::event_root(
-            PrevEventsHash(prev),
-            AuthEventsHash(auth),
-            StatePredecessorsHash(state_preds),
-            header,
-            merkle::content_hash(redacted, redactable),
-            OtherSignedFieldsHash(other),
-        )
+        merkle::event_root(&EventRootParts {
+            depth: 7,
+            depth_state: 2,
+            prev_events_hash: PrevEventsHash(prev),
+            auth_events_hash: AuthEventsHash(auth),
+            state_predecessors_hash: StatePredecessorsHash(state_preds),
+            causal_set: CausalSetCommitment {
+                root: causal.root(),
+                count: causal.count(),
+            },
+            event_header_root: header,
+            content_hash: merkle::content_hash(redacted, redactable),
+            other_signed_fields_hash: OtherSignedFieldsHash(other),
+        })
     };
 
     // Before redaction: split the full content by the room's redaction rules.
@@ -605,11 +604,11 @@ fn msc_redacted_event_vector() {
     assert_eq!(before, after);
     assert_eq!(
         hex(before),
-        "7ed0b7a53cfc849278519e39039d60ac7abe9343a3e63ba022dbb8890e8ecd72"
+        "fd635187062d70024d6dd661207f88ab22a065f4229b7d8e1864c39d4a5ff185"
     );
     assert_eq!(
         merkle::event_id(before),
-        "$ftC3pTz8hJJ4UZ45A51grHq-k0Oj5jugItu4iQ6OzXI"
+        "$_WNRhwYtcAJNbdZhIH-IqyKgZfQim32OGGTDnUpf8YU"
     );
 
     // sender_domain leaf path proves against the header root.
