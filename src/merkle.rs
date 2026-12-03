@@ -735,6 +735,156 @@ pub mod causal {
         pub terminal: ProofTerminal,
     }
 
+    impl CausalProof {
+        /// Encodes this proof as a one-query [`CausalMultiproof`].
+        ///
+        /// The `q = 1` multiproof is an exact bijection with a canonical
+        /// single-key proof: every step becomes an `InternalBranch` with the
+        /// sibling as an opaque `Witness`, and the terminal becomes the
+        /// matching multiproof terminal. Reusing the multiproof codec keeps
+        /// one wire format, parser, and rejection suite across implementations.
+        ///
+        /// Runs in `O(steps)` to build the spine, then the multiproof codec's
+        /// `O(nodes + V log q)` validation.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`MultiproofError`] when the proof is structurally invalid
+        /// or the query kind disagrees with the terminal.
+        pub fn encode(
+            &self,
+            key: &Hash,
+            kind: CausalQueryKind,
+        ) -> Result<Vec<u8>, MultiproofError> {
+            let mut node = match self.terminal {
+                ProofTerminal::Empty => MultiproofNode::Empty,
+                ProofTerminal::Leaf { key } | ProofTerminal::ForeignLeaf { key } => {
+                    MultiproofNode::Leaf { key }
+                }
+                ProofTerminal::DivergedBranch {
+                    depth,
+                    prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                } => MultiproofNode::DivergedBranch {
+                    depth,
+                    prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                },
+            };
+            for step in self.steps.iter().rev() {
+                let witness = MultiproofNode::Witness {
+                    hash: step.sibling_hash,
+                    count: step.sibling_count,
+                };
+                node = if key_bit(key, usize::from(step.depth)) == 0 {
+                    MultiproofNode::InternalBranch {
+                        depth: step.depth,
+                        left: Box::new(node),
+                        right: Box::new(witness),
+                    }
+                } else {
+                    MultiproofNode::InternalBranch {
+                        depth: step.depth,
+                        left: Box::new(witness),
+                        right: Box::new(node),
+                    }
+                };
+            }
+            CausalMultiproof {
+                queries: alloc::vec![MultiproofQuery { key: *key, kind }],
+                root: node,
+            }
+            .encode()
+        }
+
+        /// Decodes a one-query [`CausalMultiproof`] into a single-key proof.
+        ///
+        /// The encoded query must name `expected_key` and `expected_kind`.
+        /// A different key is [`MultiproofError::QueryMismatch`]; the right key
+        /// with the wrong claim is [`MultiproofError::ClaimMismatch`].
+        ///
+        /// # Errors
+        ///
+        /// Returns any [`MultiproofError`] from
+        /// [`CausalMultiproof::decode`], or a query/claim mismatch when the
+        /// decoded proof is not for the caller's expected query.
+        pub fn decode(
+            bytes: &[u8],
+            expected_key: &Hash,
+            expected_kind: CausalQueryKind,
+        ) -> Result<Self, MultiproofError> {
+            let proof = CausalMultiproof::decode(bytes)?;
+            let [query] = proof.queries.as_slice() else {
+                return Err(MultiproofError::QueryMismatch);
+            };
+            if query.key != *expected_key {
+                return Err(MultiproofError::QueryMismatch);
+            }
+            if query.kind != expected_kind {
+                return Err(MultiproofError::ClaimMismatch);
+            }
+
+            let mut steps = Vec::new();
+            let mut node = &proof.root;
+            let terminal = loop {
+                match node {
+                    MultiproofNode::Empty => break ProofTerminal::Empty,
+                    MultiproofNode::Leaf { key } => {
+                        break if *key == *expected_key {
+                            ProofTerminal::Leaf { key: *key }
+                        } else {
+                            ProofTerminal::ForeignLeaf { key: *key }
+                        };
+                    }
+                    MultiproofNode::DivergedBranch {
+                        depth,
+                        prefix,
+                        left_hash,
+                        left_count,
+                        right_hash,
+                        right_count,
+                    } => {
+                        break ProofTerminal::DivergedBranch {
+                            depth: *depth,
+                            prefix: *prefix,
+                            left_hash: *left_hash,
+                            left_count: *left_count,
+                            right_hash: *right_hash,
+                            right_count: *right_count,
+                        };
+                    }
+                    MultiproofNode::Witness { .. } => {
+                        return Err(MultiproofError::NonMinimal);
+                    }
+                    MultiproofNode::InternalBranch { depth, left, right } => {
+                        let depth_usize = usize::from(*depth);
+                        let (next, sibling) = if key_bit(expected_key, depth_usize) == 0 {
+                            (left.as_ref(), right.as_ref())
+                        } else {
+                            (right.as_ref(), left.as_ref())
+                        };
+                        let MultiproofNode::Witness { hash, count } = sibling else {
+                            return Err(MultiproofError::NonMinimal);
+                        };
+                        steps.push(ProofStep {
+                            depth: *depth,
+                            sibling_hash: *hash,
+                            sibling_count: *count,
+                        });
+                        node = next;
+                    }
+                }
+            };
+            Ok(Self { steps, terminal })
+        }
+    }
+
     /// Why a causal single-key proof was structurally rejected.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ProofError {
@@ -3675,6 +3825,82 @@ pub mod causal {
                 two.count()
             )
             .unwrap());
+        }
+
+        #[test]
+        fn single_key_proof_multiproof_codec_is_a_bijection() {
+            let member = [0_u8; 32];
+            let mut neighbour = member;
+            neighbour[31] = 0x01;
+            let mut sibling = member;
+            sibling[31] = 0x01;
+            let mut diverging = [0_u8; 32];
+            diverging[0] = 0x40;
+
+            let mixed_keys = keys(0x9101_0000, 40);
+            let mixed = build(&mixed_keys);
+            let mut fresh_key = [0xFF_u8; 32];
+            while mixed.contains(&fresh_key) {
+                fresh_key[0] = fresh_key[0].wrapping_sub(1);
+            }
+            let cases = [
+                (mixed.clone(), mixed_keys[0], CausalQueryKind::Inclusion),
+                (mixed, fresh_key, CausalQueryKind::NonInclusion),
+                (build(&[member]), neighbour, CausalQueryKind::NonInclusion),
+                (CausalSet::empty(), member, CausalQueryKind::NonInclusion),
+                (
+                    build(&[member, sibling]),
+                    diverging,
+                    CausalQueryKind::NonInclusion,
+                ),
+            ];
+
+            for (set, key, kind) in cases {
+                let proof = set.prove(&key);
+                let bytes = proof.encode(&key, kind).unwrap();
+                let decoded = CausalProof::decode(&bytes, &key, kind).unwrap();
+                assert_eq!(decoded, proof);
+                assert!(verify_proof(&key, kind, &decoded, set.root(), set.count()).unwrap());
+
+                // The `q = 1` multiproof builder emits the same bytes.
+                let multiproof = set.multiproof(&[MultiproofQuery { key, kind }]).unwrap();
+                assert_eq!(multiproof.encode().unwrap(), bytes);
+            }
+        }
+
+        #[test]
+        fn single_key_proof_multiproof_codec_rejects_wrong_queries() {
+            let key = [0xAB_u8; 32];
+            let proof = build(&[key]).prove(&key);
+            let bytes = proof.encode(&key, CausalQueryKind::Inclusion).unwrap();
+            assert_eq!(
+                CausalProof::decode(&bytes, &[0xCD_u8; 32], CausalQueryKind::Inclusion)
+                    .unwrap_err(),
+                MultiproofError::QueryMismatch
+            );
+            assert_eq!(
+                CausalProof::decode(&bytes, &key, CausalQueryKind::NonInclusion).unwrap_err(),
+                MultiproofError::ClaimMismatch
+            );
+
+            let multi = build(&[key, [0xCD_u8; 32]])
+                .multiproof(&[
+                    MultiproofQuery {
+                        key,
+                        kind: CausalQueryKind::Inclusion,
+                    },
+                    MultiproofQuery {
+                        key: [0xCD_u8; 32],
+                        kind: CausalQueryKind::Inclusion,
+                    },
+                ])
+                .unwrap()
+                .encode()
+                .unwrap();
+            assert_eq!(
+                CausalProof::decode(&multi, &key, CausalQueryKind::Inclusion).unwrap_err(),
+                MultiproofError::QueryMismatch
+            );
         }
 
         #[test]
