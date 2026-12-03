@@ -91,7 +91,20 @@ fn invalid_case(
         set_keys: vec![],
         root: [0_u8; 32],
         count: 0,
-        queries: vec![],
+        queries: queries
+            .iter()
+            .filter_map(|(key, kind)| match kind {
+                0 => Some(MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::Inclusion,
+                }),
+                1 => Some(MultiproofQuery {
+                    key: *key,
+                    kind: CausalQueryKind::NonInclusion,
+                }),
+                _ => None,
+            })
+            .collect(),
         proof: raw_proof(queries, root),
         expect: Expect::Invalid(expect),
         apply_insert: None,
