@@ -34,8 +34,12 @@ pub enum DepthError<Id> {
     MissingPrev(Id),
     /// The claimed depth differs from `1 + max(prev depth)`.
     Mismatch { expected: u64, actual: u64 },
-    /// A claimed or parent depth is outside `1..=2^53 - 1`.
+    /// The event's own depth is outside `1..=2^53 - 1`.
     InvalidDepth { actual: u64 },
+    /// A parent's depth is outside `1..=2^53 - 1`.
+    InvalidPrevDepth { id: Id, actual: u64 },
+    /// `depth > count + 1`, where `count` is the validated causal-set count.
+    CountBound { depth: u64, count: u64 },
     /// An `m.room.create` event carries `prev_events`.
     CreateWithPrevEvents,
     /// A non-create event has no `prev_events`.
@@ -44,6 +48,8 @@ pub enum DepthError<Id> {
     /// integer. The event is rejected; depth is never clamped.
     Overflow,
 }
+
+impl<Id: fmt::Debug> core::error::Error for DepthError<Id> {}
 
 impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -54,6 +60,15 @@ impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
             }
             Self::InvalidDepth { actual } => {
                 write!(f, "depth {actual} is outside 1..=2^53 - 1")
+            }
+            Self::InvalidPrevDepth { id, actual } => {
+                write!(
+                    f,
+                    "prev event {id:?} has depth {actual}, outside 1..=2^53 - 1"
+                )
+            }
+            Self::CountBound { depth, count } => {
+                write!(f, "depth {depth} exceeds causal count {count} + 1")
             }
             Self::CreateWithPrevEvents => f.write_str("m.room.create has prev_events"),
             Self::EmptyPrevEvents => f.write_str("non-create event has no prev_events"),
@@ -77,7 +92,10 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
     for id in prev_events {
         let d = prev_depth(id).ok_or_else(|| DepthError::MissingPrev(id.clone()))?;
         if d == 0 || d > MAX_SAFE_JSON_INTEGER {
-            return Err(DepthError::InvalidDepth { actual: d });
+            return Err(DepthError::InvalidPrevDepth {
+                id: id.clone(),
+                actual: d,
+            });
         }
         max = max.max(d);
     }
@@ -85,6 +103,20 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
         Some(d) if d <= MAX_SAFE_JSON_INTEGER => Ok(d),
         _ => Err(DepthError::Overflow),
     }
+}
+
+/// Checks rule 4: `depth <= count + 1` for a validated causal-set count.
+///
+/// This needs no predecessor data and therefore works across DAG gaps.
+///
+/// # Errors
+///
+/// [`DepthError::CountBound`] when the claimed depth exceeds the bound.
+pub fn check_depth_bound<Id>(depth: u64, count: u64) -> Result<(), DepthError<Id>> {
+    if depth > count.saturating_add(1) {
+        return Err(DepthError::CountBound { depth, count });
+    }
+    Ok(())
 }
 
 /// Checks `event.depth() == 1 + max(prev depth)`.
@@ -152,6 +184,29 @@ where
     })
 }
 
+/// Checks the single-hop depth rule and the causal-count bound together.
+///
+/// This is the acceptance-time helper for a room version that adopts MSC4511C:
+/// pass the validated parent events and the event's validated causal-set count.
+///
+/// # Errors
+///
+/// Returns the [`DepthError`] from [`check_event_depth`] or
+/// [`check_depth_bound`].
+pub fn check_event_depth_with_count<Id, C, E>(
+    event: &E,
+    events: &impl EventProvider<Id, C, E>,
+    causal_count: u64,
+) -> Result<(), DepthError<Id>>
+where
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+{
+    check_event_depth(event, events)?;
+    check_depth_bound(event.depth(), causal_count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,7 +251,10 @@ mod tests {
         let m = depths(&[("c", u64::MAX)]);
         assert_eq!(
             exp(&["c"], &m),
-            Err(DepthError::InvalidDepth { actual: u64::MAX })
+            Err(DepthError::InvalidPrevDepth {
+                id: "c",
+                actual: u64::MAX,
+            })
         );
     }
 
@@ -257,6 +315,54 @@ mod tests {
         assert_eq!(
             check_depth(&non_create_empty, false, |_| None),
             Err(DepthError::EmptyPrevEvents)
+        );
+        let create_depth_two = Ev {
+            id: "c",
+            depth: 2,
+            prev: alloc::vec::Vec::new(),
+        };
+        assert_eq!(
+            check_depth(&create_depth_two, true, |_| None),
+            Err(DepthError::Mismatch {
+                expected: 1,
+                actual: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn invalid_parent_depth_is_named() {
+        let m = depths(&[("zero", 0), ("max", MAX_SAFE_JSON_INTEGER)]);
+        let child = Ev {
+            id: "e",
+            depth: 2,
+            prev: alloc::vec!["zero"],
+        };
+        assert_eq!(
+            check_depth(&child, false, |id| m.get(id).copied()),
+            Err(DepthError::InvalidPrevDepth {
+                id: "zero",
+                actual: 0,
+            })
+        );
+        let child = Ev {
+            id: "e",
+            depth: MAX_SAFE_JSON_INTEGER,
+            prev: alloc::vec!["max"],
+        };
+        assert_eq!(
+            check_depth(&child, false, |id| m.get(id).copied()),
+            Err(DepthError::Overflow)
+        );
+    }
+
+    #[test]
+    fn causal_count_bounds_depth() {
+        assert_eq!(check_depth_bound::<()>(1, 0), Ok(()));
+        assert_eq!(check_depth_bound::<()>(2, 1), Ok(()));
+        assert_eq!(
+            check_depth_bound::<()>(3, 1),
+            Err(DepthError::CountBound { depth: 3, count: 1 })
         );
     }
 
