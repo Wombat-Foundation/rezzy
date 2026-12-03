@@ -108,9 +108,11 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
     }
 }
 
-/// Checks rule 4: `depth <= count + 1` for a validated causal-set count.
+/// Applies the fail-fast invariant `depth - 1 <= count`.
 ///
-/// This needs no predecessor data and therefore works across DAG gaps.
+/// Valid events satisfy this as a consequence of the depth rule and causal-set
+/// recurrence. The check may reject an event before fetching predecessors,
+/// even when `count` is unvalidated; passing the check proves nothing.
 ///
 /// # Errors
 ///
