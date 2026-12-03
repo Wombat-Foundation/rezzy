@@ -80,6 +80,9 @@ impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
 /// The depth an event with these parents must claim: `1 + max(prev depth)`,
 /// or `1` with no parents (`m.room.create`).
 ///
+/// An empty predecessor list returns `Ok(1)`; callers must separately check
+/// that the event is `m.room.create` with the required empty state key.
+///
 /// # Errors
 ///
 /// [`DepthError::MissingPrev`] if `prev_depth` returns `None` for a parent;
@@ -179,9 +182,16 @@ where
     C: EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
-    check_depth(event, event.event_type() == "m.room.create", |id| {
-        events.get_event(id).map(DagNode::depth)
-    })
+    let event_type = event.event_type();
+    check_depth(
+        event,
+        is_msc4511_create(&event_type, event.state_key()),
+        |id| events.get_event(id).map(DagNode::depth),
+    )
+}
+
+fn is_msc4511_create(event_type: &str, state_key: Option<&str>) -> bool {
+    event_type == "m.room.create" && state_key == Some("")
 }
 
 /// Checks the single-hop depth rule and the causal-count bound together.
@@ -203,8 +213,8 @@ where
     C: EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
-    check_event_depth(event, events)?;
-    check_depth_bound(event.depth(), causal_count)
+    check_depth_bound(event.depth(), causal_count)?;
+    check_event_depth(event, events)
 }
 
 #[cfg(test)]
@@ -328,6 +338,28 @@ mod tests {
                 actual: 2,
             })
         );
+        assert_eq!(
+            check_depth(
+                &Ev {
+                    id: "c",
+                    depth: MAX_SAFE_JSON_INTEGER + 1,
+                    prev: alloc::vec::Vec::new(),
+                },
+                true,
+                |_| None,
+            ),
+            Err(DepthError::InvalidDepth {
+                actual: MAX_SAFE_JSON_INTEGER + 1,
+            })
+        );
+    }
+
+    #[test]
+    fn create_requires_the_empty_state_key() {
+        assert!(is_msc4511_create("m.room.create", Some("")));
+        assert!(!is_msc4511_create("m.room.create", None));
+        assert!(!is_msc4511_create("m.room.create", Some("not-empty")));
+        assert!(!is_msc4511_create("m.room.message", Some("")));
     }
 
     #[test]
