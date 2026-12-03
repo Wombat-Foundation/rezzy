@@ -2463,8 +2463,10 @@ pub mod causal {
     /// proved against a maximal predecessor, and each maximal predecessor gets
     /// one chain of non-inclusion proofs ending at the same union root.
     ///
-    /// Runs in `O(k log k)` for key collection plus one proof and insertion per
-    /// key in `K \ C(Q)` across the maximal chains.
+    /// Builder only: runs in `O(k² · depth + n log n + m · n · depth)`, where
+    /// `k` is the number of predecessors, `n` the distinct union keys,
+    /// and `m` is the number of maximal predecessors. Key collection sorts the
+    /// union, then each maximal chain scans it and performs tree operations.
     ///
     /// # Errors
     ///
@@ -2936,20 +2938,13 @@ pub mod causal {
                 if !required.contains(key) {
                     return Err(UnionWitnessError::MemberNotInserted);
                 }
-                if !proved.insert(*key) {
-                    return Err(UnionWitnessError::DuplicateMemberProof);
-                }
+                proved.insert(*key);
             }
             let (Some(root), Some(count)) = (predecessor.root, predecessor.count) else {
                 return Err(UnionWitnessError::PredecessorMismatch);
             };
             if !verify_multiproof_for_keys(&batch.proof, &keys, root, count).unwrap_or(false) {
                 return Err(UnionWitnessError::MemberClaimMismatch);
-            }
-            for key in keys {
-                if !inserted.contains(&key) {
-                    return Err(UnionWitnessError::MemberNotInserted);
-                }
             }
         }
         if !required.is_subset(&proved) {
@@ -4668,13 +4663,40 @@ pub mod causal {
             );
 
             let mut duplicate_key = witness.clone();
-            let duplicate_query = duplicate_key.members[0].proof.queries[0];
-            duplicate_key.members[0].proof.queries.push(duplicate_query);
+            duplicate_key.members.push(duplicate_key.members[0].clone());
             assert_eq!(
                 verify_union_witness(&duplicate_key, &trusted, expected.root(), expected.count())
                     .unwrap_err(),
                 UnionWitnessError::DuplicateMemberProof
             );
+        }
+
+        #[test]
+        fn union_witness_chunks_large_member_multiproofs() {
+            let p = key(0xF1);
+            let q = key(0xF2);
+            let remote_keys = keys(0xA551_1100, MAX_MULTIPROOF_QUERIES + 1);
+            let left = CausalSet::empty();
+            let right = build(&remote_keys);
+            let witness = build_union_witness(&[(p, left.clone()), (q, right.clone())]).unwrap();
+            let target = left.union(&right).insert(p).insert(q);
+
+            assert_eq!(witness.members.len(), 2);
+            assert_eq!(
+                witness
+                    .members
+                    .iter()
+                    .map(|batch| batch.proof.queries.len())
+                    .collect::<Vec<_>>(),
+                [MAX_MULTIPROOF_QUERIES, 1]
+            );
+            verify_union_witness(
+                &witness,
+                &witness.predecessors,
+                target.root(),
+                target.count(),
+            )
+            .unwrap();
         }
 
         #[test]
