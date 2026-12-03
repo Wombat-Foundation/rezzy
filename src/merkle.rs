@@ -1863,18 +1863,64 @@ pub mod causal {
         internals: usize,
     }
 
-    fn count_multiproof_shape(node: &MultiproofNode, counts: &mut MultiproofCounts) {
+    fn count_multiproof_shape(
+        node: &MultiproofNode,
+        counts: &mut MultiproofCounts,
+        query_count: usize,
+        parent_depth: Option<u8>,
+        remaining_internals: &mut usize,
+    ) -> Result<(), MultiproofError> {
         match node {
-            MultiproofNode::Leaf { .. } | MultiproofNode::DivergedBranch { .. } => {
+            MultiproofNode::Leaf { .. } => {
                 counts.terminals = counts.terminals.saturating_add(1);
+                if counts.terminals > query_count {
+                    return Err(MultiproofError::TooLarge);
+                }
             }
-            MultiproofNode::InternalBranch { left, right, .. } => {
+            MultiproofNode::DivergedBranch { depth, .. } => {
+                let depth = usize::from(*depth);
+                if depth == 0 || depth >= CAUSAL_DEPTH {
+                    return Err(MultiproofError::InvalidDepth);
+                }
+                if parent_depth.is_some_and(|parent| depth <= usize::from(parent).saturating_add(1))
+                {
+                    return Err(MultiproofError::InvalidDivergence);
+                }
+                counts.terminals = counts.terminals.saturating_add(1);
+                if counts.terminals > query_count {
+                    return Err(MultiproofError::TooLarge);
+                }
+            }
+            MultiproofNode::InternalBranch { depth, left, right } => {
+                if usize::from(*depth) >= CAUSAL_DEPTH {
+                    return Err(MultiproofError::InvalidDepth);
+                }
+                if parent_depth.is_some_and(|parent| *depth <= parent) {
+                    return Err(MultiproofError::InvalidDepth);
+                }
+                if *remaining_internals == 0 {
+                    return Err(MultiproofError::TooLarge);
+                }
+                *remaining_internals = remaining_internals.saturating_sub(1);
                 counts.internals = counts.internals.saturating_add(1);
-                count_multiproof_shape(left, counts);
-                count_multiproof_shape(right, counts);
+                count_multiproof_shape(
+                    left,
+                    counts,
+                    query_count,
+                    Some(*depth),
+                    remaining_internals,
+                )?;
+                count_multiproof_shape(
+                    right,
+                    counts,
+                    query_count,
+                    Some(*depth),
+                    remaining_internals,
+                )?;
             }
             MultiproofNode::Empty | MultiproofNode::Witness { .. } => {}
         }
+        Ok(())
     }
 
     fn check_multiproof_shape(
@@ -1882,8 +1928,15 @@ pub mod causal {
         query_count: usize,
     ) -> Result<(), MultiproofError> {
         let mut counts = MultiproofCounts::default();
-        count_multiproof_shape(node, &mut counts);
         let max_internals = MAX_MULTIPROOF_INTERNALS_PER_QUERY.saturating_mul(query_count);
+        let mut remaining_internals = max_internals;
+        count_multiproof_shape(
+            node,
+            &mut counts,
+            query_count,
+            None,
+            &mut remaining_internals,
+        )?;
         if counts.terminals > query_count || counts.internals > max_internals {
             return Err(MultiproofError::TooLarge);
         }
@@ -3130,6 +3183,14 @@ pub mod causal {
             set
         }
 
+        fn build_incremental(keys: &[Hash]) -> CausalSet {
+            let mut set = CausalSet::empty();
+            for key in keys {
+                set.insert_mut(*key);
+            }
+            set
+        }
+
         fn root_ptr(set: &CausalSet) -> &NodePtr {
             set.root.as_ref().expect("expected a non-empty set")
         }
@@ -3246,7 +3307,7 @@ pub mod causal {
             let mut with_dupes = keys.clone();
             with_dupes.extend_from_slice(&keys[..20]);
             let bulk = CausalSet::from_keys(with_dupes);
-            let inserted = build(&keys);
+            let inserted = build_incremental(&keys);
             assert_eq!(bulk.root(), inserted.root());
             assert_eq!(bulk.count(), inserted.count());
             assert!(bulk.contains(&keys[0]));
@@ -3256,13 +3317,13 @@ pub mod causal {
         fn insert_order_matches_independent_oracle() {
             let keys = keys(0x4511_CAFE, 256);
             let expected = oracle_root(keys.clone());
-            let forward = build(&keys);
+            let forward = build_incremental(&keys);
             let mut reversed = keys.clone();
             reversed.reverse();
-            let reverse = build(&reversed);
+            let reverse = build_incremental(&reversed);
             let mut interleaved = keys.clone();
             interleaved.sort_unstable_by_key(|key| key[0]);
-            let interleaved = build(&interleaved);
+            let interleaved = build_incremental(&interleaved);
 
             for set in [&forward, &reverse, &interleaved] {
                 assert_eq!((set.root(), set.count()), expected);

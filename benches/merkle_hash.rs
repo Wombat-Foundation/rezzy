@@ -63,8 +63,11 @@ fn hashes() -> Vec<(&'static str, HashFn)> {
 fn load_only() -> HashFn {
     Box::new(|b: &[u8]| {
         let mut o = [0_u8; 32];
-        o[..8].copy_from_slice(&b[..8]);
-        o[0] ^= b[b.len() - 1];
+        for chunk in b.chunks(o.len()) {
+            for (dst, src) in o.iter_mut().zip(chunk) {
+                *dst ^= *src;
+            }
+        }
         o
     })
 }
