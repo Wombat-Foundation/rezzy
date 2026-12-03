@@ -4734,8 +4734,18 @@ pub mod causal {
                 UnionWitnessError::PredecessorMismatch
             );
 
-            // Maximal entries must carry the authenticated commitment.
-            let mut missing_trusted = witness.predecessors.clone();
+            // Maximal entries must carry the authenticated commitment. Use a
+            // two-sided fork so there are no covers; otherwise the cover check
+            // rejects the missing root before the role check runs.
+            let bridge = key(0xB2);
+            let left = build(&[ancestor, bridge]);
+            let right = build(&[bridge, key(0xC3)]);
+            let fork =
+                build_union_witness(&[(maximal_id, left.clone()), (covered_id, right.clone())])
+                    .unwrap();
+            let fork_expected = left.union(&right).insert(maximal_id).insert(covered_id);
+            assert!(fork.covers.is_empty());
+            let mut missing_trusted = fork.predecessors.clone();
             let maximal_position = missing_trusted
                 .iter()
                 .position(|predecessor| predecessor.id == maximal_id)
@@ -4744,10 +4754,10 @@ pub mod causal {
             missing_trusted[maximal_position].count = None;
             assert_eq!(
                 verify_union_witness(
-                    &witness,
+                    &fork,
                     &missing_trusted,
-                    expected.root(),
-                    expected.count()
+                    fork_expected.root(),
+                    fork_expected.count()
                 )
                 .unwrap_err(),
                 UnionWitnessError::PredecessorMismatch

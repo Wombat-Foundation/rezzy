@@ -777,6 +777,12 @@ fn fixture_json(cases: &[Case]) -> String {
         JsonValue::from("msc4511-causal-multiproof-vectors"),
     );
     root.insert("version".to_string(), JsonValue::from(1_u64));
+    // The expected-error strings in `cases` are the errors returned by this
+    // entry point, not by the key-only verifier.
+    root.insert(
+        "error_source".to_string(),
+        JsonValue::from("verify_multiproof_queries"),
+    );
     let mut json_cases = Vec::with_capacity(cases.len());
     for case in cases {
         let mut object = JsonObject::new();

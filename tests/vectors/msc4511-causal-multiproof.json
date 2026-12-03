@@ -653,6 +653,7 @@
       "set_keys_hex": []
     }
   ],
+  "error_source": "verify_multiproof_queries",
   "format": "msc4511-causal-multiproof-vectors",
   "version": 1
 }
