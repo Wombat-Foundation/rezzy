@@ -174,6 +174,11 @@ fn structural_bundle_rebuilds_event_root_and_requires_create_proof_at_base() {
         });
     let long_root = structural_bundle_event_root(&long_path);
     assert!(!merkle::verify_structural_bundle(&long_path, long_root, true).unwrap());
+
+    let mut flipped_side = merkle::StructuralBundle { ..bundle.clone() };
+    flipped_side.create_header_proof.as_mut().unwrap().state_key[1].side = Side::Left;
+    let flipped_root = structural_bundle_event_root(&flipped_side);
+    assert!(!merkle::verify_structural_bundle(&flipped_side, flipped_root, true).unwrap());
 }
 
 #[test]
@@ -191,6 +196,16 @@ fn structural_bundle_enforces_non_create_state_rules() {
     zero_depth.depth_state = 0;
     let id = structural_bundle_event_root(&zero_depth);
     assert!(!merkle::verify_structural_bundle(&zero_depth, id, true).unwrap());
+
+    let mut one_depth = state.clone();
+    one_depth.depth_state = 1;
+    let id = structural_bundle_event_root(&one_depth);
+    assert!(!merkle::verify_structural_bundle(&one_depth, id, true).unwrap());
+
+    let mut parent_depth = state.clone();
+    parent_depth.depth = 1;
+    let id = structural_bundle_event_root(&parent_depth);
+    assert!(!merkle::verify_structural_bundle(&parent_depth, id, true).unwrap());
 
     let with_base_proof = merkle::StructuralBundle {
         create_header_proof: Some(merkle::CreateHeaderProof {
@@ -219,6 +234,12 @@ fn structural_bundle_enforces_non_create_state_rules() {
     let plain_root = structural_bundle_event_root(&plain);
     assert!(merkle::verify_structural_bundle(&plain, plain_root, false).unwrap());
     assert!(!merkle::verify_structural_bundle(&plain, plain_root, true).unwrap());
+
+    let mut base_depth = plain.clone();
+    base_depth.depth = 1;
+    base_depth.causal_set.count = 0;
+    let id = structural_bundle_event_root(&base_depth);
+    assert!(!merkle::verify_structural_bundle(&base_depth, id, false).unwrap());
 
     let mut present_depth = plain.clone();
     present_depth.depth_state = 1;

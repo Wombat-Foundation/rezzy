@@ -560,14 +560,17 @@ pub fn verify_structural_bundle(
         let Some(proof) = &bundle.create_header_proof else {
             return Ok(false);
         };
+        let expected_state_depth = u64::from(state_dag);
         if bundle.depth != 1
+            || bundle.depth_state != expected_state_depth
+            || !bundle.prev_state_events.is_empty()
             || bundle.causal_set.root != causal::EMPTY_HASH
             || bundle.causal_set.count != 0
             // In the fixed seven-leaf header tree, `type` is leaf 6 and
-            // `state_key` is leaf 5: their RFC 6962 paths are exactly 2 and
-            // 3 steps under the largest-power-of-two split.
-            || proof.event_type.len() != 2
-            || proof.state_key.len() != 3
+            // `state_key` is leaf 5: under the largest-power-of-two split
+            // their sibling sides are exactly [L, L] and [L, R, L].
+            || !path_sides_are(&proof.event_type, &[Side::Left, Side::Left])
+            || !path_sides_are(&proof.state_key, &[Side::Left, Side::Right, Side::Left])
             || !verify_create_header_proof(proof)?
         {
             return Ok(false);
@@ -581,17 +584,17 @@ pub fn verify_structural_bundle(
         {
             return Ok(false);
         }
-        let expected_state_depth = u64::from(state_dag);
-        if bundle.depth_state != expected_state_depth || !bundle.prev_state_events.is_empty() {
-            return Ok(false);
-        }
     } else {
         if bundle.create_header_proof.is_some() {
             return Ok(false);
         }
+        // Every parent has depth >= 1, so a non-create event has depth >= 2.
+        if bundle.depth < 2 {
+            return Ok(false);
+        }
         if state_dag {
             if bundle.prev_state_events.is_empty()
-                || bundle.depth_state == 0
+                || bundle.depth_state < 2
                 || bundle.depth_state > crate::basespec::event_types::MAX_SAFE_JSON_INTEGER
             {
                 return Ok(false);
@@ -619,6 +622,14 @@ pub fn verify_structural_bundle(
         body_root: bundle.body_root,
     });
     Ok(root == expected_event_root)
+}
+
+fn path_sides_are(path: &[ProofStep], sides: &[Side]) -> bool {
+    path.len() == sides.len()
+        && path
+            .iter()
+            .zip(sides)
+            .all(|(step, side)| step.side == *side)
 }
 
 fn verify_create_header_proof(proof: &CreateHeaderProof) -> Result<bool, MerkleError> {
