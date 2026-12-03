@@ -294,7 +294,7 @@
       "queries": [
         {
           "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-          "kind": "non_inclusion"
+          "kind": "inclusion"
         }
       ],
       "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",

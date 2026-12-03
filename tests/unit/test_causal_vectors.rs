@@ -310,7 +310,7 @@ fn build_structure_cases() -> Vec<Case> {
     shallow[0] = 0x80;
     let mut cases = vec![invalid_case(
         "nested-empty",
-        &[(key(0xA1), 1)],
+        &[(key(0xA1), 0)],
         &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Empty),
