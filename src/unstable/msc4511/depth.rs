@@ -116,7 +116,7 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
 ///
 /// [`DepthError::CountBound`] when the claimed depth exceeds the bound.
 pub fn check_depth_bound<Id>(depth: u64, count: u64) -> Result<(), DepthError<Id>> {
-    if depth > count.saturating_add(1) {
+    if depth.saturating_sub(1) > count {
         return Err(DepthError::CountBound { depth, count });
     }
     Ok(())
@@ -363,8 +363,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_actual_depth_is_rejected() {
+        let m = depths(&[("a", 1)]);
+        let too_large = Ev {
+            id: "e",
+            depth: MAX_SAFE_JSON_INTEGER + 1,
+            prev: alloc::vec!["a"],
+        };
+        assert_eq!(
+            check_depth(&too_large, false, |id| m.get(id).copied()),
+            Err(DepthError::InvalidDepth {
+                actual: MAX_SAFE_JSON_INTEGER + 1,
+            })
+        );
+    }
+
+    #[test]
     fn invalid_parent_depth_is_named() {
-        let m = depths(&[("zero", 0), ("max", MAX_SAFE_JSON_INTEGER)]);
+        let m = depths(&[
+            ("zero", 0),
+            ("max", MAX_SAFE_JSON_INTEGER),
+            ("over", MAX_SAFE_JSON_INTEGER + 1),
+        ]);
         let child = Ev {
             id: "e",
             depth: 2,
@@ -385,6 +405,18 @@ mod tests {
         assert_eq!(
             check_depth(&child, false, |id| m.get(id).copied()),
             Err(DepthError::Overflow)
+        );
+        let child = Ev {
+            id: "e",
+            depth: 2,
+            prev: alloc::vec!["over"],
+        };
+        assert_eq!(
+            check_depth(&child, false, |id| m.get(id).copied()),
+            Err(DepthError::InvalidPrevDepth {
+                id: "over",
+                actual: MAX_SAFE_JSON_INTEGER + 1,
+            })
         );
     }
 
