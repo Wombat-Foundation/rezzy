@@ -4533,75 +4533,58 @@ pub mod causal {
         }
 
         #[test]
-        #[allow(clippy::many_single_char_names)]
-        fn union_witness_handles_linear_covered_and_fork_shapes() {
-            let a = key(0xA1);
-            let b = key(0xB2);
-            let c = key(0xC3);
-            let p = key(0xE1);
-            let s = key(0xE2);
-            let q = key(0xE3);
+        fn union_witness_handles_linear_and_covered_shapes() {
+            let ancestor_a = key(0xA1);
+            let ancestor_b = key(0xB2);
+            let predecessor_id = key(0xE1);
+            let covered_id = key(0xE2);
 
             // Single parent: K = C(P) ∪ {P}.
-            let single = build_union_witness(&[(p, build(&[a, b]))]).unwrap();
+            let single =
+                build_union_witness(&[(predecessor_id, build(&[ancestor_a, ancestor_b]))]).unwrap();
             let trusted: Vec<UnionPredecessor> = single.predecessors.clone();
-            let expected = build(&[a, b]).insert(p);
+            let expected = build(&[ancestor_a, ancestor_b]).insert(predecessor_id);
             verify_union_witness(&single, &trusted, expected.root(), expected.count()).unwrap();
             assert_eq!(single.chains.len(), 1);
             assert_eq!(single.chains[0].inserts.len(), 1);
 
             // State-DAG: S is covered by P, and C(S) ⊆ C(P).
-            let covered = build_union_witness(&[(p, build(&[a, s])), (s, build(&[a]))]).unwrap();
+            let covered = build_union_witness(&[
+                (predecessor_id, build(&[ancestor_a, covered_id])),
+                (covered_id, build(&[ancestor_a])),
+            ])
+            .unwrap();
             let trusted: Vec<UnionPredecessor> = covered
                 .predecessors
                 .iter()
-                .map(|predecessor| UnionPredecessor {
-                    id: predecessor.id,
-                    root: if predecessor.id == p {
-                        predecessor.root
+                .map(|entry| UnionPredecessor {
+                    id: entry.id,
+                    root: if entry.id == predecessor_id {
+                        entry.root
                     } else {
                         None
                     },
-                    count: if predecessor.id == p {
-                        predecessor.count
+                    count: if entry.id == predecessor_id {
+                        entry.count
                     } else {
                         None
                     },
                 })
                 .collect();
-            let expected = build(&[a, s]).insert(p);
+            let expected = build(&[ancestor_a, covered_id]).insert(predecessor_id);
             assert_eq!(covered.chains.len(), 1);
             assert_eq!(covered.covers.len(), 1);
             verify_union_witness(&covered, &trusted, expected.root(), expected.count()).unwrap();
 
-            // A verifier with full history supplies every root, including the
-            // covered predecessor's. The witness still omits that covered root.
-            let p_set = build(&[a, s]);
-            let s_set = build(&[a]);
-            let full_trusted = vec![
-                UnionPredecessor {
-                    id: p,
-                    root: Some(p_set.root()),
-                    count: Some(p_set.count()),
-                },
-                UnionPredecessor {
-                    id: s,
-                    root: Some(s_set.root()),
-                    count: Some(s_set.count()),
-                },
-            ];
-            verify_union_witness(&covered, &full_trusted, expected.root(), expected.count())
-                .unwrap();
-
             let mut member_against_covered = covered.clone();
             member_against_covered.members.push(UnionMemberBatch {
-                against: s,
+                against: covered_id,
                 proof: CausalMultiproof {
                     queries: vec![MultiproofQuery {
-                        key: a,
+                        key: ancestor_a,
                         kind: CausalQueryKind::Inclusion,
                     }],
-                    root: MultiproofNode::Leaf { key: a },
+                    root: MultiproofNode::Leaf { key: ancestor_a },
                 },
             });
             assert_eq!(
@@ -4614,20 +4597,37 @@ pub mod causal {
                 .unwrap_err(),
                 UnionWitnessError::MemberAgainstNotMaximal
             );
+        }
 
-            // Two-sided fork: both parents are maximal, and each chain inserts
-            // ordinary keys from the other side, so member proofs are needed.
-            let left = build(&[a, b]);
-            let right = build(&[b, c]);
-            let fork = build_union_witness(&[(p, left.clone()), (q, right.clone())]).unwrap();
+        #[test]
+        fn union_witness_handles_a_two_sided_fork() {
+            let left_only = key(0xA1);
+            let shared = key(0xB2);
+            let right_only = key(0xC3);
+            let left_predecessor = key(0xE1);
+            let right_predecessor = key(0xE3);
+            // Both parents are maximal, so each chain inserts keys from the
+            // other side and requires member proofs.
+            let left = build(&[left_only, shared]);
+            let right = build(&[shared, right_only]);
+            let fork = build_union_witness(&[
+                (left_predecessor, left.clone()),
+                (right_predecessor, right.clone()),
+            ])
+            .unwrap();
             let trusted: Vec<UnionPredecessor> = fork.predecessors.clone();
-            let expected = left.union(&right).insert(p).insert(q);
+            let expected = left
+                .union(&right)
+                .insert(left_predecessor)
+                .insert(right_predecessor);
             assert_eq!(fork.chains.len(), 2);
             assert!(!fork.members.is_empty());
-            assert!(fork.chains.iter().all(|chain| chain
-                .inserts
-                .iter()
-                .any(|insert| insert.key == p || insert.key == q)));
+            assert!(fork.chains.iter().all(|chain| {
+                chain
+                    .inserts
+                    .iter()
+                    .any(|insert| insert.key == left_predecessor || insert.key == right_predecessor)
+            }));
             verify_union_witness(&fork, &trusted, expected.root(), expected.count()).unwrap();
             assert_eq!(
                 verify_union_witness(&fork, &trusted, [0_u8; 32], expected.count()).unwrap_err(),
@@ -4636,55 +4636,58 @@ pub mod causal {
         }
 
         #[test]
-        #[allow(clippy::many_single_char_names)]
         fn union_witness_handles_a_three_parent_merge() {
-            let a = key(0xA1);
-            let b = key(0xB2);
-            let c = key(0xC3);
-            let p = key(0xE1);
-            let q = key(0xE2);
-            let left = build(&[a, b]);
-            let right = build(&[b, c]);
-            let third = build(&[c, key(0xD4)]);
+            let ancestor_a = key(0xA1);
+            let ancestor_b = key(0xB2);
+            let ancestor_c = key(0xC3);
+            let first_predecessor = key(0xE1);
+            let second_predecessor = key(0xE2);
+            let third_predecessor = key(0xE4);
+            let left = build(&[ancestor_a, ancestor_b]);
+            let right = build(&[ancestor_b, ancestor_c]);
+            let third = build(&[ancestor_c, key(0xD4)]);
             let triple = build_union_witness(&[
-                (p, left.clone()),
-                (q, right.clone()),
-                (key(0xE4), third.clone()),
+                (first_predecessor, left.clone()),
+                (second_predecessor, right.clone()),
+                (third_predecessor, third.clone()),
             ])
             .unwrap();
             let trusted: Vec<UnionPredecessor> = triple.predecessors.clone();
             let expected = left
                 .union(&right)
                 .union(&third)
-                .insert(p)
-                .insert(q)
-                .insert(key(0xE4));
+                .insert(first_predecessor)
+                .insert(second_predecessor)
+                .insert(third_predecessor);
             assert_eq!(triple.chains.len(), 3);
             verify_union_witness(&triple, &trusted, expected.root(), expected.count()).unwrap();
         }
 
         #[test]
-        #[allow(clippy::many_single_char_names)]
         fn union_witness_accepts_full_trusted_covered_roots() {
-            let a = key(0xA1);
-            let p = key(0xE1);
-            let s = key(0xE2);
-            let covered = build_union_witness(&[(p, build(&[a, s])), (s, build(&[a]))]).unwrap();
-            let p_set = build(&[a, s]);
-            let s_set = build(&[a]);
+            let ancestor = key(0xA1);
+            let maximal_predecessor = key(0xE1);
+            let covered_predecessor = key(0xE2);
+            let maximal_set = build(&[ancestor, covered_predecessor]);
+            let covered_set = build(&[ancestor]);
+            let covered = build_union_witness(&[
+                (maximal_predecessor, maximal_set.clone()),
+                (covered_predecessor, covered_set.clone()),
+            ])
+            .unwrap();
             let full_trusted = vec![
                 UnionPredecessor {
-                    id: p,
-                    root: Some(p_set.root()),
-                    count: Some(p_set.count()),
+                    id: maximal_predecessor,
+                    root: Some(maximal_set.root()),
+                    count: Some(maximal_set.count()),
                 },
                 UnionPredecessor {
-                    id: s,
-                    root: Some(s_set.root()),
-                    count: Some(s_set.count()),
+                    id: covered_predecessor,
+                    root: Some(covered_set.root()),
+                    count: Some(covered_set.count()),
                 },
             ];
-            let expected = p_set.insert(p);
+            let expected = maximal_set.insert(maximal_predecessor);
             verify_union_witness(&covered, &full_trusted, expected.root(), expected.count())
                 .unwrap();
         }
