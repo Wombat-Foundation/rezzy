@@ -75,6 +75,11 @@ name = "merkle_hash"
 path = "merkle_hash.rs"
 harness = false
 
+[[bench]]
+name = "patricia_ops"
+path = "patricia_ops.rs"
+harness = false
+
 [[test]]
 name = "aesctr_crosscheck"
 path = "aesctr_crosscheck.rs"

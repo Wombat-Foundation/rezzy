@@ -3788,7 +3788,7 @@ pub mod patricia {
 
         /// Inserts every key from `keys` in place.
         ///
-        /// Batches at or above [`BULK_INSERT_THRESHOLD`] are built from a
+        /// Batches at or above `BULK_INSERT_THRESHOLD` are built from a
         /// sorted key list and merged once, which allocates exactly
         /// `2k - 1` nodes instead of rehashing the top levels on every
         /// one of `k` inserts.
