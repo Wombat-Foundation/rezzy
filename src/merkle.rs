@@ -746,6 +746,7 @@ pub mod causal {
         UnmaskedPrefix,
         PrefixMismatch,
         ClaimMismatch,
+        ParentMismatch,
     }
 
     impl fmt::Display for ProofError {
@@ -759,6 +760,7 @@ pub mod causal {
                 Self::UnmaskedPrefix => "divergence prefix is not masked",
                 Self::PrefixMismatch => "proof terminal key or prefix mismatch",
                 Self::ClaimMismatch => "proof claim mismatch",
+                Self::ParentMismatch => "proof does not match the parent root or count",
             };
             f.write_str(message)
         }
@@ -1150,8 +1152,8 @@ pub mod causal {
         /// branches need not be LCAs, and several queries may share one
         /// terminal.
         ///
-        /// Runs in `O(q log q + output_nodes · log q)` for `q` queries and a
-        /// pruned proof tree of `output_nodes` nodes.
+        /// Runs in `O(q log q + V log q)`, where `q` is the query count and
+        /// `V` is the number of visited internal branches (`V <= 256q`).
         ///
         /// # Errors
         ///
@@ -1183,8 +1185,7 @@ pub mod causal {
         /// Builds a multiproof for keys, determining inclusion claims during
         /// the trie walk.
         ///
-        /// Runs in `O(q log q + output_nodes · log q)`, like
-        /// [`Self::multiproof`].
+        /// Runs in `O(q log q + V log q)`, like [`Self::multiproof`].
         ///
         /// # Errors
         ///
@@ -1611,7 +1612,9 @@ pub mod causal {
     /// Structural and claim violations return `Err`; a well-formed proof that
     /// reconstructs a different root or count returns `Ok(false)`.
     ///
-    /// Runs in `O(nodes + q)` for `q` queries and `nodes` in the proof tree.
+    /// Runs in `O(nodes + V log q)` for `q` queries, `V` visited internal
+    /// branches, and `nodes` in the proof tree, including at most `257q`
+    /// BLAKE3 hashes.
     ///
     /// # Errors
     ///
@@ -1940,6 +1943,8 @@ pub mod causal {
     impl CausalMultiproof {
         /// Encodes the proof in the wire format.
         ///
+        /// Runs in `O(nodes + q)` validation plus the encoded body size.
+        ///
         /// # Errors
         ///
         /// Returns [`MultiproofError`] when the query list is invalid or the
@@ -1981,6 +1986,9 @@ pub mod causal {
         }
 
         /// Decodes the wire format, enforcing the full structural shape.
+        ///
+        /// Runs in `O(nodes + V log q)` for `q` queries and `V` visited
+        /// internal branches, including at most `257q` BLAKE3 hashes.
         ///
         /// # Errors
         ///
@@ -2880,6 +2888,141 @@ pub mod causal {
         Ok(hash == root && current_count == count)
     }
 
+    /// Applies a non-inclusion proof as a single-key insertion.
+    ///
+    /// Given a proof that `key` is absent from the set committed by
+    /// `parent_root`/`parent_count`, returns the root and count of
+    /// `parent.insert(*key)` without holding the parent set. The proof already
+    /// carries every sibling needed to fold the new leaf back to the root.
+    ///
+    /// Runs in `O(depth)` hashes, at most `O(depth)` with `depth <= 256`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the proof is malformed for a non-inclusion
+    /// claim, or [`ProofError::ParentMismatch`] when it is well formed but does
+    /// not authenticate `parent_root`/`parent_count`.
+    pub fn apply_insert(
+        key: &Hash,
+        proof: &CausalProof,
+        parent_root: Hash,
+        parent_count: u64,
+    ) -> Result<(Hash, u64), ProofError> {
+        if !verify_proof(
+            key,
+            CausalQueryKind::NonInclusion,
+            proof,
+            parent_root,
+            parent_count,
+        )? {
+            return Err(ProofError::ParentMismatch);
+        }
+
+        let new_leaf_hash = hash_parts(&[CAUSAL_LEAF_DST, key]);
+        let (mut hash, mut count) = match proof.terminal {
+            ProofTerminal::Empty => (new_leaf_hash, 1),
+            ProofTerminal::ForeignLeaf { key: foreign } => {
+                if foreign == *key {
+                    return Err(ProofError::PrefixMismatch);
+                }
+                let depth = first_differing_bit(&foreign, key);
+                let (left_hash, left_count, right_hash, right_count) =
+                    if key_bit(&foreign, depth) == 0 {
+                        (
+                            hash_parts(&[CAUSAL_LEAF_DST, &foreign]),
+                            1,
+                            new_leaf_hash,
+                            1,
+                        )
+                    } else {
+                        (
+                            new_leaf_hash,
+                            1,
+                            hash_parts(&[CAUSAL_LEAF_DST, &foreign]),
+                            1,
+                        )
+                    };
+                (
+                    branch_hash(
+                        depth,
+                        mask_prefix(key, depth),
+                        left_hash,
+                        left_count,
+                        right_hash,
+                        right_count,
+                    ),
+                    2,
+                )
+            }
+            ProofTerminal::DivergedBranch {
+                depth,
+                prefix,
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            } => {
+                let divergence_depth = first_differing_bit(&prefix, key);
+                debug_assert!(divergence_depth < usize::from(depth));
+                let existing_count = left_count
+                    .checked_add(right_count)
+                    .ok_or(ProofError::CountOverflow)?;
+                let existing_hash = branch_hash(
+                    usize::from(depth),
+                    prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                );
+                let (left_hash, left_count, right_hash, right_count) =
+                    if key_bit(&prefix, divergence_depth) == 0 {
+                        (existing_hash, existing_count, new_leaf_hash, 1)
+                    } else {
+                        (new_leaf_hash, 1, existing_hash, existing_count)
+                    };
+                let count = existing_count
+                    .checked_add(1)
+                    .ok_or(ProofError::CountOverflow)?;
+                (
+                    branch_hash(
+                        divergence_depth,
+                        mask_prefix(key, divergence_depth),
+                        left_hash,
+                        left_count,
+                        right_hash,
+                        right_count,
+                    ),
+                    count,
+                )
+            }
+            ProofTerminal::Leaf { .. } => return Err(ProofError::ClaimMismatch),
+        };
+
+        for step in proof.steps.iter().rev() {
+            let depth = usize::from(step.depth);
+            let total = count
+                .checked_add(step.sibling_count)
+                .ok_or(ProofError::CountOverflow)?;
+            let (left_hash, left_count, right_hash, right_count) = if key_bit(key, depth) == 0 {
+                (hash, count, step.sibling_hash, step.sibling_count)
+            } else {
+                (step.sibling_hash, step.sibling_count, hash, count)
+            };
+            hash = branch_hash(
+                depth,
+                mask_prefix(key, depth),
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            );
+            count = total;
+        }
+
+        Ok((hash, count))
+    }
+
     /// Verifies that `key` is included in the supplied causal-set root.
     ///
     /// # Errors
@@ -3535,6 +3678,37 @@ pub mod causal {
                 terminal: ProofTerminal::Leaf { key: other },
             };
             assert_eq!(check(&leaf_mismatch), ProofError::PrefixMismatch);
+        }
+
+        #[test]
+        fn apply_insert_matches_insert_after_a_non_inclusion_proof() {
+            for n in [0_usize, 1, 2, 17, 200] {
+                let members = keys(0x9500_0000 + n as u64, n);
+                let set = build(&members);
+                for key in keys(0x9600_0000 + n as u64, 32) {
+                    let proof = set.prove(&key);
+                    let inserted = set.insert(key);
+                    assert_eq!(
+                        apply_insert(&key, &proof, set.root(), set.count()).unwrap(),
+                        (inserted.root(), inserted.count()),
+                        "apply_insert diverged for n={n}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn apply_insert_rejects_a_foreign_parent_root() {
+            let members = keys(0x9700_0000, 20);
+            let set = build(&members);
+            let key = keys(0x9701_0000, 1)[0];
+            let proof = set.prove(&key);
+            let mut wrong_root = set.root();
+            wrong_root[0] ^= 1;
+            assert_eq!(
+                apply_insert(&key, &proof, wrong_root, set.count()).unwrap_err(),
+                ProofError::ParentMismatch
+            );
         }
 
         #[test]
