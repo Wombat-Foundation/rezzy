@@ -18,7 +18,14 @@ fn empty_causal_set_root_and_count() {
     let empty = CausalSet::empty();
     assert_eq!(empty.count(), 0);
     assert!(empty.is_empty());
-    assert_eq!(empty.root(), rezzy::merkle::causal::EMPTY_HASH);
+    assert_eq!(
+        empty.root(),
+        [
+            0x16, 0xb6, 0x38, 0x38, 0xcc, 0xdc, 0x48, 0xd3, 0x48, 0x06, 0xe8, 0xa4, 0xee, 0xca,
+            0xa8, 0x73, 0x63, 0x4e, 0xa6, 0xee, 0x43, 0xd0, 0x16, 0xb3, 0x4b, 0x28, 0xaa, 0x68,
+            0x12, 0x79, 0xbc, 0xa6,
+        ]
+    );
     assert_eq!(empty.root(), rezzy::merkle::causal::empty_root());
 }
 
@@ -63,7 +70,10 @@ fn inclusion_and_non_inclusion_proofs_round_trip() {
         verify_causal_inclusion(&absent, &proof, root, count).unwrap_err(),
         ProofError::ClaimMismatch
     );
-    assert!(!verify_causal_non_inclusion(&absent, &proof, root, count + 1).unwrap_or(false));
+    assert_eq!(
+        verify_causal_non_inclusion(&absent, &proof, root, count + 1),
+        Ok(false)
+    );
 }
 
 #[test]
@@ -71,11 +81,10 @@ fn tampered_inclusion_proof_does_not_verify() {
     let member = key(0x44);
     let causal = set(&[member, key(0x55)]);
     let mut proof = causal.prove(&member);
-    if let Some(step) = proof.steps.first_mut() {
-        step.sibling_hash[0] ^= 1;
-    }
-    assert!(
-        !verify_causal_inclusion(&member, &proof, causal.root(), causal.count()).unwrap_or(false)
+    proof.steps[0].sibling_hash[0] ^= 1;
+    assert_eq!(
+        verify_causal_inclusion(&member, &proof, causal.root(), causal.count()),
+        Ok(false)
     );
 }
 

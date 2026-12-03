@@ -583,7 +583,6 @@ fn hash_parts_streaming(parts: &[&[u8]]) -> Hash {
 /// canonical `Empty`/`Leaf`/`Branch` tree in immutable `Arc` form. A
 /// branch commits its absolute `[0, d)` prefix, both child hashes and both
 /// child counts, so non-inclusion can stop at a diverged branch.
-///
 pub mod causal {
     use super::{hash_parts, Hash, UnsignedRoot};
     use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -1894,7 +1893,9 @@ pub mod causal {
         /// # Errors
         ///
         /// Returns [`MultiproofError`] for malformed headers, tags, lengths,
-        /// depths, prefixes, counts, node counts, or trailing bytes.
+        /// depths, prefixes, counts, node counts, or trailing bytes, and for
+        /// a tree that fails the same query-routing, minimality, divergence,
+        /// and claim checks that [`Self::encode`] enforces.
         pub fn decode(bytes: &[u8]) -> Result<Self, MultiproofError> {
             let mut reader = ByteReader::new(bytes);
             let query_count = usize::from(reader.read_u16()?);
@@ -2789,11 +2790,6 @@ pub mod causal {
     ///
     /// # Errors
     ///
-    /// Returns [`ProofError`] for a malformed proof or a proof that claims the
-    /// wrong query kind.
-    ///
-    /// # Errors
-    ///
     /// Returns [`ProofError`] when the proof is malformed or claims the
     /// opposite inclusion outcome. A well-formed proof for another root or
     /// count returns `Ok(false)`.
@@ -2807,11 +2803,6 @@ pub mod causal {
     }
 
     /// Verifies that `key` is absent from the supplied causal-set root.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ProofError`] for a malformed proof or a proof that claims the
-    /// wrong query kind.
     ///
     /// # Errors
     ///
