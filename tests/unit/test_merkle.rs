@@ -26,23 +26,19 @@ fn sample_header() -> Header {
     }
 }
 
-fn structural_bundle_event_id(bundle: &merkle::StructuralBundle) -> String {
-    let root = merkle::event_root(&EventRootParts {
+fn structural_bundle_event_root(bundle: &merkle::StructuralBundle) -> merkle::Hash {
+    merkle::event_root_from_body_root(&merkle::EventRootFromBodyParts {
         depth: bundle.depth,
         depth_state: bundle.depth_state,
         prev_events_hash: PrevEventsHash(
             merkle::event_id_list_hash("prev_events", &bundle.prev_events).unwrap(),
         ),
-        auth_events_hash: AuthEventsHash(bundle.auth_events_hash),
         state_predecessors_hash: StatePredecessorsHash(
             merkle::event_id_list_hash("prev_state_events", &bundle.prev_state_events).unwrap(),
         ),
         causal_set: bundle.causal_set,
-        event_header_root: merkle::EventHeaderRoot(bundle.event_header_root),
-        content_hash: ContentHash(bundle.content_hash),
-        other_signed_fields_hash: OtherSignedFieldsHash(bundle.other_signed_fields_hash),
-    });
-    merkle::event_id(root)
+        body_root: bundle.body_root,
+    })
 }
 
 fn create_bundle(state_dag: bool) -> merkle::StructuralBundle {
@@ -67,6 +63,20 @@ fn create_bundle(state_dag: bool) -> merkle::StructuralBundle {
     .unwrap();
     let (event_type, _) = merkle::leaf_path(&header_fields, "type").unwrap();
     let (state_key, _) = merkle::leaf_path(&header_fields, "state_key").unwrap();
+    let auth_events_hash = merkle::component_hash("auth_events", &json!([])).unwrap();
+    let content_hash = merkle::content_hash(
+        merkle::redacted_content_hash(&json!({})).unwrap(),
+        merkle::redactable_content_hash(&json!({})).unwrap(),
+    )
+    .0;
+    let other_signed_fields_hash =
+        merkle::component_hash("other_signed_fields", &json!({})).unwrap();
+    let body_root = merkle::body_root(
+        auth_events_hash,
+        header.0,
+        content_hash,
+        other_signed_fields_hash,
+    );
     merkle::StructuralBundle {
         depth: 1,
         depth_state: u64::from(state_dag),
@@ -76,18 +86,14 @@ fn create_bundle(state_dag: bool) -> merkle::StructuralBundle {
             root: merkle::causal::CausalSet::empty().root(),
             count: 0,
         },
-        auth_events_hash: merkle::component_hash("auth_events", &json!([])).unwrap(),
-        event_header_root: header.0,
-        content_hash: merkle::content_hash(
-            merkle::redacted_content_hash(&json!({})).unwrap(),
-            merkle::redactable_content_hash(&json!({})).unwrap(),
-        )
-        .0,
-        other_signed_fields_hash: merkle::component_hash("other_signed_fields", &json!({}))
-            .unwrap(),
+        body_root,
         create_header_proof: Some(merkle::CreateHeaderProof {
             event_type,
             state_key,
+            auth_events_hash,
+            event_header_root: header.0,
+            content_hash,
+            other_signed_fields_hash,
         }),
     }
 }
@@ -106,78 +112,123 @@ fn non_create_bundle(state_dag: bool) -> merkle::StructuralBundle {
             root: [0x55; 32],
             count: 2,
         },
-        auth_events_hash: [0x66; 32],
-        event_header_root: [0x77; 32],
-        content_hash: [0x88; 32],
-        other_signed_fields_hash: [0x99; 32],
+        body_root: [0xAA; 32],
         create_header_proof: None,
     }
 }
 
 #[test]
-fn structural_bundle_rebuilds_event_id_and_requires_create_proof_at_base() {
+fn structural_bundle_rebuilds_event_root_and_requires_create_proof_at_base() {
     let bundle = create_bundle(true);
-    let event_id = structural_bundle_event_id(&bundle);
-    assert!(merkle::verify_structural_bundle(&bundle, &event_id, true).unwrap());
+    let event_root = structural_bundle_event_root(&bundle);
+    assert!(merkle::verify_structural_bundle(&bundle, event_root, true).unwrap());
 
     let plain = create_bundle(false);
-    let plain_id = structural_bundle_event_id(&plain);
-    assert!(merkle::verify_structural_bundle(&plain, &plain_id, false).unwrap());
+    let plain_root = structural_bundle_event_root(&plain);
+    assert!(merkle::verify_structural_bundle(&plain, plain_root, false).unwrap());
 
     let without_create_proof = merkle::StructuralBundle {
         create_header_proof: None,
         ..bundle.clone()
     };
-    assert!(!merkle::verify_structural_bundle(&without_create_proof, &event_id, true).unwrap());
-    let wrong_create_proof = merkle::StructuralBundle {
-        create_header_proof: Some(merkle::CreateHeaderProof {
-            event_type: Vec::new(),
-            state_key: Vec::new(),
-        }),
-        ..bundle
+    assert!(!merkle::verify_structural_bundle(&without_create_proof, event_root, true).unwrap());
+
+    let mut wrong_create_proof = merkle::StructuralBundle { ..bundle.clone() };
+    let proof = wrong_create_proof.create_header_proof.as_mut().unwrap();
+    proof.event_type.clear();
+    proof.state_key.clear();
+    assert!(!merkle::verify_structural_bundle(&wrong_create_proof, event_root, true).unwrap());
+
+    let mut short_path = merkle::StructuralBundle { ..bundle.clone() };
+    short_path
+        .create_header_proof
+        .as_mut()
+        .unwrap()
+        .event_type
+        .pop();
+    let short_root = structural_bundle_event_root(&short_path);
+    assert!(!merkle::verify_structural_bundle(&short_path, short_root, true).unwrap());
+
+    let mut mismatched_body = merkle::StructuralBundle { ..bundle.clone() };
+    mismatched_body.body_root = [0x01; 32];
+    let mismatched_root = structural_bundle_event_root(&mismatched_body);
+    assert!(!merkle::verify_structural_bundle(&mismatched_body, mismatched_root, true).unwrap());
+
+    let mut nonempty_causal = merkle::StructuralBundle { ..bundle.clone() };
+    nonempty_causal.causal_set = CausalSetCommitment {
+        root: [0x11; 32],
+        count: 1,
     };
-    assert!(!merkle::verify_structural_bundle(&wrong_create_proof, &event_id, true).unwrap());
+    let causal_root = structural_bundle_event_root(&nonempty_causal);
+    assert!(!merkle::verify_structural_bundle(&nonempty_causal, causal_root, true).unwrap());
+
+    let mut long_path = merkle::StructuralBundle { ..bundle.clone() };
+    long_path
+        .create_header_proof
+        .as_mut()
+        .unwrap()
+        .state_key
+        .push(merkle::ProofStep {
+            side: Side::Left,
+            hash: [0x00; 32],
+        });
+    let long_root = structural_bundle_event_root(&long_path);
+    assert!(!merkle::verify_structural_bundle(&long_path, long_root, true).unwrap());
 }
 
 #[test]
 fn structural_bundle_enforces_non_create_state_rules() {
     let state = non_create_bundle(true);
-    let state_id = structural_bundle_event_id(&state);
-    assert!(merkle::verify_structural_bundle(&state, &state_id, true).unwrap());
+    let state_root = structural_bundle_event_root(&state);
+    assert!(merkle::verify_structural_bundle(&state, state_root, true).unwrap());
 
     let mut missing_state = state.clone();
     missing_state.prev_state_events.clear();
-    let id = structural_bundle_event_id(&missing_state);
-    assert!(!merkle::verify_structural_bundle(&missing_state, &id, true).unwrap());
+    let id = structural_bundle_event_root(&missing_state);
+    assert!(!merkle::verify_structural_bundle(&missing_state, id, true).unwrap());
 
     let mut zero_depth = state.clone();
     zero_depth.depth_state = 0;
-    let id = structural_bundle_event_id(&zero_depth);
-    assert!(!merkle::verify_structural_bundle(&zero_depth, &id, true).unwrap());
+    let id = structural_bundle_event_root(&zero_depth);
+    assert!(!merkle::verify_structural_bundle(&zero_depth, id, true).unwrap());
 
     let with_base_proof = merkle::StructuralBundle {
         create_header_proof: Some(merkle::CreateHeaderProof {
             event_type: Vec::new(),
             state_key: Vec::new(),
+            auth_events_hash: [0x00; 32],
+            event_header_root: [0x00; 32],
+            content_hash: [0x00; 32],
+            other_signed_fields_hash: [0x00; 32],
         }),
         ..state.clone()
     };
-    assert!(!merkle::verify_structural_bundle(&with_base_proof, &state_id, true).unwrap());
+    assert!(!merkle::verify_structural_bundle(&with_base_proof, state_root, true).unwrap());
+
+    let mut shallow_for_causal = state.clone();
+    shallow_for_causal.depth = 5;
+    let id = structural_bundle_event_root(&shallow_for_causal);
+    assert!(!merkle::verify_structural_bundle(&shallow_for_causal, id, true).unwrap());
+
+    let mut shallow_state = state.clone();
+    shallow_state.depth_state = 5;
+    let id = structural_bundle_event_root(&shallow_state);
+    assert!(!merkle::verify_structural_bundle(&shallow_state, id, true).unwrap());
 
     let plain = non_create_bundle(false);
-    let plain_id = structural_bundle_event_id(&plain);
-    assert!(merkle::verify_structural_bundle(&plain, &plain_id, false).unwrap());
-    assert!(!merkle::verify_structural_bundle(&plain, &plain_id, true).unwrap());
+    let plain_root = structural_bundle_event_root(&plain);
+    assert!(merkle::verify_structural_bundle(&plain, plain_root, false).unwrap());
+    assert!(!merkle::verify_structural_bundle(&plain, plain_root, true).unwrap());
 
     let mut present_depth = plain.clone();
     present_depth.depth_state = 1;
-    let id = structural_bundle_event_id(&present_depth);
-    assert!(!merkle::verify_structural_bundle(&present_depth, &id, false).unwrap());
+    let id = structural_bundle_event_root(&present_depth);
+    assert!(!merkle::verify_structural_bundle(&present_depth, id, false).unwrap());
 
     let mut present_state = plain;
     present_state.prev_state_events = vec![[0x33; 32]];
-    let id = structural_bundle_event_id(&present_state);
-    assert!(!merkle::verify_structural_bundle(&present_state, &id, false).unwrap());
+    let id = structural_bundle_event_root(&present_state);
+    assert!(!merkle::verify_structural_bundle(&present_state, id, false).unwrap());
 }
 
 #[test]

@@ -170,12 +170,17 @@ pub struct ContentHash(pub Hash);
 #[derive(Clone, Copy)]
 pub struct OtherSignedFieldsHash(pub Hash);
 
-/// Header proofs needed to establish that a structural bundle's empty-parent
-/// base case is the room's create event.
+/// Create-event opening: the four body components plus the header paths that
+/// prove `type` and `state_key`. Ordinary bundles carry only the opaque
+/// `body_root`.
 #[derive(Debug, Clone)]
 pub struct CreateHeaderProof {
     pub event_type: Vec<ProofStep>,
     pub state_key: Vec<ProofStep>,
+    pub auth_events_hash: Hash,
+    pub event_header_root: Hash,
+    pub content_hash: Hash,
+    pub other_signed_fields_hash: Hash,
 }
 
 /// Compact event material for checking the structural event-root commitment.
@@ -190,10 +195,9 @@ pub struct StructuralBundle {
     /// Empty when State DAGs are not enabled.
     pub prev_state_events: Vec<Hash>,
     pub causal_set: CausalSetCommitment,
-    pub auth_events_hash: Hash,
-    pub event_header_root: Hash,
-    pub content_hash: Hash,
-    pub other_signed_fields_hash: Hash,
+    /// Opaque commitment to the authorization, header, content, and other
+    /// signed fields. Ordinary backfill entries carry only this 32-byte root.
+    pub body_root: Hash,
     /// Present only for the empty-parent base case.
     pub create_header_proof: Option<CreateHeaderProof>,
 }
@@ -374,6 +378,19 @@ pub struct EventRootParts {
     pub other_signed_fields_hash: OtherSignedFieldsHash,
 }
 
+/// Inputs to [`event_root_from_body_root`].
+///
+/// This carries the structural subtree plus an already-computed opaque body
+/// root, so a backfill bundle does not need to retain the four body components.
+pub struct EventRootFromBodyParts {
+    pub depth: u64,
+    pub depth_state: u64,
+    pub prev_events_hash: PrevEventsHash,
+    pub state_predecessors_hash: StatePredecessorsHash,
+    pub causal_set: CausalSetCommitment,
+    pub body_root: Hash,
+}
+
 /// Computes the split MSC4511 event root. `depth`, `depth_state`, and the
 /// causal-set root/count are committed in the structural subtree exactly once;
 /// the reduced header root, authorization events, content, and remaining
@@ -383,6 +400,24 @@ pub struct EventRootParts {
 /// event validator.
 #[must_use]
 pub fn event_root(parts: &EventRootParts) -> Hash {
+    event_root_from_body_root(&EventRootFromBodyParts {
+        depth: parts.depth,
+        depth_state: parts.depth_state,
+        prev_events_hash: parts.prev_events_hash,
+        state_predecessors_hash: parts.state_predecessors_hash,
+        causal_set: parts.causal_set,
+        body_root: body_root(
+            parts.auth_events_hash.0,
+            parts.event_header_root.0,
+            parts.content_hash.0,
+            parts.other_signed_fields_hash.0,
+        ),
+    })
+}
+
+/// Combines the structural subtree with an opaque body root.
+#[must_use]
+pub fn event_root_from_body_root(parts: &EventRootFromBodyParts) -> Hash {
     let depth = parts.depth.to_be_bytes();
     let depth_state = parts.depth_state.to_be_bytes();
     let count = parts.causal_set.count.to_be_bytes();
@@ -394,14 +429,24 @@ pub fn event_root(parts: &EventRootParts) -> Hash {
     ]);
     let causal = hash_parts(&[CAUSAL_DST, &parts.causal_set.root, &count]);
     let struct_root = hash_parts(&[STRUCT_DST, &prev_dag, &state_dag, &causal]);
-    let body_root = hash_parts(&[
+    hash_parts(&[ROOT_DST, &struct_root, &parts.body_root])
+}
+
+/// Computes the body subtree from its four committed components.
+#[must_use]
+pub fn body_root(
+    auth_events_hash: Hash,
+    event_header_root: Hash,
+    content_hash: Hash,
+    other_signed_fields_hash: Hash,
+) -> Hash {
+    hash_parts(&[
         BODY_DST,
-        &parts.auth_events_hash.0,
-        &parts.event_header_root.0,
-        &parts.content_hash.0,
-        &parts.other_signed_fields_hash.0,
-    ]);
-    hash_parts(&[ROOT_DST, &struct_root, &body_root])
+        &auth_events_hash,
+        &event_header_root,
+        &content_hash,
+        &other_signed_fields_hash,
+    ])
 }
 
 /// Derives "$" || unpadded base64url(`event_root`).
@@ -484,7 +529,7 @@ pub fn verify_leaf_path(leaf_hash: Hash, path: &[ProofStep], root: Hash) -> bool
     cur == root
 }
 
-/// Recomputes a structural bundle's event root and checks its event ID.
+/// Recomputes a structural bundle's event root and compares its raw hash.
 ///
 /// For a room without State DAGs, `depth_state` and `prev_state_events` must
 /// both be absent-value representations (`0` and an empty list); the empty
@@ -493,17 +538,17 @@ pub fn verify_leaf_path(leaf_hash: Hash, path: &[ProofStep], root: Hash) -> bool
 /// accepted only with proofs that the header says `m.room.create` and the
 /// empty state key, and with the corresponding depth base values.
 ///
-/// This authenticates the bundle fields against the event ID. Callers must
+/// This authenticates the bundle fields against the event root. Callers must
 /// still check the depth recurrences against authenticated parent bundles.
 ///
 /// # Errors
 ///
 /// Returns [`MerkleError`] if a predecessor list cannot be encoded as Matrix
-/// Canonical JSON. A structurally invalid bundle or mismatching event ID
+/// Canonical JSON. A structurally invalid bundle or mismatching event root
 /// returns `Ok(false)`.
 pub fn verify_structural_bundle(
     bundle: &StructuralBundle,
-    expected_event_id: &str,
+    expected_event_root: Hash,
     state_dag: bool,
 ) -> Result<bool, MerkleError> {
     if bundle.depth == 0 || bundle.depth > crate::basespec::event_types::MAX_SAFE_JSON_INTEGER {
@@ -515,7 +560,25 @@ pub fn verify_structural_bundle(
         let Some(proof) = &bundle.create_header_proof else {
             return Ok(false);
         };
-        if !verify_create_header_proof(bundle.event_header_root, proof)? || bundle.depth != 1 {
+        if bundle.depth != 1
+            || bundle.causal_set.root != causal::EMPTY_HASH
+            || bundle.causal_set.count != 0
+            // In the fixed seven-leaf header tree, `type` is leaf 6 and
+            // `state_key` is leaf 5: their RFC 6962 paths are exactly 2 and
+            // 3 steps under the largest-power-of-two split.
+            || proof.event_type.len() != 2
+            || proof.state_key.len() != 3
+            || !verify_create_header_proof(proof)?
+        {
+            return Ok(false);
+        }
+        if body_root(
+            proof.auth_events_hash,
+            proof.event_header_root,
+            proof.content_hash,
+            proof.other_signed_fields_hash,
+        ) != bundle.body_root
+        {
             return Ok(false);
         }
         let expected_state_depth = u64::from(state_dag);
@@ -538,31 +601,33 @@ pub fn verify_structural_bundle(
         }
     }
 
+    if bundle.depth.saturating_sub(1) > bundle.causal_set.count
+        || (state_dag && bundle.depth_state.saturating_sub(1) > bundle.causal_set.count)
+    {
+        return Ok(false);
+    }
+
     let prev_events_hash = event_id_list_hash("prev_events", &bundle.prev_events)?;
     let state_predecessors_hash =
         event_id_list_hash("prev_state_events", &bundle.prev_state_events)?;
-    let root = event_root(&EventRootParts {
+    let root = event_root_from_body_root(&EventRootFromBodyParts {
         depth: bundle.depth,
         depth_state: bundle.depth_state,
         prev_events_hash: PrevEventsHash(prev_events_hash),
-        auth_events_hash: AuthEventsHash(bundle.auth_events_hash),
         state_predecessors_hash: StatePredecessorsHash(state_predecessors_hash),
         causal_set: bundle.causal_set,
-        event_header_root: EventHeaderRoot(bundle.event_header_root),
-        content_hash: ContentHash(bundle.content_hash),
-        other_signed_fields_hash: OtherSignedFieldsHash(bundle.other_signed_fields_hash),
+        body_root: bundle.body_root,
     });
-    Ok(event_id(root) == expected_event_id)
+    Ok(root == expected_event_root)
 }
 
-fn verify_create_header_proof(
-    header_root: Hash,
-    proof: &CreateHeaderProof,
-) -> Result<bool, MerkleError> {
+fn verify_create_header_proof(proof: &CreateHeaderProof) -> Result<bool, MerkleError> {
     let type_leaf = component_hash("type", &Value::from("m.room.create"))?;
     let state_key_leaf = component_hash("state_key", &Value::from(""))?;
-    Ok(verify_leaf_path(type_leaf, &proof.event_type, header_root)
-        && verify_leaf_path(state_key_leaf, &proof.state_key, header_root))
+    Ok(
+        verify_leaf_path(type_leaf, &proof.event_type, proof.event_header_root)
+            && verify_leaf_path(state_key_leaf, &proof.state_key, proof.event_header_root),
+    )
 }
 
 /// Computes the RFC 6962 root over `hashes` and the ordered (leaf-to-root)
