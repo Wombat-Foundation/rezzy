@@ -841,6 +841,9 @@ pub mod causal {
 
         /// Returns a new set with `key` inserted, sharing every untouched
         /// subtree with `self`.
+        ///
+        /// Runs in `O(depth)` hashes and new nodes. For uniformly hashed keys
+        /// `depth` is about `log2 n`; the format bound is 256.
         #[must_use]
         pub fn insert(&self, key: Hash) -> Self {
             Self {
@@ -849,6 +852,8 @@ pub mod causal {
         }
 
         /// Inserts `key` in place, returning whether the set changed.
+        ///
+        /// Runs in `O(depth)` hashes and new nodes, like [`Self::insert`].
         pub fn insert_mut(&mut self, key: Hash) -> bool {
             let before = self.count();
             self.root = Some(insert_node(self.root.clone(), key));
@@ -861,6 +866,9 @@ pub mod causal {
         /// sorted key list and merged once, which allocates exactly
         /// `2k - 1` nodes instead of rehashing the top levels on every
         /// one of `k` inserts.
+        ///
+        /// Small batches cost `O(k · depth)`; bulk batches add an
+        /// `O(k log k)` sort before the single merge.
         pub fn extend<I: IntoIterator<Item = Hash>>(&mut self, keys: I) {
             let mut iter = keys.into_iter();
             let mut buffer: [Option<Hash>; BULK_INSERT_THRESHOLD] = [None; BULK_INSERT_THRESHOLD];
@@ -892,6 +900,9 @@ pub mod causal {
         /// Sorts and deduplicates, then splits each range on the first bit
         /// where its first and last keys differ. Duplicate keys match
         /// `insert`'s distinct-key semantics.
+        ///
+        /// Runs in `O(n log n)` for the sort plus `O(n)` hashes, and stores
+        /// exactly `2m - 1` nodes for `m` distinct keys.
         #[must_use]
         pub fn from_keys<I: IntoIterator<Item = Hash>>(keys: I) -> Self {
             let mut keys: Vec<Hash> = keys.into_iter().collect();
@@ -906,6 +917,8 @@ pub mod causal {
         ///
         /// Steps are collected root-first, so their depths strictly increase
         /// and verification folds them from the terminal upward.
+        ///
+        /// Runs in `O(depth)` hashes and emits at most `depth` steps.
         #[must_use]
         pub fn prove(&self, key: &Hash) -> CausalProof {
             let mut steps = Vec::new();
@@ -958,6 +971,10 @@ pub mod causal {
 
         /// Returns the union, skipping equal subtrees by pointer or by
         /// hash/count equality.
+        ///
+        /// Runs in `O(|A Δ B| · depth)` worst case, where `A Δ B` is the
+        /// symmetric difference of the key sets. A union where one side is a
+        /// subset stops as soon as it reaches an equal subtree.
         #[must_use]
         pub fn union(&self, other: &Self) -> Self {
             Self {
@@ -970,6 +987,10 @@ pub mod causal {
         /// Equal subtrees are reused, and a result equal to one input keeps
         /// that input's root pointer. This avoids repeatedly rebuilding a
         /// growing accumulator when an event has several causal parents.
+        ///
+        /// Cost is about `k` times the nodes in which the `k` inputs differ.
+        /// Deduplication keeps a shared base from being revisited, so the
+        /// common shared-parent case approaches `O(depth)`.
         #[must_use]
         pub fn union_all(sets: &[Self]) -> Self {
             match sets {
@@ -1000,6 +1021,9 @@ pub mod causal {
         }
 
         /// Builds `⋃ (parent causal set ∪ {parent ID})` in one multiway merge.
+        ///
+        /// The common one-parent event costs `O(depth)`; other shapes pay one
+        /// [`Self::from_keys`] plus one [`Self::union_all`].
         #[must_use]
         pub fn from_predecessors(parents: &[Self], predecessor_ids: &[Hash]) -> Self {
             match (parents, predecessor_ids) {
@@ -1120,6 +1144,9 @@ pub mod causal {
         /// branches need not be LCAs, and several queries may share one
         /// terminal.
         ///
+        /// Runs in `O(q log q + output_nodes · log q)` for `q` queries and a
+        /// pruned proof tree of `output_nodes` nodes.
+        ///
         /// # Errors
         ///
         /// Returns [`MultiproofError`] for an empty, oversized, duplicate, or
@@ -1149,6 +1176,9 @@ pub mod causal {
 
         /// Builds a multiproof for keys, determining inclusion claims during
         /// the trie walk.
+        ///
+        /// Runs in `O(q log q + output_nodes · log q)`, like
+        /// [`Self::multiproof`].
         ///
         /// # Errors
         ///
@@ -1575,6 +1605,8 @@ pub mod causal {
     /// Structural and claim violations return `Err`; a well-formed proof that
     /// reconstructs a different root or count returns `Ok(false)`.
     ///
+    /// Runs in `O(nodes + q)` for `q` queries and `nodes` in the proof tree.
+    ///
     /// # Errors
     ///
     /// Returns [`MultiproofError`] when the query list or proof tree violates
@@ -1593,6 +1625,9 @@ pub mod causal {
     }
 
     /// Verifies a multiproof and binds it to the caller's expected queries.
+    ///
+    /// Adds an `O(q log q)` sort of the expected queries to
+    /// [`verify_multiproof`]'s cost.
     ///
     /// # Errors
     ///
@@ -1625,6 +1660,9 @@ pub mod causal {
     ///
     /// The proof's query kinds may differ, since the verifier does not know
     /// presence in advance; only the sorted keys must match.
+    ///
+    /// Adds an `O(q log q)` sort of the expected keys to
+    /// [`verify_multiproof`]'s cost.
     ///
     /// # Errors
     ///
@@ -2773,6 +2811,8 @@ pub mod causal {
     /// Structural and claim violations return `Err`; a well-formed proof that
     /// folds to a different root or count returns `Ok(false)`. Count overflow
     /// can be detected while folding parent steps.
+    ///
+    /// Runs in `O(steps)` hashes, at most `O(depth)`.
     ///
     /// # Errors
     ///
