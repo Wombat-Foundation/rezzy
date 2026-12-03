@@ -422,10 +422,9 @@ fn leaf_path_single_field_and_empty() {
 }
 
 #[test]
-fn compressed_causal_proofs_round_trip() {
+fn causal_proofs_round_trip() {
     use merkle::causal::{
-        compress_causal_path, decompress_causal_path, verify_causal_inclusion_compressed,
-        verify_causal_non_inclusion_compressed, CausalSet,
+        verify_causal_inclusion, verify_causal_non_inclusion, CausalSet, ProofError,
     };
 
     let mut set = CausalSet::default();
@@ -441,38 +440,22 @@ fn compressed_causal_proofs_round_trip() {
     let root = set.root();
     let count = set.count();
 
-    // Inclusion: every member's proof survives compress -> decompress ->
-    // verify, and decompression alone reproduces the original path exactly.
     for k in &keys {
-        let (path, proved_root, proved_count) = set.inclusion_proof(k).unwrap();
-        assert_eq!(proved_root, root);
-        assert_eq!(proved_count, count);
-        assert!(merkle::causal::verify_causal_inclusion(
-            k, &path, root, count
-        ));
-
-        let compressed = compress_causal_path(merkle::causal::CAUSAL_DEPTH, &path);
-        let decompressed =
-            decompress_causal_path(merkle::causal::CAUSAL_DEPTH, &compressed).unwrap();
-        assert_eq!(decompressed, path);
-        assert!(verify_causal_inclusion_compressed(k, &compressed, root, count).unwrap());
+        let proof = set.prove(k);
+        assert!(verify_causal_inclusion(k, &proof, root, count).unwrap());
+        assert_eq!(
+            verify_causal_non_inclusion(k, &proof, root, count).unwrap_err(),
+            ProofError::ClaimMismatch
+        );
     }
 
-    // Non-inclusion: a key never inserted.
     let mut absent = [0xFF_u8; 32];
     absent[0] = 0xAA;
-    let (path, depth, proved_root, proved_count) = set.non_inclusion_proof(&absent).unwrap();
-    assert_eq!(proved_root, root);
-    assert_eq!(proved_count, count);
-    assert!(merkle::causal::verify_causal_non_inclusion(
-        &absent, depth, &path, root, count
-    ));
-
-    let compressed = compress_causal_path(depth, &path);
-    let decompressed = decompress_causal_path(depth, &compressed).unwrap();
-    assert_eq!(decompressed, path);
-    assert!(
-        verify_causal_non_inclusion_compressed(&absent, depth, &compressed, root, count).unwrap()
+    let proof = set.prove(&absent);
+    assert!(verify_causal_non_inclusion(&absent, &proof, root, count).unwrap());
+    assert_eq!(
+        verify_causal_inclusion(&absent, &proof, root, count).unwrap_err(),
+        ProofError::ClaimMismatch
     );
 }
 
@@ -559,14 +542,14 @@ fn msc_redacted_event_vector() {
     let causal_root_b64 = merkle::event_id(causal.root())[1..].to_owned();
     assert_eq!(
         causal_root_b64,
-        "Lr5Ri5-yAYDQ7fPNeDjof_rQdwQKfuDF6zeMz0Xeemo"
+        "FmZ05HKxw5WAvOkRU6eSS3JoMpuUJTDTwnLRm-BLLX8"
     );
     let other = merkle::component_hash(
         "other_signed_fields",
         &json!({
             "origin": "example.org",
             "causal_set": {
-                "algorithm": "msc4511.sparse_merkle_sum.blake3.v1",
+                "algorithm": "msc4511.patricia_merkle_sum.blake3.v1",
                 "root": causal_root_b64,
                 "count": 2
             }
@@ -575,7 +558,7 @@ fn msc_redacted_event_vector() {
     .unwrap();
     assert_eq!(
         hex(other),
-        "8d81a21bd1d7dd2320d146ff3bb38965e127ecdc92e5f6fc833836206826fe78"
+        "f9a8a668f16695d1ad141bdb9ba79fea59047ea2373ddde9ac3365d1d09f20f3"
     );
     let root = |redacted: merkle::Hash, redactable: merkle::Hash| {
         merkle::event_root(
@@ -631,11 +614,11 @@ fn msc_redacted_event_vector() {
     assert_eq!(before, after);
     assert_eq!(
         hex(before),
-        "c9229d886b7cdc207af5573f82e8a673e8a5815aa0178a331fb1df6ed48faa23"
+        "7ed0b7a53cfc849278519e39039d60ac7abe9343a3e63ba022dbb8890e8ecd72"
     );
     assert_eq!(
         merkle::event_id(before),
-        "$ySKdiGt83CB69Vc_guimc-ilgVqgF4ozH7HfbtSPqiM"
+        "$ftC3pTz8hJJ4UZ45A51grHq-k0Oj5jugItu4iQ6OzXI"
     );
 
     // sender_domain leaf path proves against the header root.
@@ -645,10 +628,10 @@ fn msc_redacted_event_vector() {
     assert!(merkle::verify_leaf_path(leaf, &path, header.0));
 
     // Causal inclusion of the predecessor.
-    let (steps, croot, count) = causal.inclusion_proof(&key_a).unwrap();
-    assert_eq!(croot, causal.root());
-    assert_eq!(count, 2);
-    assert!(merkle::causal::verify_causal_inclusion(
-        &key_a, &steps, croot, count
-    ));
+    let proof = causal.prove(&key_a);
+    assert_eq!(causal.count(), 2);
+    assert!(
+        merkle::causal::verify_causal_inclusion(&key_a, &proof, causal.root(), causal.count())
+            .unwrap()
+    );
 }

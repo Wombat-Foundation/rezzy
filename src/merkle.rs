@@ -577,168 +577,24 @@ fn hash_parts_streaming(parts: &[&[u8]]) -> Hash {
     *hasher.finalize().as_bytes()
 }
 
-/// MSC4511's causal sparse Merkle sum trie: a reference 256-level structure
-/// committing the set of event IDs in an event's strict causal past.
+/// Persistent, path-compressed causal trie for MSC4511 causal sets.
 ///
-/// This is a reference implementation of the MSC4511C causal trie, hashed
-/// with BLAKE3.
+/// This is the logical model from `docs/msc4511_compressed_trie.md`: a
+/// canonical `Empty`/`Leaf`/`Branch` tree in immutable `Arc` form. A
+/// branch commits its absolute `[0, d)` prefix, both child hashes and both
+/// child counts, so non-inclusion can stop at a diverged branch.
+///
 pub mod causal {
-    use super::{hash_parts, Hash};
-    use alloc::{collections::BTreeMap, collections::BTreeSet, vec::Vec};
+    use super::{hash_parts, Hash, UnsignedRoot};
+    use alloc::{boxed::Box, sync::Arc, vec::Vec};
 
-    /// The number of bit-levels in the causal sparse Merkle sum trie: one
-    /// level per bit of a 32-byte (256-bit) event-ID digest key.
+    /// The number of key bits in the causal keyspace.
     pub const CAUSAL_DEPTH: usize = 256;
 
     /// Maximum number of keys accepted in one causal multiproof.
-    ///
-    /// This bounds verifier work to at most
-    /// `CAUSAL_DEPTH * MAX_MULTIPROOF_QUERIES` node hashes (262,144),
-    /// independent of how the proof is encoded.
     pub const MAX_MULTIPROOF_QUERIES: usize = 1024;
 
-    const CAUSAL_LEAF_DST: &[u8] = b"msc4511:causal-leaf:blake3:v1";
-    const CAUSAL_NODE_DST: &[u8] = b"msc4511:causal-node:blake3:v1";
-    const CAUSAL_EMPTY_LEAF_DST: &[u8] = b"msc4511:causal-empty-leaf:blake3:v1";
-
-    /// Computes BLAKE3("msc4511:causal-leaf:blake3:v1" || `key`).
-    fn causal_leaf(key: Hash) -> Hash {
-        hash_parts(&[CAUSAL_LEAF_DST, &key])
-    }
-
-    /// Computes BLAKE3("msc4511:causal-node:blake3:v1" || `u16be(depth)` ||
-    /// `left_hash` || `u64be(left_count)` || `right_hash` ||
-    /// `u64be(right_count)`).
-    fn causal_node(
-        depth: u16,
-        left_hash: Hash,
-        left_count: u64,
-        right_hash: Hash,
-        right_count: u64,
-    ) -> Hash {
-        hash_parts(&[
-            CAUSAL_NODE_DST,
-            &depth.to_be_bytes(),
-            &left_hash,
-            &left_count.to_be_bytes(),
-            &right_hash,
-            &right_count.to_be_bytes(),
-        ])
-    }
-
-    /// Returns the bit of `key` at depth `d` (0 = most significant bit of
-    /// byte 0), matching the MSB-to-LSB traversal defined for the causal
-    /// trie. `d % 8` is always in `0..=7`, so the subtraction from 7 never
-    /// underflows; `saturating_sub` documents that instead of asserting it.
-    fn causal_bit(key: &Hash, d: usize) -> u8 {
-        let byte_idx = d / 8;
-        let bit_idx = 7_usize.saturating_sub(d % 8);
-        (key[byte_idx] >> bit_idx) & 1
-    }
-
-    /// Converts a trie depth (always `< CAUSAL_DEPTH`, i.e. `<= 255`) to the
-    /// `u16` `causal_node` hashes over. `unwrap_or(u16::MAX)` is unreachable
-    /// in practice but keeps this a checked, non-panicking conversion rather
-    /// than a silent truncating `as` cast.
-    fn depth_u16(depth: usize) -> u16 {
-        u16::try_from(depth).unwrap_or(u16::MAX)
-    }
-
-    /// The canonical empty-subtree hash at every depth in `[0, CAUSAL_DEPTH]`,
-    /// indexed by depth. Index `CAUSAL_DEPTH` is the distinguished empty
-    /// leaf; every other index is derived from `causal_node` of two empty
-    /// children at the next depth.
-    ///
-    /// Built once per top-level call (see [`empty_table`]) rather than
-    /// recomputed recursively per lookup: a naive `empty_hash(depth)` that
-    /// recurses to `CAUSAL_DEPTH` on every call is called at nearly every
-    /// level of [`subtree_root`]'s own recursion, which blows up
-    /// to roughly `CAUSAL_DEPTH^2` hash calls for one root computation.
-    /// Building this table bottom-up costs exactly `CAUSAL_DEPTH` hash calls
-    /// total.
-    type EmptyTable = [Hash; CAUSAL_DEPTH.saturating_add(1)];
-
-    /// Builds [`EmptyTable`] bottom-up: one pass, `CAUSAL_DEPTH` `causal_node`
-    /// calls plus one leaf hash.
-    fn build_empty_table() -> EmptyTable {
-        let mut table = [[0_u8; super::HASH_SIZE]; CAUSAL_DEPTH.saturating_add(1)];
-        table[CAUSAL_DEPTH] = hash_parts(&[CAUSAL_EMPTY_LEAF_DST]);
-        let mut depth = CAUSAL_DEPTH;
-        while depth > 0 {
-            depth = depth.saturating_sub(1);
-            let child = table[depth.saturating_add(1)];
-            table[depth] = causal_node(depth_u16(depth), child, 0, child, 0);
-        }
-        table
-    }
-
-    #[cfg(feature = "std")]
-    fn empty_table() -> EmptyTable {
-        static EMPTY_TABLE: std::sync::OnceLock<EmptyTable> = std::sync::OnceLock::new();
-        *EMPTY_TABLE.get_or_init(build_empty_table)
-    }
-
-    #[cfg(not(feature = "std"))]
-    fn empty_table() -> EmptyTable {
-        build_empty_table()
-    }
-
-    /// The canonical empty causal set root hash (`empty_table()[0]`).
-    /// Exposed so tests can assert against the known value without relying
-    /// on two freshly-built empty sets comparing equal.
-    #[must_use]
-    pub fn empty_root() -> super::Hash {
-        empty_table()[0]
-    }
-
-    /// An in-memory population of event-ID keys committed by an MSC4511
-    /// 256-level sparse Merkle sum trie.
-    ///
-    /// The trie is maintained incrementally: `insert_mut` / `extend` update
-    /// only the O(256) nodes along each inserted key's path. The immutable
-    /// `insert` method clones the cached nodes before applying that update.
-    /// `root()` is O(log n) (`BTreeMap` lookup), `inclusion_proof()` and
-    /// `non_inclusion_proof()` are O(256 · log n) — 256 cache lookups
-    /// rather than O(n·256).
-    #[derive(Clone, Default)]
-    pub struct CausalSet {
-        keys: BTreeSet<Hash>,
-        /// `(depth, key_prefix) → (hash, count)`. `key_prefix` at depth `d`
-        /// is the first `d` bits of a key, stored in the low `d` bits of a
-        /// 32-byte array (MSB-first). This is the full node cache: root is
-        /// at depth 0, leaves at depth 256.
-        nodes: BTreeMap<(u16, [u8; 32]), (Hash, u64)>,
-    }
-
-    /// Which side a sibling subtree sits on relative to the running node in
-    /// a [`CausalProofStep`].
-    ///
-    /// This is derived from the key during verification — it is not part of
-    /// the wire format. The type exists only for internal use in
-    /// [`verify_causal_path`] and the causal-trie oracle's descent.
-    #[derive(Clone, Copy)]
-    enum CausalSide {
-        Left,
-        Right,
-    }
-
-    /// One sibling in a causal sparse Merkle sum trie path, ordered
-    /// leaf-to-root: applying each step in order (combining the running
-    /// hash/count with `hash`/`count` on the named side, via
-    /// `causal_node`) reconstructs the trie root and count.
-    ///
-    /// The side (left/right) is not stored here — it is deterministically
-    /// derived from the key bit at each depth during verification
-    /// (`verify_causal_path`). Keeping orientation out of untrusted proof
-    /// input makes the key the verifier's single source of truth and rules
-    /// out contradictory side metadata.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CausalProofStep {
-        pub hash: Hash,
-        pub count: u64,
-    }
-
-    /// Whether a causal multiproof query asks for membership or absence.
+    /// Whether a queried key is claimed to be in the committed set.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CausalQueryKind {
         Inclusion,
@@ -746,2828 +602,13 @@ pub mod causal {
     }
 
     impl CausalQueryKind {
-        /// Wire tag used by both multiproof encodings.
-        pub(crate) fn to_byte(self) -> u8 {
+        const fn to_byte(self) -> u8 {
             match self {
-                Self::Inclusion => 0x00,
-                Self::NonInclusion => 0x01,
+                Self::Inclusion => 0,
+                Self::NonInclusion => 1,
             }
         }
     }
-
-    /// One sorted key claim in a causal multiproof.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct CausalQuery {
-        pub key: Hash,
-        pub kind: CausalQueryKind,
-        pub terminal_depth: u16,
-    }
-
-    /// A canonical shared-witness proof for several causal-trie queries.
-    ///
-    /// `queries` are strictly sorted by key bytes. `witnesses` follow the
-    /// root-first depth-first walk described by the MSC4511C multiproof note.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct CausalMultiproof {
-        pub queries: Vec<CausalQuery>,
-        pub witnesses: Vec<CompressedCausalStep>,
-    }
-
-    impl CausalSet {
-        /// Returns the canonical empty causal set: root `empty_hash(0)`,
-        /// count 0.
-        #[must_use]
-        pub fn empty() -> Self {
-            Self {
-                keys: BTreeSet::new(),
-                nodes: BTreeMap::new(),
-            }
-        }
-
-        /// Inserts a key into `self` in place without cloning.
-        ///
-        /// Updates the node cache incrementally: walks the path from root to
-        /// leaf, creating any missing nodes, then recomputes hashes bottom-up.
-        /// O(256) per insert.
-        pub fn insert_mut(&mut self, key: Hash) -> bool {
-            if !self.keys.insert(key) {
-                return false;
-            }
-            let empty = empty_table();
-
-            // Phase 1: walk down, creating all nodes along the path.
-            let mut prefix = [0u8; 32];
-            for d in 0..CAUSAL_DEPTH {
-                let depth = depth_u16(d);
-                self.nodes.entry((depth, prefix)).or_insert((empty[d], 0));
-                if causal_bit(&key, d) == 0 {
-                    // go left: clear bit d in prefix
-                    prefix[d / 8] &= !(1 << (7_usize.wrapping_sub(d % 8)));
-                } else {
-                    // go right: set bit d in prefix
-                    prefix[d / 8] |= 1 << (7_usize.wrapping_sub(d % 8));
-                }
-            }
-            // Leaf at depth 256
-            let leaf_depth = depth_u16(CAUSAL_DEPTH);
-            self.nodes
-                .insert((leaf_depth, prefix), (causal_leaf(key), 1));
-
-            // Phase 2: walk back up, recomputing hashes from cached children.
-            // `child_prefix` is maintained to have bits 0..d set from the
-            // key and bits d+1..255 = 0 at each iteration. This matches
-            // how Phase 1 stored child nodes at depth d+1.
-            let mut child_prefix = prefix;
-            for d in (0..CAUSAL_DEPTH).rev() {
-                let depth = depth_u16(d);
-                let child_depth = depth_u16(d.wrapping_add(1));
-
-                // Strip child_prefix to only have bits 0..d set.
-                let byte_idx = d / 8;
-                let bit_idx = d % 8;
-                child_prefix[byte_idx] &= 0xFF << (7_usize.wrapping_sub(bit_idx));
-                for byte in child_prefix.iter_mut().skip(byte_idx.wrapping_add(1)) {
-                    *byte = 0;
-                }
-
-                // Left child prefix: bit d = 0.
-                let mut left_prefix = child_prefix;
-                left_prefix[byte_idx] &= !(1 << (7_usize.wrapping_sub(bit_idx)));
-                let (left_hash, left_count) = self
-                    .nodes
-                    .get(&(child_depth, left_prefix))
-                    .copied()
-                    .unwrap_or((empty[d.wrapping_add(1)], 0));
-
-                // Right child prefix: bit d = 1.
-                let mut right_prefix = child_prefix;
-                right_prefix[byte_idx] |= 1 << (7_usize.wrapping_sub(bit_idx));
-                let (right_hash, right_count) = self
-                    .nodes
-                    .get(&(child_depth, right_prefix))
-                    .copied()
-                    .unwrap_or((empty[d.wrapping_add(1)], 0));
-
-                let node = causal_node(depth, left_hash, left_count, right_hash, right_count);
-                // Node at depth d is stored with prefix bits 0..d-1 set
-                // (= child_prefix with bit d cleared = left_prefix).
-                self.nodes.insert(
-                    (depth, left_prefix),
-                    (node, count_sum(left_count, right_count)),
-                );
-            }
-            true
-        }
-
-        /// Extends `self` with keys from an iterator in place.
-        pub fn extend<I: IntoIterator<Item = Hash>>(&mut self, iter: I) {
-            for key in iter {
-                self.insert_mut(key);
-            }
-        }
-
-        /// Returns a new [`CausalSet`] containing every key in `self` plus
-        /// `key`. A no-op (returns an equal set) if `key` is already a
-        /// member. Clones the full node cache, then updates incrementally
-        /// (O(|nodes| + 256)).
-        #[must_use]
-        pub fn insert(&self, key: Hash) -> Self {
-            let mut next = self.clone();
-            next.insert_mut(key);
-            next
-        }
-
-        /// Returns the set union of `self` and `other`, eliminating
-        /// duplicates, as required for a multi-predecessor merge event's
-        /// `causal_set` transition. Clones the full node cache
-        /// (O(|nodes|)) before processing `other.keys` incrementally.
-        #[must_use]
-        pub fn union(&self, other: &Self) -> Self {
-            let mut next = self.clone();
-            for k in &other.keys {
-                next.insert_mut(*k);
-            }
-            next
-        }
-
-        /// Reports whether `key` is a member of `self`.
-        #[must_use]
-        pub fn contains(&self, key: &Hash) -> bool {
-            self.keys.contains(key)
-        }
-
-        /// Returns the number of distinct keys committed by `self`.
-        #[must_use]
-        pub fn count(&self) -> u64 {
-            self.keys.len() as u64
-        }
-
-        /// Computes the canonical sparse Merkle sum trie root for `self`.
-        /// O(log n) — reads from the maintained node cache.
-        #[must_use]
-        pub fn root(&self) -> Hash {
-            if self.keys.is_empty() {
-                return empty_table()[0];
-            }
-            let root_depth: u16 = 0;
-            let root_prefix = [0u8; 32];
-            self.nodes
-                .get(&(root_depth, root_prefix))
-                .map_or_else(|| empty_table()[0], |(h, _)| *h)
-        }
-
-        /// Like [`Self::root`], wrapped as an [`super::UnsignedRoot`] -- see
-        /// that type's docs for what a caller needs to do before presenting
-        /// this value as a proof of anything to someone else. Prefer this
-        /// over `root()` at any call site that hands the root outside the
-        /// local process.
-        #[must_use]
-        pub fn unsigned_root(&self) -> super::UnsignedRoot {
-            super::UnsignedRoot(self.root())
-        }
-    }
-
-    /// A single step in a compressed causal-trie proof path.
-    ///
-    /// Runs of consecutive canonical-empty siblings are collapsed into a
-    /// single `EmptyRun` entry; non-empty steps are emitted individually
-    /// as `Step`.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum CompressedCausalStep {
-        /// A non-empty sibling step (hash and count are explicit).
-        Step(CausalProofStep),
-        /// A run of `length` consecutive canonical-empty siblings.
-        /// `start_depth` is the sibling depth of the first empty step
-        /// in the run (the step at path position 0 has sibling depth `T`
-        /// where `T = terminal_depth`).  Expansion proceeds in proof
-        /// order: `empty[start_depth]`, `empty[start_depth - 1]`, …,
-        /// `empty[start_depth - length + 1]`, each with count 0 and side
-        /// derived from `causal_bit(key, sibling_depth - 1)`.
-        EmptyRun { start_depth: u16, length: u16 },
-    }
-
-    /// Error type for compressed causal-trie proof operations.
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum CausalProofError {
-        /// A compressed step references a sibling depth outside
-        /// `1..=CAUSAL_DEPTH`, or `terminal_depth` itself exceeds
-        /// `CAUSAL_DEPTH`.
-        ///
-        /// `EmptyRun` carries no hash or count of its own — it is expanded
-        /// directly from `empty_table()` with count 0 — so there is no
-        /// attacker-supplied empty-step value to validate; this variant is
-        /// the only depth-shaped rejection the format has.
-        InvalidDepth(u16),
-        /// The decompressed path length does not match `terminal_depth`.
-        PathLengthMismatch {
-            decompressed: usize,
-            expected: usize,
-        },
-        /// The compressed encoding is truncated (fewer steps than
-        /// `terminal_depth`).
-        Truncated,
-        /// The compressed encoding has data after the complete path.
-        ExcessData,
-        /// An empty run would extend below sibling depth 1.
-        RunBelowRoot,
-        /// An empty run's start depth does not match the expected sibling
-        /// depth for the current path position (non-contiguous).
-        NonContiguousRun {
-            expected_sibling_depth: usize,
-            actual_start: usize,
-        },
-        /// Two consecutive `EmptyRun` entries: the second is redundant
-        /// because the first could have been extended to cover the same
-        /// range. This is a canonicity violation — `compress_causal_path`
-        /// never emits adjacent runs.
-        NonMaximalRun,
-        /// A `Step` entry whose `count == 0` and `hash` equals the
-        /// canonical empty subtree at the expected sibling depth. This
-        /// should have been collapsed into an `EmptyRun` by the
-        /// compressor. Rejecting it enforces the same canonicity rule
-        /// that adjacent `EmptyRun` rejection does: every step in a
-        /// compressed path is either non-empty or part of a maximal run.
-        NonCanonicalStep,
-        /// A multiproof contains no queries.
-        NoQueries,
-        /// A multiproof contains more than [`MAX_MULTIPROOF_QUERIES`] queries.
-        TooManyQueries,
-        /// Query keys are duplicated or not in strictly ascending order.
-        UnsortedQueries,
-        /// Query terminals conflict within one shared trie prefix.
-        TerminalConflict,
-        /// A non-inclusion terminal could have stopped at a shallower depth.
-        NonMinimalTerminal,
-        /// An empty run extends beyond its maximal single-child segment.
-        RunCrossesSegment,
-        /// The binary encoding contains an unknown query or witness tag.
-        UnknownTag,
-        /// Untrusted sibling counts overflow while rebuilding a node.
-        CountOverflow,
-    }
-
-    impl core::fmt::Display for CausalProofError {
-        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            match self {
-                Self::InvalidDepth(d) => write!(f, "causal proof: invalid depth {d}"),
-                Self::PathLengthMismatch {
-                    decompressed,
-                    expected,
-                } => write!(
-                    f,
-                    "causal proof: decompressed path length {decompressed} \
-                     does not match terminal depth {expected}"
-                ),
-                Self::Truncated => f.write_str("causal proof: truncated compressed encoding"),
-                Self::ExcessData => f.write_str("causal proof: excess data after path"),
-                Self::RunBelowRoot => {
-                    f.write_str("causal proof: empty run extends below sibling depth 1")
-                }
-                Self::NonContiguousRun {
-                    expected_sibling_depth,
-                    actual_start,
-                } => write!(
-                    f,
-                    "causal proof: empty run starts at sibling depth {actual_start}, \
-                     expected {expected_sibling_depth}"
-                ),
-                Self::NonMaximalRun => {
-                    f.write_str("causal proof: consecutive empty runs must be merged")
-                }
-                Self::NonCanonicalStep => f.write_str(
-                    "causal proof: step carries canonical-empty value; \
-                                 use EmptyRun instead",
-                ),
-                Self::NoQueries => f.write_str("causal multiproof: no queries"),
-                Self::TooManyQueries => write!(
-                    f,
-                    "causal multiproof: query count exceeds {MAX_MULTIPROOF_QUERIES}"
-                ),
-                Self::UnsortedQueries => {
-                    f.write_str("causal multiproof: query keys are not strictly sorted")
-                }
-                Self::TerminalConflict => {
-                    f.write_str("causal multiproof: conflicting query terminals")
-                }
-                Self::NonMinimalTerminal => {
-                    f.write_str("causal multiproof: non-minimal non-inclusion terminal")
-                }
-                Self::RunCrossesSegment => {
-                    f.write_str("causal multiproof: empty run crosses a proof-tree segment")
-                }
-                Self::UnknownTag => f.write_str("causal multiproof: unknown encoding tag"),
-                Self::CountOverflow => f.write_str("causal multiproof: subtree count overflow"),
-            }
-        }
-    }
-
-    impl core::error::Error for CausalProofError {}
-
-    /// Compresses a causal-trie proof path by collapsing runs of
-    /// consecutive canonical-empty siblings into `EmptyRun` entries.
-    ///
-    /// Each step at position `i` in `path` is combined at parent depth
-    /// `T - 1 - i` (where `T = terminal_depth`); the sibling subtree it
-    /// carries is therefore rooted at depth `T - i`, and its canonical-empty
-    /// value is `empty_table()[T - i]`. A step is canonical-empty when its
-    /// hash equals that value and its count is 0. Consecutive canonical-empty
-    /// steps are merged into a single `EmptyRun { start_depth, length }`,
-    /// where `start_depth` is the *sibling* depth (`T - i`) of the first
-    /// empty step in the run.
-    #[must_use]
-    pub fn compress_causal_path(
-        terminal_depth: usize,
-        path: &[CausalProofStep],
-    ) -> Vec<CompressedCausalStep> {
-        let empty = empty_table();
-        let mut out: Vec<CompressedCausalStep> = Vec::new();
-        let mut run_start: Option<usize> = None;
-        let mut run_len: u16 = 0;
-
-        for (i, step) in path.iter().enumerate() {
-            // Sibling depth: one above the parent depth `T - 1 - i`.
-            let sibling_depth = terminal_depth.saturating_sub(i);
-            let is_empty =
-                step.count == 0 && sibling_depth < empty.len() && step.hash == empty[sibling_depth];
-
-            if is_empty {
-                if run_start.is_none() {
-                    run_start = Some(sibling_depth);
-                    run_len = 1;
-                } else {
-                    run_len = run_len.saturating_add(1);
-                }
-            } else {
-                // Flush any active run (sibling depths decrease as `i`
-                // increases, so `start_depth` is the deepest/first point
-                // of the run and the run expands toward the root).
-                if let Some(start) = run_start.take() {
-                    out.push(CompressedCausalStep::EmptyRun {
-                        start_depth: depth_u16(start),
-                        length: run_len,
-                    });
-                    run_len = 0;
-                }
-                out.push(CompressedCausalStep::Step(*step));
-            }
-        }
-
-        // Flush trailing run.
-        if let Some(start) = run_start.take() {
-            out.push(CompressedCausalStep::EmptyRun {
-                start_depth: depth_u16(start),
-                length: run_len,
-            });
-        }
-
-        out
-    }
-
-    /// Decompresses a compressed causal-trie proof path, validating that
-    /// every `EmptyRun` expands to the correct canonical empty hashes with
-    /// count 0.
-    ///
-    /// Returns the expanded `Vec<CausalProofStep>` on success, or a
-    /// [`CausalProofError`] if the compressed encoding is malformed,
-    /// non-canonical, or has the wrong total length.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CausalProofError`] on any validation failure.
-    pub fn decompress_causal_path(
-        terminal_depth: usize,
-        compressed: &[CompressedCausalStep],
-    ) -> Result<Vec<CausalProofStep>, CausalProofError> {
-        if terminal_depth > CAUSAL_DEPTH {
-            return Err(CausalProofError::InvalidDepth(depth_u16(terminal_depth)));
-        }
-        let empty = empty_table();
-        let mut out: Vec<CausalProofStep> = Vec::new();
-        let mut prev_was_empty_run = false;
-
-        for step in compressed {
-            match step {
-                CompressedCausalStep::Step(s) => {
-                    if out.len() >= terminal_depth {
-                        return Err(CausalProofError::ExcessData);
-                    }
-                    // Reject a Step that carries a canonical-empty value:
-                    // the compressor would have collapsed this into an
-                    // EmptyRun, so emitting it as a Step is non-canonical.
-                    let sibling_depth = terminal_depth.saturating_sub(out.len());
-                    if s.count == 0 && sibling_depth < empty.len() && s.hash == empty[sibling_depth]
-                    {
-                        return Err(CausalProofError::NonCanonicalStep);
-                    }
-                    prev_was_empty_run = false;
-                    out.push(*s);
-                }
-                CompressedCausalStep::EmptyRun {
-                    start_depth,
-                    length,
-                } => {
-                    // Reject consecutive EmptyRuns: the second should
-                    // have been merged into the first by the compressor.
-                    if prev_was_empty_run {
-                        return Err(CausalProofError::NonMaximalRun);
-                    }
-                    prev_was_empty_run = true;
-                    let start = *start_depth as usize;
-                    let len = *length as usize;
-
-                    if len == 0 {
-                        return Err(CausalProofError::Truncated);
-                    }
-                    // Sibling depths only exist in `1..=CAUSAL_DEPTH` (depth
-                    // 0 is the root, which has no parent to be a sibling
-                    // of), so `start` outside that range is structurally
-                    // invalid regardless of where it sits in the path.
-                    if start == 0 || start > CAUSAL_DEPTH {
-                        return Err(CausalProofError::InvalidDepth(*start_depth));
-                    }
-                    // The run expands toward the root: sibling depths
-                    // `start, start - 1, ..., start - len + 1`, which must
-                    // not go below depth 1. Checked before contiguity so a
-                    // self-evidently out-of-bounds run is reported as such
-                    // even when it's also misaligned with the current
-                    // position.
-                    if len > start {
-                        return Err(CausalProofError::RunBelowRoot);
-                    }
-                    // `start` is the sibling depth of the first expanded
-                    // step, i.e. `terminal_depth - out.len()`. A mismatch
-                    // means the encoding's run boundaries don't line up
-                    // with its actual position in the path.
-                    let expected_start = terminal_depth.saturating_sub(out.len());
-                    if start != expected_start {
-                        return Err(CausalProofError::NonContiguousRun {
-                            expected_sibling_depth: expected_start,
-                            actual_start: start,
-                        });
-                    }
-                    for j in 0..len {
-                        // `j < len <= start` (checked above) and
-                        // `sibling_depth >= 1` (since `len <= start`
-                        // guarantees `start - len + 1 >= 1`), so both
-                        // subtractions stay in range; `saturating_sub`
-                        // avoids the raw `-` clippy flags regardless.
-                        let sibling_depth = start.saturating_sub(j);
-                        out.push(CausalProofStep {
-                            hash: empty[sibling_depth],
-                            count: 0,
-                        });
-                    }
-                }
-            }
-        }
-
-        if out.len() != terminal_depth {
-            return Err(CausalProofError::PathLengthMismatch {
-                decompressed: out.len(),
-                expected: terminal_depth,
-            });
-        }
-
-        Ok(out)
-    }
-
-    /// Verifies an inclusion proof encoded with empty-run compression.
-    ///
-    /// Decompresses `compressed` and delegates to [`verify_causal_inclusion`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CausalProofError`] if decompression or validation fails.
-    pub fn verify_causal_inclusion_compressed(
-        key: &Hash,
-        compressed: &[CompressedCausalStep],
-        root: Hash,
-        count: u64,
-    ) -> Result<bool, CausalProofError> {
-        let path = decompress_causal_path(CAUSAL_DEPTH, compressed)?;
-        Ok(verify_causal_inclusion(key, &path, root, count))
-    }
-
-    /// Verifies a non-inclusion proof encoded with empty-run compression.
-    ///
-    /// Decompresses `compressed` and delegates to
-    /// [`verify_causal_non_inclusion`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CausalProofError`] if decompression or validation fails.
-    pub fn verify_causal_non_inclusion_compressed(
-        key: &Hash,
-        terminal_depth: usize,
-        compressed: &[CompressedCausalStep],
-        root: Hash,
-        count: u64,
-    ) -> Result<bool, CausalProofError> {
-        let path = decompress_causal_path(terminal_depth, compressed)?;
-        Ok(verify_causal_non_inclusion(
-            key,
-            terminal_depth,
-            &path,
-            root,
-            count,
-        ))
-    }
-
-    /// One witness slot in the multiproof walk, in the order the verifier
-    /// consumes it.
-    ///
-    /// `depth` is the sibling depth (the depth of the off-tree subtree).
-    /// `segment` identifies the maximal single-witness chain the slot
-    /// belongs to, so an `EmptyRun` cannot cross a branch or a terminal.
-    #[cfg(all(test, feature = "std"))]
-    #[derive(Clone, Copy)]
-    struct MultiproofPlanSlot {
-        depth: u16,
-        segment: u32,
-    }
-
-    /// Validates the query set independent of any witness data.
-    fn validate_multiproof_queries(queries: &[CausalQuery]) -> Result<(), CausalProofError> {
-        if queries.is_empty() {
-            return Err(CausalProofError::NoQueries);
-        }
-        if queries.len() > MAX_MULTIPROOF_QUERIES {
-            return Err(CausalProofError::TooManyQueries);
-        }
-        for (index, query) in queries.iter().enumerate() {
-            if query.terminal_depth as usize > CAUSAL_DEPTH {
-                return Err(CausalProofError::InvalidDepth(query.terminal_depth));
-            }
-            if query.kind == CausalQueryKind::Inclusion
-                && query.terminal_depth as usize != CAUSAL_DEPTH
-            {
-                return Err(CausalProofError::InvalidDepth(query.terminal_depth));
-            }
-            if index > 0 && queries[index.saturating_sub(1)].key >= query.key {
-                return Err(CausalProofError::UnsortedQueries);
-            }
-        }
-        Ok(())
-    }
-
-    /// Outcome of classifying a query slice at `depth`.
-    enum QueryWalk<'q> {
-        /// Every query terminates here.
-        Terminal,
-        /// Queries split into the zero-bit and one-bit children.
-        Split(&'q [CausalQuery], &'q [CausalQuery]),
-    }
-
-    /// Classifies `queries` at `depth`, rejecting an over-deep walk.
-    fn classify_queries(
-        depth: usize,
-        queries: &[CausalQuery],
-    ) -> Result<QueryWalk<'_>, CausalProofError> {
-        if terminal_status(queries, depth)? {
-            return Ok(QueryWalk::Terminal);
-        }
-        if depth >= CAUSAL_DEPTH {
-            return Err(CausalProofError::TerminalConflict);
-        }
-        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-        let (left, right) = queries.split_at(cut);
-        Ok(QueryWalk::Split(left, right))
-    }
-
-    /// Value contributed by a terminal query slice.
-    fn terminal_multiproof_value(
-        queries: &[CausalQuery],
-        depth: usize,
-        empty: &EmptyTable,
-    ) -> (Hash, u64) {
-        if depth == CAUSAL_DEPTH {
-            match queries[0].kind {
-                CausalQueryKind::Inclusion => (causal_leaf(queries[0].key), 1),
-                CausalQueryKind::NonInclusion => (empty[depth], 0),
-            }
-        } else {
-            (empty[depth], 0)
-        }
-    }
-
-    /// Returns whether `depth` is a terminal for every query in `queries`, or
-    /// an error when only some queries terminate there.
-    fn terminal_status(queries: &[CausalQuery], depth: usize) -> Result<bool, CausalProofError> {
-        if !queries
-            .iter()
-            .any(|query| query.terminal_depth as usize == depth)
-        {
-            return Ok(false);
-        }
-        if queries
-            .iter()
-            .any(|query| query.terminal_depth as usize != depth)
-        {
-            return Err(CausalProofError::TerminalConflict);
-        }
-        Ok(true)
-    }
-
-    /// Validates an empty run's depth bounds against the expected sibling
-    /// depth, returning its length.
-    fn empty_run_len(
-        start_depth: u16,
-        length: u16,
-        expected_depth: usize,
-    ) -> Result<usize, CausalProofError> {
-        let start = start_depth as usize;
-        let len = length as usize;
-        if len == 0 {
-            return Err(CausalProofError::Truncated);
-        }
-        if start == 0 || start > CAUSAL_DEPTH {
-            return Err(CausalProofError::InvalidDepth(start_depth));
-        }
-        if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
-            return Err(CausalProofError::InvalidDepth(start_depth));
-        }
-        if start != expected_depth {
-            return Err(CausalProofError::NonContiguousRun {
-                expected_sibling_depth: expected_depth,
-                actual_start: start,
-            });
-        }
-        Ok(len)
-    }
-
-    /// Combines sibling hashes/counts into the parent node, rejecting a
-    /// non-minimal empty terminal.
-    fn combine_multiproof_node(
-        depth: usize,
-        left: (Hash, u64),
-        right: (Hash, u64),
-        empty: &EmptyTable,
-    ) -> Result<(Hash, u64), CausalProofError> {
-        let (left_hash, left_count) = left;
-        let (right_hash, right_count) = right;
-        let count = left_count
-            .checked_add(right_count)
-            .ok_or(CausalProofError::CountOverflow)?;
-        let hash = causal_node(
-            depth_u16(depth),
-            left_hash,
-            left_count,
-            right_hash,
-            right_count,
-        );
-        if count == 0 && hash == empty[depth] {
-            return Err(CausalProofError::NonMinimalTerminal);
-        }
-        Ok((hash, count))
-    }
-
-    /// Builds the ordered witness-slot plan from the queries alone.
-    ///
-    /// This mirrors the verifier's walk, so a run in the witness stream can
-    /// be checked against the exact segment it is allowed to cover. Segment
-    /// ids are allocated in depth-first order and must match the builder's
-    /// allocation; `next_segment` starts at 1 because 0 is the root chain.
-    #[cfg(all(test, feature = "std"))]
-    fn plan_multiproof(
-        depth: usize,
-        queries: &[CausalQuery],
-        segment: u32,
-        next_segment: &mut u32,
-        slots: &mut Vec<MultiproofPlanSlot>,
-    ) -> Result<(), CausalProofError> {
-        debug_assert_ne!(queries.len(), 0);
-        let QueryWalk::Split(left, right) = classify_queries(depth, queries)? else {
-            return Ok(());
-        };
-        if left.is_empty() || right.is_empty() {
-            slots.push(MultiproofPlanSlot {
-                depth: depth_u16(depth.wrapping_add(1)),
-                segment,
-            });
-            let child = if left.is_empty() { right } else { left };
-            plan_multiproof(depth.saturating_add(1), child, segment, next_segment, slots)?;
-        } else {
-            let left_segment = *next_segment;
-            *next_segment = next_segment.wrapping_add(1);
-            let right_segment = *next_segment;
-            *next_segment = next_segment.wrapping_add(1);
-            plan_multiproof(
-                depth.saturating_add(1),
-                left,
-                left_segment,
-                next_segment,
-                slots,
-            )?;
-            plan_multiproof(
-                depth.saturating_add(1),
-                right,
-                right_segment,
-                next_segment,
-                slots,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Expands compressed witnesses into one value per plan slot.
-    #[cfg(all(test, feature = "std"))]
-    fn expand_multiproof_witnesses(
-        witnesses: &[CompressedCausalStep],
-        plan: &[MultiproofPlanSlot],
-    ) -> Result<Vec<CausalProofStep>, CausalProofError> {
-        let empty = empty_table();
-        let mut values: Vec<CausalProofStep> = Vec::with_capacity(plan.len());
-        let mut last_run_segment: Option<u32> = None;
-
-        for witness in witnesses {
-            if values.len() >= plan.len() {
-                return Err(CausalProofError::ExcessData);
-            }
-            let slot = plan[values.len()];
-            match *witness {
-                CompressedCausalStep::Step(step) => {
-                    let depth = slot.depth as usize;
-                    if step.count == 0 && step.hash == empty[depth] {
-                        return Err(CausalProofError::NonCanonicalStep);
-                    }
-                    values.push(step);
-                    last_run_segment = None;
-                }
-                CompressedCausalStep::EmptyRun {
-                    start_depth,
-                    length,
-                } => {
-                    let len = empty_run_len(start_depth, length, slot.depth as usize)?;
-                    let start = start_depth as usize;
-                    let segment = slot.segment;
-                    let remaining = plan[values.len()..]
-                        .iter()
-                        .take_while(|candidate| candidate.segment == segment)
-                        .count();
-                    if len > remaining {
-                        return Err(CausalProofError::RunCrossesSegment);
-                    }
-                    if last_run_segment == Some(segment) {
-                        return Err(CausalProofError::NonMaximalRun);
-                    }
-                    for offset in 0..len {
-                        values.push(CausalProofStep {
-                            hash: empty[start.saturating_add(offset)],
-                            count: 0,
-                        });
-                    }
-                    last_run_segment = Some(segment);
-                }
-            }
-        }
-
-        if values.len() != plan.len() {
-            return Err(CausalProofError::Truncated);
-        }
-        Ok(values)
-    }
-
-    /// Rebuilds a proof-tree node from the query slice and expanded witness
-    /// values, validating terminal consistency and non-minimality.
-    #[cfg(all(test, feature = "std"))]
-    fn rebuild_multiproof_node(
-        depth: usize,
-        queries: &[CausalQuery],
-        values: &mut core::slice::Iter<'_, CausalProofStep>,
-        empty: &EmptyTable,
-    ) -> Result<(Hash, u64), CausalProofError> {
-        let (left_queries, right_queries) = match classify_queries(depth, queries)? {
-            QueryWalk::Terminal => {
-                return Ok(terminal_multiproof_value(queries, depth, empty));
-            }
-            QueryWalk::Split(left, right) => (left, right),
-        };
-
-        let mut left: Option<(Hash, u64)> = None;
-        let mut right: Option<(Hash, u64)> = None;
-        if left_queries.is_empty() {
-            let step = values.next().ok_or(CausalProofError::Truncated)?;
-            left = Some((step.hash, step.count));
-        }
-        if right_queries.is_empty() {
-            let step = values.next().ok_or(CausalProofError::Truncated)?;
-            right = Some((step.hash, step.count));
-        }
-        if !left_queries.is_empty() {
-            left = Some(rebuild_multiproof_node(
-                depth.saturating_add(1),
-                left_queries,
-                values,
-                empty,
-            )?);
-        }
-        if !right_queries.is_empty() {
-            right = Some(rebuild_multiproof_node(
-                depth.saturating_add(1),
-                right_queries,
-                values,
-                empty,
-            )?);
-        }
-
-        let (left_hash, left_count) = left.ok_or(CausalProofError::Truncated)?;
-        let (right_hash, right_count) = right.ok_or(CausalProofError::Truncated)?;
-        let count = left_count
-            .checked_add(right_count)
-            .ok_or(CausalProofError::CountOverflow)?;
-        let hash = causal_node(
-            depth_u16(depth),
-            left_hash,
-            left_count,
-            right_hash,
-            right_count,
-        );
-        // A proof-tree node must not reconstruct to a canonical empty
-        // subtree: the walk should have terminated at its parent.
-        if count == 0 && hash == empty[depth] {
-            return Err(CausalProofError::NonMinimalTerminal);
-        }
-        Ok((hash, count))
-    }
-
-    /// Streams witnesses into the proof-tree walk without materializing the
-    /// slot plan or an expanded witness vector.
-    ///
-    /// A run is held as a count of pending empty slots; the recursive walk
-    /// consumes them at the depths it is already visiting. This keeps peak
-    /// verifier memory at `O(CAUSAL_DEPTH)` instead of `O(proof-tree nodes)`.
-    struct MultiproofWitnessCursor<'a> {
-        witnesses: &'a [CompressedCausalStep],
-        next: usize,
-        pending_empty: u16,
-        pending_depth: usize,
-        previous_was_run: bool,
-    }
-
-    impl<'a> MultiproofWitnessCursor<'a> {
-        fn new(witnesses: &'a [CompressedCausalStep]) -> Self {
-            Self {
-                witnesses,
-                next: 0,
-                pending_empty: 0,
-                pending_depth: 0,
-                previous_was_run: false,
-            }
-        }
-
-        /// Ends the current single-witness segment. A run may not cross it,
-        /// and a run in the next segment is not "back to back" with one in
-        /// this segment even though the two are adjacent in the stream.
-        fn end_segment(&mut self) -> Result<(), CausalProofError> {
-            if self.pending_empty > 0 {
-                return Err(CausalProofError::RunCrossesSegment);
-            }
-            self.previous_was_run = false;
-            Ok(())
-        }
-
-        fn take(
-            &mut self,
-            depth: usize,
-            segment_remaining: usize,
-            empty: &EmptyTable,
-        ) -> Result<CausalProofStep, CausalProofError> {
-            debug_assert!(segment_remaining > 0);
-
-            if self.pending_empty > 0 {
-                if self.pending_depth != depth {
-                    return Err(CausalProofError::NonContiguousRun {
-                        expected_sibling_depth: depth,
-                        actual_start: self.pending_depth,
-                    });
-                }
-                self.pending_empty = self.pending_empty.saturating_sub(1);
-                self.pending_depth = self.pending_depth.saturating_add(1);
-                return Ok(CausalProofStep {
-                    hash: empty[depth],
-                    count: 0,
-                });
-            }
-
-            let witness = *self
-                .witnesses
-                .get(self.next)
-                .ok_or(CausalProofError::Truncated)?;
-            self.next = self.next.saturating_add(1);
-
-            match witness {
-                CompressedCausalStep::Step(step) => {
-                    if step.count == 0 && step.hash == empty[depth] {
-                        return Err(CausalProofError::NonCanonicalStep);
-                    }
-                    self.previous_was_run = false;
-                    Ok(step)
-                }
-                CompressedCausalStep::EmptyRun {
-                    start_depth,
-                    length,
-                } => {
-                    let len = empty_run_len(start_depth, length, depth)?;
-                    if len > segment_remaining {
-                        return Err(CausalProofError::RunCrossesSegment);
-                    }
-                    if self.previous_was_run {
-                        return Err(CausalProofError::NonMaximalRun);
-                    }
-                    self.previous_was_run = true;
-                    self.pending_empty = u16::try_from(len.saturating_sub(1)).unwrap_or(u16::MAX);
-                    self.pending_depth = depth.saturating_add(1);
-                    Ok(CausalProofStep {
-                        hash: empty[depth],
-                        count: 0,
-                    })
-                }
-            }
-        }
-    }
-
-    /// Checks terminal consistency across the whole query tree before the
-    /// witness walk starts, so a proof with a terminal conflict reports that
-    /// error rather than a witness-stream error caused by consuming fewer
-    /// witnesses than the plan expects.
-    fn validate_multiproof_terminals(
-        depth: usize,
-        queries: &[CausalQuery],
-    ) -> Result<(), CausalProofError> {
-        let QueryWalk::Split(left, right) = classify_queries(depth, queries)? else {
-            return Ok(());
-        };
-        if !left.is_empty() {
-            validate_multiproof_terminals(depth.saturating_add(1), left)?;
-        }
-        if !right.is_empty() {
-            validate_multiproof_terminals(depth.saturating_add(1), right)?;
-        }
-        Ok(())
-    }
-
-    /// Counts the single-witness chain nodes from `depth` until a branch or
-    /// terminal. The result is the maximum run length plus explicit steps a
-    /// segment starting here can hold, computed once per segment.
-    fn multiproof_chain_len(mut depth: usize, mut queries: &[CausalQuery]) -> usize {
-        let mut len = 0usize;
-        loop {
-            if queries
-                .iter()
-                .any(|query| query.terminal_depth as usize == depth)
-                || depth >= CAUSAL_DEPTH
-            {
-                break;
-            }
-            let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-            let (left, right) = queries.split_at(cut);
-            if !left.is_empty() && !right.is_empty() {
-                break;
-            }
-            let child = if left.is_empty() { right } else { left };
-            if child.is_empty() {
-                break;
-            }
-            len = len.saturating_add(1);
-            depth = depth.saturating_add(1);
-            queries = child;
-        }
-        len
-    }
-
-    /// Streaming counterpart of [`rebuild_multiproof_node`]. `segment_remaining`
-    /// is the number of single-witness chain nodes left in the current
-    /// segment, including this one.
-    fn rebuild_multiproof_stream(
-        depth: usize,
-        queries: &[CausalQuery],
-        segment_remaining: usize,
-        cursor: &mut MultiproofWitnessCursor<'_>,
-        empty: &EmptyTable,
-    ) -> Result<(Hash, u64), CausalProofError> {
-        let (left_queries, right_queries) = match classify_queries(depth, queries)? {
-            QueryWalk::Terminal => {
-                cursor.end_segment()?;
-                return Ok(terminal_multiproof_value(queries, depth, empty));
-            }
-            QueryWalk::Split(left, right) => (left, right),
-        };
-
-        if left_queries.is_empty() || right_queries.is_empty() {
-            let step = cursor.take(depth.saturating_add(1), segment_remaining, empty)?;
-            let child_queries = if left_queries.is_empty() {
-                right_queries
-            } else {
-                left_queries
-            };
-            let (child_hash, child_count) = rebuild_multiproof_stream(
-                depth.saturating_add(1),
-                child_queries,
-                segment_remaining.saturating_sub(1),
-                cursor,
-                empty,
-            )?;
-            let (left, right) = if left_queries.is_empty() {
-                ((step.hash, step.count), (child_hash, child_count))
-            } else {
-                ((child_hash, child_count), (step.hash, step.count))
-            };
-            return combine_multiproof_node(depth, left, right, empty);
-        }
-
-        // A branch ends the parent segment; each child starts a new one.
-        cursor.end_segment()?;
-        let left_remaining = multiproof_chain_len(depth.saturating_add(1), left_queries);
-        let (left_hash, left_count) = rebuild_multiproof_stream(
-            depth.saturating_add(1),
-            left_queries,
-            left_remaining,
-            cursor,
-            empty,
-        )?;
-        let right_remaining = multiproof_chain_len(depth.saturating_add(1), right_queries);
-        let (right_hash, right_count) = rebuild_multiproof_stream(
-            depth.saturating_add(1),
-            right_queries,
-            right_remaining,
-            cursor,
-            empty,
-        )?;
-        combine_multiproof_node(
-            depth,
-            (left_hash, left_count),
-            (right_hash, right_count),
-            empty,
-        )
-    }
-
-    /// Reference batch verifier retained for differential tests. It is not on
-    /// the public path; [`verify_causal_multiproof`] streams instead.
-    #[cfg(all(test, feature = "std"))]
-    fn verify_causal_multiproof_batch(
-        proof: &CausalMultiproof,
-        root: Hash,
-        count: u64,
-    ) -> Result<bool, CausalProofError> {
-        validate_multiproof_queries(&proof.queries)?;
-        let mut slots = Vec::new();
-        let mut next_segment = 1u32;
-        plan_multiproof(0, &proof.queries, 0, &mut next_segment, &mut slots)?;
-        let values = expand_multiproof_witnesses(&proof.witnesses, &slots)?;
-        let empty = empty_table();
-        let mut iter = values.iter();
-        let (hash, rebuilt_count) = rebuild_multiproof_node(0, &proof.queries, &mut iter, &empty)?;
-        if iter.next().is_some() {
-            return Err(CausalProofError::ExcessData);
-        }
-        Ok(hash == root && rebuilt_count == count)
-    }
-
-    /// Verifies a canonical causal multiproof against a trusted root/count.
-    ///
-    /// Structural failures return [`Err`]; a well-formed proof that rebuilds
-    /// a different root or count returns `Ok(false)`, matching the
-    /// single-key compressed verifiers.
-    ///
-    /// The walk is streaming: it holds only the witness cursor and one stack
-    /// frame per depth, not a materialized slot plan or expanded witness
-    /// vector.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CausalProofError`] for a malformed or non-canonical proof.
-    pub fn verify_causal_multiproof(
-        proof: &CausalMultiproof,
-        root: Hash,
-        count: u64,
-    ) -> Result<bool, CausalProofError> {
-        validate_multiproof_queries(&proof.queries)?;
-        validate_multiproof_terminals(0, &proof.queries)?;
-        let empty = empty_table();
-        let remaining = multiproof_chain_len(0, &proof.queries);
-        let mut cursor = MultiproofWitnessCursor::new(&proof.witnesses);
-        let (hash, rebuilt_count) =
-            rebuild_multiproof_stream(0, &proof.queries, remaining, &mut cursor, &empty)?;
-        if cursor.pending_empty > 0 {
-            return Err(CausalProofError::RunCrossesSegment);
-        }
-        if cursor.next != proof.witnesses.len() {
-            return Err(CausalProofError::ExcessData);
-        }
-        Ok(hash == root && rebuilt_count == count)
-    }
-
-    fn flush_multiproof_run(
-        witnesses: &mut Vec<CompressedCausalStep>,
-        run: &mut Option<(u16, u16, u32)>,
-    ) {
-        if let Some((start_depth, length, _segment)) = run.take() {
-            witnesses.push(CompressedCausalStep::EmptyRun {
-                start_depth,
-                length,
-            });
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_multiproof_witness(
-        witnesses: &mut Vec<CompressedCausalStep>,
-        run: &mut Option<(u16, u16, u32)>,
-        hash: Hash,
-        count: u64,
-        depth: u16,
-        segment: u32,
-        empty: &EmptyTable,
-    ) {
-        let is_empty = count == 0 && hash == empty[depth as usize];
-        if is_empty {
-            match run {
-                Some((start, length, run_segment))
-                    if *run_segment == segment && start.saturating_add(*length) == depth =>
-                {
-                    *length = length.saturating_add(1);
-                }
-                _ => {
-                    flush_multiproof_run(witnesses, run);
-                    *run = Some((depth, 1, segment));
-                }
-            }
-        } else {
-            flush_multiproof_run(witnesses, run);
-            witnesses.push(CompressedCausalStep::Step(CausalProofStep { hash, count }));
-        }
-    }
-
-    fn read_multiproof_u8(bytes: &[u8], cursor: &mut usize) -> Result<u8, CausalProofError> {
-        let byte = *bytes.get(*cursor).ok_or(CausalProofError::Truncated)?;
-        *cursor = cursor.wrapping_add(1);
-        Ok(byte)
-    }
-
-    fn read_multiproof_u16(bytes: &[u8], cursor: &mut usize) -> Result<u16, CausalProofError> {
-        let slice = bytes
-            .get(*cursor..cursor.saturating_add(2))
-            .ok_or(CausalProofError::Truncated)?;
-        *cursor = cursor.wrapping_add(2);
-        Ok(u16::from_be_bytes([slice[0], slice[1]]))
-    }
-
-    fn read_multiproof_u32(bytes: &[u8], cursor: &mut usize) -> Result<u32, CausalProofError> {
-        let slice = bytes
-            .get(*cursor..cursor.saturating_add(4))
-            .ok_or(CausalProofError::Truncated)?;
-        *cursor = cursor.wrapping_add(4);
-        Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    }
-
-    fn read_multiproof_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64, CausalProofError> {
-        let slice = bytes
-            .get(*cursor..cursor.saturating_add(8))
-            .ok_or(CausalProofError::Truncated)?;
-        *cursor = cursor.wrapping_add(8);
-        Ok(u64::from_be_bytes([
-            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-        ]))
-    }
-
-    fn read_multiproof_hash(bytes: &[u8], cursor: &mut usize) -> Result<Hash, CausalProofError> {
-        let slice = bytes
-            .get(*cursor..cursor.saturating_add(32))
-            .ok_or(CausalProofError::Truncated)?;
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(slice);
-        *cursor = cursor.wrapping_add(32);
-        Ok(hash)
-    }
-
-    impl CausalMultiproof {
-        /// Encodes the proof in the fixed big-endian layout from the design
-        /// note: `u16(q)`, queries, `u32(w)`, witnesses.
-        #[must_use]
-        pub fn encode(&self) -> Vec<u8> {
-            let capacity = 6_usize
-                .saturating_add(self.queries.len().saturating_mul(35))
-                .saturating_add(self.witnesses.len().saturating_mul(41));
-            let mut out = Vec::with_capacity(capacity);
-            let query_count = u16::try_from(self.queries.len()).unwrap_or(u16::MAX);
-            out.extend_from_slice(&query_count.to_be_bytes());
-            for query in &self.queries {
-                out.extend_from_slice(&query.key);
-                out.push(query.kind.to_byte());
-                out.extend_from_slice(&query.terminal_depth.to_be_bytes());
-            }
-            let witness_count = u32::try_from(self.witnesses.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&witness_count.to_be_bytes());
-            for witness in &self.witnesses {
-                match *witness {
-                    CompressedCausalStep::Step(step) => {
-                        out.push(0x00);
-                        out.extend_from_slice(&step.hash);
-                        out.extend_from_slice(&step.count.to_be_bytes());
-                    }
-                    CompressedCausalStep::EmptyRun {
-                        start_depth,
-                        length,
-                    } => {
-                        out.push(0x01);
-                        out.extend_from_slice(&start_depth.to_be_bytes());
-                        out.extend_from_slice(&length.to_be_bytes());
-                    }
-                }
-            }
-            out
-        }
-
-        /// Decodes and structurally validates a proof from [`Self::encode`]
-        /// output. Trailing bytes and truncated input are rejected.
-        ///
-        /// # Errors
-        ///
-        /// Returns [`CausalProofError`] for malformed, non-canonical, or
-        /// incomplete input.
-        pub fn decode(bytes: &[u8]) -> Result<Self, CausalProofError> {
-            let mut cursor = 0usize;
-            let query_count = read_multiproof_u16(bytes, &mut cursor)? as usize;
-            if query_count == 0 {
-                return Err(CausalProofError::NoQueries);
-            }
-            if query_count > MAX_MULTIPROOF_QUERIES {
-                return Err(CausalProofError::TooManyQueries);
-            }
-            let max_encoded_size = 1_usize.saturating_add(11_821_usize.saturating_mul(query_count));
-            if bytes.len() > max_encoded_size {
-                return Err(CausalProofError::ExcessData);
-            }
-
-            let mut queries = Vec::with_capacity(query_count);
-            for _ in 0..query_count {
-                let key = read_multiproof_hash(bytes, &mut cursor)?;
-                let kind = match read_multiproof_u8(bytes, &mut cursor)? {
-                    0x00 => CausalQueryKind::Inclusion,
-                    0x01 => CausalQueryKind::NonInclusion,
-                    _ => return Err(CausalProofError::UnknownTag),
-                };
-                let terminal_depth = read_multiproof_u16(bytes, &mut cursor)?;
-                queries.push(CausalQuery {
-                    key,
-                    kind,
-                    terminal_depth,
-                });
-            }
-            validate_multiproof_queries(&queries)?;
-
-            let witness_count = read_multiproof_u32(bytes, &mut cursor)? as usize;
-            // The hard size bound is derived from the query count: at most
-            // 256q Step entries and at most 256q + 2q - 1 EmptyRun entries.
-            // Check it before consuming attacker-controlled witness data.
-            let max_witnesses = query_count.saturating_mul(514).saturating_sub(1);
-            if witness_count > max_witnesses {
-                return Err(CausalProofError::ExcessData);
-            }
-            let mut witnesses = Vec::new();
-            for _ in 0..witness_count {
-                match read_multiproof_u8(bytes, &mut cursor)? {
-                    0x00 => {
-                        let hash = read_multiproof_hash(bytes, &mut cursor)?;
-                        let count = read_multiproof_u64(bytes, &mut cursor)?;
-                        witnesses.push(CompressedCausalStep::Step(CausalProofStep { hash, count }));
-                    }
-                    0x01 => {
-                        let start_depth = read_multiproof_u16(bytes, &mut cursor)?;
-                        let length = read_multiproof_u16(bytes, &mut cursor)?;
-                        if length == 0 {
-                            return Err(CausalProofError::Truncated);
-                        }
-                        if start_depth == 0 || start_depth as usize > CAUSAL_DEPTH {
-                            return Err(CausalProofError::InvalidDepth(start_depth));
-                        }
-                        if (start_depth as usize)
-                            .saturating_add(length as usize)
-                            .saturating_sub(1)
-                            > CAUSAL_DEPTH
-                        {
-                            return Err(CausalProofError::InvalidDepth(start_depth));
-                        }
-                        witnesses.push(CompressedCausalStep::EmptyRun {
-                            start_depth,
-                            length,
-                        });
-                    }
-                    _ => return Err(CausalProofError::UnknownTag),
-                }
-            }
-
-            if cursor != bytes.len() {
-                return Err(CausalProofError::ExcessData);
-            }
-            Ok(Self { queries, witnesses })
-        }
-    }
-
-    impl CausalSet {
-        /// Returns the minimal canonical-empty terminal depth for an absent
-        /// key: the first depth on its path whose subtree is empty.
-        fn non_inclusion_terminal_depth(&self, key: &Hash) -> usize {
-            if self.keys.is_empty() {
-                return 0;
-            }
-            let mut prefix = [0u8; 32];
-            for depth in 0..CAUSAL_DEPTH {
-                let child_depth = depth_u16(depth.wrapping_add(1));
-                let (_, child_prefix) = Self::step_prefixes(prefix, key, depth);
-                let is_empty = self
-                    .nodes
-                    .get(&(child_depth, child_prefix))
-                    .is_none_or(|(_, count)| *count == 0);
-                if is_empty {
-                    return depth.wrapping_add(1);
-                }
-                prefix = child_prefix;
-            }
-            CAUSAL_DEPTH
-        }
-
-        /// Builds the ascending query list for `keys`, choosing inclusion or
-        /// minimal non-inclusion from membership.
-        fn queries_for_multiproof(
-            &self,
-            keys: &[Hash],
-        ) -> Result<Vec<CausalQuery>, CausalProofError> {
-            if keys.is_empty() {
-                return Err(CausalProofError::NoQueries);
-            }
-            if keys.len() > MAX_MULTIPROOF_QUERIES {
-                return Err(CausalProofError::TooManyQueries);
-            }
-            for pair in keys.windows(2) {
-                if pair[0] >= pair[1] {
-                    return Err(CausalProofError::UnsortedQueries);
-                }
-            }
-
-            let mut queries = Vec::with_capacity(keys.len());
-            for key in keys {
-                if self.keys.contains(key) {
-                    queries.push(CausalQuery {
-                        key: *key,
-                        kind: CausalQueryKind::Inclusion,
-                        terminal_depth: depth_u16(CAUSAL_DEPTH),
-                    });
-                } else {
-                    queries.push(CausalQuery {
-                        key: *key,
-                        kind: CausalQueryKind::NonInclusion,
-                        terminal_depth: depth_u16(self.non_inclusion_terminal_depth(key)),
-                    });
-                }
-            }
-            Ok(queries)
-        }
-
-        /// Walks the trie alongside the query set, emitting off-tree
-        /// witnesses in witness-first depth-first order.
-        #[allow(clippy::too_many_arguments)]
-        fn emit_multiproof(
-            &self,
-            depth: usize,
-            prefix: [u8; 32],
-            queries: &[CausalQuery],
-            segment: u32,
-            next_segment: &mut u32,
-            empty: &EmptyTable,
-            witnesses: &mut Vec<CompressedCausalStep>,
-            run: &mut Option<(u16, u16, u32)>,
-        ) -> Result<(), CausalProofError> {
-            let terminates = queries
-                .iter()
-                .any(|query| query.terminal_depth as usize == depth);
-            if terminates {
-                flush_multiproof_run(witnesses, run);
-                return Ok(());
-            }
-            if depth >= CAUSAL_DEPTH {
-                return Err(CausalProofError::TerminalConflict);
-            }
-
-            let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-            let (left_queries, right_queries) = queries.split_at(cut);
-            let byte_idx = depth / 8;
-            let bit = 1_u8 << 7_usize.wrapping_sub(depth % 8);
-
-            if left_queries.is_empty() || right_queries.is_empty() {
-                let (sibling_prefix, child_prefix, child_queries) = if left_queries.is_empty() {
-                    let mut sibling_prefix = prefix;
-                    sibling_prefix[byte_idx] &= !bit;
-                    let mut child_prefix = prefix;
-                    child_prefix[byte_idx] |= bit;
-                    (sibling_prefix, child_prefix, right_queries)
-                } else {
-                    let mut sibling_prefix = prefix;
-                    sibling_prefix[byte_idx] |= bit;
-                    let mut child_prefix = prefix;
-                    child_prefix[byte_idx] &= !bit;
-                    (sibling_prefix, child_prefix, left_queries)
-                };
-                let child_depth = depth_u16(depth.wrapping_add(1));
-                let (hash, count) = self
-                    .nodes
-                    .get(&(child_depth, sibling_prefix))
-                    .copied()
-                    .unwrap_or((empty[depth.wrapping_add(1)], 0));
-                push_multiproof_witness(witnesses, run, hash, count, child_depth, segment, empty);
-                self.emit_multiproof(
-                    depth.saturating_add(1),
-                    child_prefix,
-                    child_queries,
-                    segment,
-                    next_segment,
-                    empty,
-                    witnesses,
-                    run,
-                )?;
-            } else {
-                flush_multiproof_run(witnesses, run);
-                let left_segment = *next_segment;
-                *next_segment = next_segment.wrapping_add(1);
-                let right_segment = *next_segment;
-                *next_segment = next_segment.wrapping_add(1);
-                let mut left_prefix = prefix;
-                left_prefix[byte_idx] &= !bit;
-                let mut right_prefix = prefix;
-                right_prefix[byte_idx] |= bit;
-                self.emit_multiproof(
-                    depth.saturating_add(1),
-                    left_prefix,
-                    left_queries,
-                    left_segment,
-                    next_segment,
-                    empty,
-                    witnesses,
-                    run,
-                )?;
-                self.emit_multiproof(
-                    depth.saturating_add(1),
-                    right_prefix,
-                    right_queries,
-                    right_segment,
-                    next_segment,
-                    empty,
-                    witnesses,
-                    run,
-                )?;
-            }
-            Ok(())
-        }
-
-        /// Builds a canonical multiproof for `keys`.
-        ///
-        /// `keys` must be strictly ascending; membership decides the query
-        /// kind and non-inclusion terminal depth. The returned proof is not
-        /// self-describing: supply `self.root()` and `self.count()` to
-        /// [`verify_causal_multiproof`].
-        ///
-        /// # Errors
-        ///
-        /// Returns [`CausalProofError`] if `keys` is empty, too long, or
-        /// not strictly ascending.
-        pub fn multiproof(&self, keys: &[Hash]) -> Result<CausalMultiproof, CausalProofError> {
-            let queries = self.queries_for_multiproof(keys)?;
-            let empty = empty_table();
-            let mut witnesses = Vec::new();
-            let mut next_segment = 1u32;
-            let mut run: Option<(u16, u16, u32)> = None;
-            self.emit_multiproof(
-                0,
-                [0u8; 32],
-                &queries,
-                0,
-                &mut next_segment,
-                &empty,
-                &mut witnesses,
-                &mut run,
-            )?;
-            flush_multiproof_run(&mut witnesses, &mut run);
-            Ok(CausalMultiproof { queries, witnesses })
-        }
-    }
-
-    impl CausalSet {
-        /// Splits `prefix` (bits `0..d` already set to `key`'s path, the
-        /// rest zero) into `key`'s two depth-`d+1` children: `(sibling,
-        /// own)`. `sibling` is the subtree `key` does *not* descend into;
-        /// `own` is the one it does. Shared by [`Self::inclusion_proof`]
-        /// and [`Self::non_inclusion_proof`], whose only difference is what
-        /// they do with `own` (walk it unconditionally vs. stop at the
-        /// first empty one).
-        fn step_prefixes(mut prefix: [u8; 32], key: &Hash, d: usize) -> ([u8; 32], [u8; 32]) {
-            let mut sibling = prefix;
-            let byte_idx = d / 8;
-            let bit = 1_u8 << 7_usize.wrapping_sub(d % 8);
-            if causal_bit(key, d) == 0 {
-                // key goes left; sibling is right.
-                sibling[byte_idx] |= bit;
-                prefix[byte_idx] &= !bit;
-            } else {
-                // key goes right; sibling is left.
-                sibling[byte_idx] &= !bit;
-                prefix[byte_idx] |= bit;
-            }
-            (sibling, prefix)
-        }
-
-        /// Looks up the sibling at `(child_depth, sibling_prefix)`, falling
-        /// back to the canonical empty node for that depth, and packages it
-        /// as a proof step.
-        fn sibling_step(
-            &self,
-            empty: &EmptyTable,
-            child_depth: u16,
-            sibling_prefix: [u8; 32],
-            d: usize,
-        ) -> CausalProofStep {
-            let (sib_hash, sib_count) = self
-                .nodes
-                .get(&(child_depth, sibling_prefix))
-                .copied()
-                .unwrap_or((empty[d.wrapping_add(1)], 0));
-            CausalProofStep {
-                hash: sib_hash,
-                count: sib_count,
-            }
-        }
-
-        /// Returns the ordered (leaf-to-root) sibling path proving `key` is a
-        /// member of `self`, along with `self`'s root and count. Returns
-        /// [`None`] if `key` is not a member; there is no inclusion proof for
-        /// a non-member. O(256 · log n) — walks the node cache.
-        #[must_use]
-        pub fn inclusion_proof(&self, key: &Hash) -> Option<(Vec<CausalProofStep>, Hash, u64)> {
-            if self.keys.is_empty() || !self.keys.contains(key) {
-                return None;
-            }
-            let empty = empty_table();
-            let mut path = Vec::with_capacity(CAUSAL_DEPTH);
-            let mut prefix = [0u8; 32];
-            for d in 0..CAUSAL_DEPTH {
-                let child_depth = depth_u16(d.wrapping_add(1));
-                let (sibling_prefix, own_prefix) = Self::step_prefixes(prefix, key, d);
-                path.push(self.sibling_step(&empty, child_depth, sibling_prefix, d));
-                prefix = own_prefix;
-            }
-            let root_hash = self.root();
-            let root_count = self.count();
-            path.reverse();
-            Some((path, root_hash, root_count))
-        }
-
-        /// Returns the ordered (leaf-to-root) sibling path proving `key` is
-        /// NOT a member of `self` (the key-directed path terminates in a
-        /// canonical empty subtree at the returned depth), along with
-        /// `self`'s root and count. Returns [`None`] if `key` IS a member; no
-        /// non-inclusion proof exists for a member. O(256 · log n) — walks the
-        /// node cache.
-        #[must_use]
-        pub fn non_inclusion_proof(
-            &self,
-            key: &Hash,
-        ) -> Option<(Vec<CausalProofStep>, usize, Hash, u64)> {
-            let empty = empty_table();
-            if self.keys.is_empty() {
-                return Some((Vec::new(), 0, empty[0], 0));
-            }
-            // Walk down the key-directed path, collecting siblings, until we
-            // hit an empty node (the key is not in the set).
-            let mut path = Vec::new();
-            let mut prefix = [0u8; 32];
-            for d in 0..CAUSAL_DEPTH {
-                let child_depth = depth_u16(d.wrapping_add(1));
-                let (sibling_prefix, child_prefix) = Self::step_prefixes(prefix, key, d);
-                path.push(self.sibling_step(&empty, child_depth, sibling_prefix, d));
-                // Check if the child node on the key-directed path exists
-                // and is non-empty.
-                let child = self.nodes.get(&(child_depth, child_prefix));
-                let child_is_empty = child.is_none_or(|(_, c)| *c == 0);
-                if child_is_empty {
-                    // Found the terminal: an empty subtree at depth d+1.
-                    let root_hash = self.root();
-                    let root_count = self.count();
-                    path.reverse();
-                    return Some((path, d.wrapping_add(1), root_hash, root_count));
-                }
-                prefix = child_prefix;
-            }
-            // All 256 levels are non-empty and key was found — this is
-            // actually an inclusion case, but the caller asked for
-            // non_inclusion_proof which returns None for members.
-            None
-        }
-    }
-
-    /// Recomputes `s`'s root from `key`'s `causal_leaf` and `path`
-    /// (leaf-to-root ordered siblings) and reports whether it matches `root`
-    /// and `count`.
-    #[must_use]
-    pub fn verify_causal_inclusion(
-        key: &Hash,
-        path: &[CausalProofStep],
-        root: Hash,
-        count: u64,
-    ) -> bool {
-        verify_causal_path(causal_leaf(*key), 1, CAUSAL_DEPTH, key, path, root, count)
-    }
-
-    /// Recomputes a root from the canonical empty hash at `terminal_depth`
-    /// and `path` (leaf-to-root ordered siblings) and reports whether it
-    /// matches `root` and `count`.
-    #[must_use]
-    pub fn verify_causal_non_inclusion(
-        key: &Hash,
-        terminal_depth: usize,
-        path: &[CausalProofStep],
-        root: Hash,
-        count: u64,
-    ) -> bool {
-        if terminal_depth > CAUSAL_DEPTH {
-            return false;
-        }
-        if path.len() != terminal_depth {
-            return false;
-        }
-        // Minimality: if the sibling at the terminal depth were also
-        // canonical-empty, the parent at terminal_depth - 1 would have two
-        // empty children and so be canonical-empty itself — the descent
-        // would have stopped a level higher. Biconditional, so this is
-        // exact, not a heuristic.
-        if let Some(s0) = path.first() {
-            if s0.count == 0 && s0.hash == empty_table()[terminal_depth] {
-                return false;
-            }
-        }
-        // Under `std`, `empty_table` is built once and reused by root, proof,
-        // and verification operations. The no_std fallback retains allocation-
-        // free portability without requiring a synchronization primitive.
-        verify_causal_path(
-            empty_table()[terminal_depth],
-            0,
-            terminal_depth,
-            key,
-            path,
-            root,
-            count,
-        )
-    }
-
-    /// Sums two subtree/sibling counts. A locally built causal set's
-    /// population is bounded by the number of distinct 32-byte keys held in
-    /// memory, so this sum cannot reach `u64::MAX`; `saturating_add` avoids a
-    /// panic path without changing any reachable result. Verification of an
-    /// untrusted path uses `checked_add` in `verify_causal_path` and rejects
-    /// overflow, as the draft's "Room-version validity" section requires.
-    fn count_sum(a: u64, b: u64) -> u64 {
-        a.saturating_add(b)
-    }
-
-    /// Recomputes a causal trie root from a terminal node (either a
-    /// `causal_leaf` and count 1, or a canonical empty hash and count 0) by
-    /// applying `path`'s siblings from the level just above the terminal
-    /// depth up to the root. `path` is ordered leaf-to-root (deepest sibling
-    /// first), so `depth` walks downward from `terminal_depth - 1` to 0;
-    /// `path.len() == terminal_depth` is checked first, so the decrement
-    /// below never underflows past 0.
-    ///
-    /// The side (left/right) at each level is derived from `causal_bit(key,
-    /// depth)`, not stored in the path — this removes a redundant wire field
-    /// and eliminates an entire class of forgery.
-    fn verify_causal_path(
-        terminal_hash: Hash,
-        terminal_count: u64,
-        terminal_depth: usize,
-        key: &Hash,
-        path: &[CausalProofStep],
-        root: Hash,
-        count: u64,
-    ) -> bool {
-        if path.len() != terminal_depth {
-            return false;
-        }
-        let mut cur_hash = terminal_hash;
-        let mut cur_count = terminal_count;
-        let mut depth = terminal_depth;
-        for step in path {
-            depth = depth.saturating_sub(1);
-            let side = if causal_bit(key, depth) == 0 {
-                CausalSide::Right
-            } else {
-                CausalSide::Left
-            };
-            cur_hash = match side {
-                CausalSide::Left => {
-                    causal_node(depth_u16(depth), step.hash, step.count, cur_hash, cur_count)
-                }
-                CausalSide::Right => {
-                    causal_node(depth_u16(depth), cur_hash, cur_count, step.hash, step.count)
-                }
-            };
-            cur_count = match cur_count.checked_add(step.count) {
-                Some(sum) => sum,
-                None => return false,
-            };
-        }
-        cur_hash == root && cur_count == count
-    }
-
-    #[cfg(all(test, feature = "std"))]
-    mod test_oracle {
-        use super::*;
-
-        #[derive(Debug, PartialEq, Eq)]
-        pub(crate) enum TerminalKind {
-            Leaf,
-            Empty,
-        }
-
-        /// `subtree_root`, generalized to accept an empty key set.
-        pub(crate) fn subtree_root_or_empty(keys: &[Hash], depth: usize) -> (Hash, u64) {
-            if keys.is_empty() {
-                (empty_table()[depth], 0)
-            } else {
-                subtree_root(keys, depth)
-            }
-        }
-
-        /// Splits `keys` into (left, right) by their bit at `depth`, matching
-        /// [`causal_bit`]'s MSB-first convention.
-        fn partition_by_bit(keys: &[Hash], depth: usize) -> (Vec<Hash>, Vec<Hash>) {
-            let mut left = Vec::new();
-            let mut right = Vec::new();
-            for k in keys {
-                if causal_bit(k, depth) == 0 {
-                    left.push(*k);
-                } else {
-                    right.push(*k);
-                }
-            }
-            (left, right)
-        }
-
-        /// Independent recursive computation of the causal trie root for a
-        /// given key set. Used as a differential oracle against the
-        /// incremental node-cache implementation.
-        pub(crate) fn subtree_root(keys: &[Hash], depth: usize) -> (Hash, u64) {
-            if depth == CAUSAL_DEPTH {
-                return (causal_leaf(keys[0]), 1);
-            }
-            let (left, right) = partition_by_bit(keys, depth);
-            let next_depth = depth.saturating_add(1);
-            let (left_hash, left_count) = subtree_root_or_empty(&left, next_depth);
-            let (right_hash, right_count) = subtree_root_or_empty(&right, next_depth);
-            (
-                causal_node(
-                    depth_u16(depth),
-                    left_hash,
-                    left_count,
-                    right_hash,
-                    right_count,
-                ),
-                count_sum(left_count, right_count),
-            )
-        }
-
-        /// Sets bit `bit` (MSB-first, matching [`causal_bit`]) in `prefix`.
-        fn set_bit(prefix: &mut [u8; 32], bit: usize) {
-            prefix[bit / 8] |= 1 << (7_usize.wrapping_sub(bit % 8));
-        }
-
-        /// Clears bit `bit` (MSB-first, matching [`causal_bit`]) in `prefix`.
-        fn clear_bit(prefix: &mut [u8; 32], bit: usize) {
-            prefix[bit / 8] &= !(1 << (7_usize.wrapping_sub(bit % 8)));
-        }
-
-        /// Memoized causal-trie oracle.
-        ///
-        /// Builds every non-empty subtree of the trie over `keys` exactly
-        /// once, keyed by `(depth, prefix)` the same way the production node
-        /// cache is — `O(n·depth)` nodes total. A proof for any key is then
-        /// just `O(depth)` memo lookups, instead of the from-scratch
-        /// `O(n·depth²)` recompute the old `descend` paid per key (and
-        /// `O(n²·depth²)` across the set). This is what lets the dense tests
-        /// run `n` up to 64 at negligible cost.
-        pub(crate) struct CausalOracle {
-            nodes: std::collections::HashMap<(u16, [u8; 32]), (Hash, u64)>,
-        }
-
-        impl CausalOracle {
-            /// Builds the memoized subtree table for `keys`.
-            pub(crate) fn new(keys: &[Hash]) -> Self {
-                let mut nodes = std::collections::HashMap::new();
-                let empty = empty_table();
-                Self::build(&mut nodes, keys, 0, [0u8; 32], &empty);
-                Self { nodes }
-            }
-
-            fn build(
-                nodes: &mut std::collections::HashMap<(u16, [u8; 32]), (Hash, u64)>,
-                keys: &[Hash],
-                depth: usize,
-                prefix: [u8; 32],
-                empty: &EmptyTable,
-            ) {
-                let Some(first) = keys.first() else {
-                    return;
-                };
-                if depth == CAUSAL_DEPTH {
-                    nodes.insert((depth_u16(depth), prefix), (causal_leaf(*first), 1));
-                    return;
-                }
-                let (left, right) = partition_by_bit(keys, depth);
-                let next_depth = depth.saturating_add(1);
-                let mut left_prefix = prefix;
-                let mut right_prefix = prefix;
-                clear_bit(&mut left_prefix, depth);
-                set_bit(&mut right_prefix, depth);
-                Self::build(nodes, &left, next_depth, left_prefix, empty);
-                Self::build(nodes, &right, next_depth, right_prefix, empty);
-                let (left_hash, left_count) = nodes
-                    .get(&(depth_u16(next_depth), left_prefix))
-                    .copied()
-                    .unwrap_or((empty[next_depth], 0));
-                let (right_hash, right_count) = nodes
-                    .get(&(depth_u16(next_depth), right_prefix))
-                    .copied()
-                    .unwrap_or((empty[next_depth], 0));
-                nodes.insert(
-                    (depth_u16(depth), prefix),
-                    (
-                        causal_node(
-                            depth_u16(depth),
-                            left_hash,
-                            left_count,
-                            right_hash,
-                            right_count,
-                        ),
-                        count_sum(left_count, right_count),
-                    ),
-                );
-            }
-
-            /// Root (`hash`, `count`) of the whole key set — the node at
-            /// depth 0, or the canonical empty root.
-            pub(crate) fn root(&self) -> (Hash, u64) {
-                self.nodes
-                    .get(&(depth_u16(0), [0u8; 32]))
-                    .copied()
-                    .unwrap_or((empty_table()[0], 0))
-            }
-
-            /// The root (`hash`, `count`) of the whole key set, plus the
-            /// leaf-to-root sibling path along `target`'s bit-directed
-            /// descent. A member ends in [`TerminalKind::Leaf`] at
-            /// [`CAUSAL_DEPTH`]; a non-member ends in [`TerminalKind::Empty`]
-            /// at the first depth whose target-directed subtree is empty.
-            pub(crate) fn descend(
-                &self,
-                target: &Hash,
-            ) -> (Hash, u64, Vec<CausalProofStep>, TerminalKind, usize) {
-                let empty = empty_table();
-                let mut path = Vec::with_capacity(CAUSAL_DEPTH);
-                let mut prefix = [0u8; 32];
-                let mut depth = 0;
-                let (kind, term_depth) = loop {
-                    if !self.nodes.contains_key(&(depth_u16(depth), prefix)) {
-                        break (TerminalKind::Empty, depth);
-                    }
-                    if depth == CAUSAL_DEPTH {
-                        break (TerminalKind::Leaf, depth);
-                    }
-                    let next_depth = depth.saturating_add(1);
-                    let mut sibling_prefix = prefix;
-                    if causal_bit(target, depth) == 0 {
-                        set_bit(&mut sibling_prefix, depth);
-                        clear_bit(&mut prefix, depth);
-                    } else {
-                        clear_bit(&mut sibling_prefix, depth);
-                        set_bit(&mut prefix, depth);
-                    }
-                    let (sibling_hash, sibling_count) = self
-                        .nodes
-                        .get(&(depth_u16(next_depth), sibling_prefix))
-                        .copied()
-                        .unwrap_or((empty[next_depth], 0));
-                    path.push(CausalProofStep {
-                        hash: sibling_hash,
-                        count: sibling_count,
-                    });
-                    depth = next_depth;
-                };
-                path.reverse();
-                let (root_hash, root_count) = self.root();
-                (root_hash, root_count, path, kind, term_depth)
-            }
-        }
-    }
-
-    /// Differential coverage comparing the incremental node-cache
-    /// implementation against [`test_oracle`]'s independent recursive
-    /// computation.
-    ///
-    /// This lives here (rather than in `tests/unit/test_causal.rs`) because
-    /// `test_oracle` is `pub(crate)` and gated on `#[cfg(test)]`: it is only
-    /// compiled in when this crate builds *itself* under test (`cargo test
-    /// --lib`), not when an external integration-test binary links this
-    /// crate as an ordinary dependency. Only a same-crate `#[cfg(test)]`
-    /// module can see it.
-    #[cfg(all(test, feature = "std"))]
-    mod tests {
-        use super::test_oracle::{subtree_root_or_empty, CausalOracle, TerminalKind};
-        use super::*;
-
-        /// A key with exactly one bit set, at bit index `bit` (MSB-first,
-        /// matching [`causal_bit`]).
-        ///
-        /// Deliberately not `HASH_SIZE`-uniform: a same-byte key such as
-        /// `[0xAA; 32]` can't distinguish a correct `byte_idx`/`bit_idx`
-        /// split from an off-by-one at a byte boundary, because every bit in
-        /// the key is identical either side of the boundary. A single-bit
-        /// key makes the boundary observable.
-        fn bit_key(bit: usize) -> Hash {
-            let mut k = [0u8; 32];
-            k[bit / 8] |= 1 << (7_usize.wrapping_sub(bit % 8));
-            k
-        }
-
-        /// Deterministic xorshift64 → 256-bit keys. Every byte of each key
-        /// is populated, exercising Phase 2's tail-zeroing loop and
-        /// intra-byte mask across all 32 bytes.
-        fn dense_keys(seed: u64, count: usize) -> Vec<Hash> {
-            let mut state = seed;
-            let mut keys = Vec::with_capacity(count);
-            for _ in 0..count {
-                let mut k = [0u8; 32];
-                for chunk in k.chunks_mut(8) {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    chunk.copy_from_slice(&state.to_le_bytes());
-                }
-                keys.push(k);
-            }
-            keys
-        }
-
-        /// Asserts `set` and `oracle` agree with each other and with
-        /// `(ref_root, ref_count)`, then cross-checks every inclusion proof
-        /// in `keys` between the two. `label` is appended to failure
-        /// messages to disambiguate which test/iteration failed.
-        fn assert_matches_oracle(
-            set: &CausalSet,
-            oracle: &CausalOracle,
-            ref_root: Hash,
-            ref_count: u64,
-            keys: &[Hash],
-            label: &str,
-        ) {
-            assert_eq!(set.root(), ref_root, "root diverges{label}");
-            assert_eq!(set.count(), ref_count, "count diverges{label}");
-            assert_eq!(
-                oracle.root(),
-                (ref_root, ref_count),
-                "oracle root diverges{label}"
-            );
-
-            for k in keys {
-                let (path, root, count) = set.inclusion_proof(k).expect("key is a member");
-                let (oracle_hash, oracle_count, oracle_path, kind, term_depth) = oracle.descend(k);
-                assert!(matches!(kind, TerminalKind::Leaf));
-                assert_eq!(term_depth, CAUSAL_DEPTH);
-                assert_eq!(oracle_hash, root, "inclusion hash diverges{label}");
-                assert_eq!(oracle_count, count, "inclusion count diverges{label}");
-                assert_eq!(oracle_path, path, "inclusion path diverges{label}");
-                assert!(verify_causal_inclusion(k, &path, root, count));
-            }
-        }
-
-        /// Asserts a non-inclusion proof for `absent` against `set` matches
-        /// `oracle`'s descent. `label` is appended to failure messages.
-        fn assert_non_inclusion_matches_oracle(
-            set: &CausalSet,
-            oracle: &CausalOracle,
-            absent: &Hash,
-            label: &str,
-        ) {
-            let (oracle_hash, oracle_count, oracle_path, kind, term_depth) = oracle.descend(absent);
-            assert!(matches!(kind, TerminalKind::Empty));
-            let (path, depth, root, count) = set
-                .non_inclusion_proof(absent)
-                .expect("key is not a member");
-            assert_eq!(depth, term_depth);
-            assert_eq!(oracle_hash, root);
-            assert_eq!(oracle_count, count);
-            assert_eq!(oracle_path, path, "non-inclusion path diverges{label}");
-            assert!(verify_causal_non_inclusion(
-                absent, depth, &path, root, count
-            ));
-        }
-
-        /// Cross-checks `CausalSet`'s incremental root/proofs against the
-        /// recursive oracle for keys that differ only at the byte-boundary
-        /// bits (7/8, 15/16) and the final bit (255) — exactly where a strip
-        /// or shift bug in `insert_mut`'s bit arithmetic would show up, and
-        /// exactly what an all-identical-byte test key (like `key()` in
-        /// `tests/unit/test_causal.rs`) cannot exercise.
-        #[test]
-        fn differential_root_and_proofs_at_boundary_bits() {
-            let bits = [7_usize, 8, 15, 16, 255];
-            let keys: Vec<Hash> = bits.iter().copied().map(bit_key).collect();
-
-            // CausalOracle::build recurses 256 levels; subtree_root recurses 256
-            // levels for each subtree. Use a larger stack to avoid
-            // overflow in the oracle.
-            let child = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    let mut set = CausalSet::empty();
-                    for &k in &keys {
-                        set.insert_mut(k);
-                    }
-                    let oracle = CausalOracle::new(&keys);
-
-                    let (ref_root, ref_count) = subtree_root_or_empty(&keys, 0);
-                    assert_matches_oracle(&set, &oracle, ref_root, ref_count, &keys, "");
-
-                    // Bit 47 is the reviewer-flagged boundary this test exists
-                    // to cover: absent from the member set, it must terminate
-                    // in an empty subtree whose depth and path match the
-                    // oracle exactly (the terminal hash is the hash of the
-                    // subtree containing all 5 keys at the terminal depth —
-                    // the non-empty sibling — NOT empty[term_depth]).
-                    let absent = bit_key(47);
-                    assert_non_inclusion_matches_oracle(&set, &oracle, &absent, "");
-                })
-                .unwrap();
-            child.join().unwrap();
-        }
-
-        /// Regression test for the oracle's terminal precedence: a
-        /// non-member that diverges from every set member *only* in the
-        /// final bit (255) must terminate as [`TerminalKind::Empty`] at
-        /// [`CAUSAL_DEPTH`], not [`TerminalKind::Leaf`]. The old `descend`
-        /// checked empty-subtree before leaf, and [`CausalOracle::descend`]
-        /// must keep that precedence — an earlier order declared `Leaf` at
-        /// depth 256 without confirming the target-directed leaf node
-        /// actually exists.
-        #[test]
-        fn oracle_non_member_diverging_only_in_final_bit() {
-            // Member = bit_key(0); absent = same key with bit 255 flipped,
-            // so it shares bits 0..254 with the member and diverges only at
-            // the very last bit.
-            let member = bit_key(0);
-            let mut absent = member;
-            absent[31] |= 0x01; // bit 255 (byte 31, MSB-first, LSB).
-            assert_ne!(absent, member);
-
-            let child = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    let oracle = CausalOracle::new(&[member]);
-                    let (root_hash, root_count, path, kind, term_depth) = oracle.descend(&absent);
-
-                    assert_eq!(kind, TerminalKind::Empty, "must terminate Empty, not Leaf");
-                    assert_eq!(term_depth, CAUSAL_DEPTH);
-                    assert_eq!((root_hash, root_count), oracle.root());
-                    assert_eq!(path.len(), CAUSAL_DEPTH);
-                    // Deepest sibling (pushed last, reversed to first) is the
-                    // member's leaf at depth 256.
-                    let first = path.first().expect("full-depth path");
-                    assert_eq!(first.count, 1);
-                    assert_eq!(first.hash, causal_leaf(member));
-
-                    // Cross-check the incremental cache reaches the same
-                    // terminal depth and path.
-                    let mut set = CausalSet::empty();
-                    set.insert_mut(member);
-                    let (prod_path, prod_depth, prod_root, prod_count) = set
-                        .non_inclusion_proof(&absent)
-                        .expect("absent key is not a member");
-                    assert_eq!(prod_depth, term_depth);
-                    assert_eq!((prod_root, prod_count), oracle.root());
-                    assert_eq!(prod_path, path);
-                })
-                .unwrap();
-            child.join().unwrap();
-        }
-
-        /// Dense pseudorandom keys: exercises the intra-byte mask
-        /// (`child_prefix[byte_idx] &= 0xFF << (7 - bit_idx)`) and
-        /// tail-zeroing loop (`child_prefix[(byte_idx + 1)..32] = 0`) on
-        /// keys where those bytes are non-trivial — the exact gap left by
-        /// single-bit keys. Tests n=1, n=2 (trivial degeneracies), and
-        /// n=16, n=32 (dense enough that Phase 2 recurses through many
-        /// non-trivial prefixes). The memoized [`CausalOracle`] keeps the
-        /// per-key proof descent `O(depth)` regardless of `n`.
-        ///
-        /// The sizes are independent and each pays a 256-deep descent per
-        /// key, so they run concurrently and wall time is the slowest case
-        /// rather than their sum. Every worker takes its own oversized stack
-        /// because `subtree_root` recurses to [`CAUSAL_DEPTH`].
-        #[test]
-        fn differential_root_and_proofs_dense_random() {
-            let workers: Vec<_> = [1, 2, 16, 32]
-                .into_iter()
-                .map(|n| {
-                    std::thread::Builder::new()
-                        .stack_size(16 * 1024 * 1024)
-                        .spawn(move || {
-                            let keys = dense_keys(0xDEAD_BEEF_CAFE_1234, n);
-                            let oracle = CausalOracle::new(&keys);
-
-                            let mut set = CausalSet::empty();
-                            for &k in &keys {
-                                set.insert_mut(k);
-                            }
-
-                            let (ref_root, ref_count) = subtree_root_or_empty(&keys, 0);
-                            let label = alloc::format!(" at n={n}");
-                            // Root/count are checked against the full set; the
-                            // per-key proof descents dominate cost, so the
-                            // largest case spot-checks a few keys only (n<=16
-                            // already covers every key).
-                            // Sorted bytewise = tree order (descent is MSB-first), so
-                            // striding the sorted keys samples distinct prefixes.
-                            let proof_keys: alloc::borrow::Cow<'_, [Hash]> = if n > 16 {
-                                let mut sorted = keys.clone();
-                                sorted.sort_unstable();
-                                alloc::borrow::Cow::Owned(
-                                    sorted.into_iter().step_by(n / 4).collect(),
-                                )
-                            } else {
-                                alloc::borrow::Cow::Borrowed(&keys)
-                            };
-                            assert_matches_oracle(
-                                &set,
-                                &oracle,
-                                ref_root,
-                                ref_count,
-                                &proof_keys,
-                                &label,
-                            );
-
-                            // Non-inclusion: pick a key not in the set.
-                            let absent = dense_keys(0xBEEF_CAFE_1234_DEAD, 1)[0];
-                            assert_non_inclusion_matches_oracle(&set, &oracle, &absent, &label);
-                        })
-                        .unwrap()
-                })
-                .collect();
-            for worker in workers {
-                worker.join().unwrap();
-            }
-        }
-
-        /// Same cross-check, insertion-order independence: the oracle takes
-        /// a flat key slice, so this also confirms the incremental cache
-        /// doesn't depend on the order keys were inserted in. Compares both
-        /// roots AND inclusion/non-inclusion proofs — an ordering bug that
-        /// produced a correct root with a stale sibling would slip through
-        /// root-only comparison.
-        #[test]
-        fn differential_root_is_order_independent() {
-            let bits = [7_usize, 8, 15, 16, 255];
-            let bit_keys: Vec<Hash> = bits.iter().copied().map(bit_key).collect();
-            let dense = dense_keys(0xCAFE_1234_DEAD_BEEF, 16);
-
-            let child = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    for (label, keys) in [("bit", bit_keys.as_slice()), ("dense", dense.as_slice())]
-                    {
-                        let mut forward = CausalSet::empty();
-                        for &k in keys {
-                            forward.insert_mut(k);
-                        }
-                        let mut reverse = CausalSet::empty();
-                        for &k in keys.iter().rev() {
-                            reverse.insert_mut(k);
-                        }
-
-                        let (ref_root, ref_count) = subtree_root_or_empty(keys, 0);
-                        assert_eq!(forward.root(), ref_root);
-                        assert_eq!(reverse.root(), ref_root);
-                        assert_eq!(forward.count(), ref_count);
-                        assert_eq!(reverse.count(), ref_count);
-
-                        // Compare inclusion proofs under both orderings.
-                        for &k in keys {
-                            let (f_path, f_root, f_count) = forward.inclusion_proof(&k).unwrap();
-                            let (r_path, r_root, r_count) = reverse.inclusion_proof(&k).unwrap();
-                            assert_eq!(f_root, r_root, "{label}: inclusion root diverges");
-                            assert_eq!(f_count, r_count, "{label}: inclusion count diverges");
-                            assert_eq!(f_path, r_path, "{label}: inclusion path diverges");
-                        }
-
-                        // Compare non-inclusion proofs.
-                        let absent = dense_keys(0xBEEF_CAFE_1234_DEAD, 1)[0];
-                        let (f_path, f_depth, f_root, f_count) =
-                            forward.non_inclusion_proof(&absent).unwrap();
-                        let (r_path, r_depth, r_root, r_count) =
-                            reverse.non_inclusion_proof(&absent).unwrap();
-                        assert_eq!(f_root, r_root, "{label}: non-inclusion root diverges");
-                        assert_eq!(f_count, r_count, "{label}: non-inclusion count diverges");
-                        assert_eq!(f_depth, r_depth, "{label}: non-inclusion depth diverges");
-                        assert_eq!(f_path, r_path, "{label}: non-inclusion path diverges");
-                    }
-                })
-                .unwrap();
-            child.join().unwrap();
-        }
-
-        /// Differential test for `CausalSet::union`: split a dense key set
-        /// into halves, build each half with `insert_mut`, then merge with
-        /// `union` and verify the result matches the oracle for the full set.
-        #[test]
-        fn differential_union_matches_oracle() {
-            let child = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    let keys = dense_keys(0xFACE_4321_BEEF_0000, 16);
-                    let (left, right) = keys.split_at(8);
-
-                    let mut a = CausalSet::empty();
-                    for &k in left {
-                        a.insert_mut(k);
-                    }
-                    let mut b = CausalSet::empty();
-                    for &k in right {
-                        b.insert_mut(k);
-                    }
-
-                    let merged = a.union(&b);
-                    let (ref_root, ref_count) = subtree_root_or_empty(&keys, 0);
-                    assert_eq!(merged.root(), ref_root, "union root diverges");
-                    assert_eq!(merged.count(), ref_count, "union count diverges");
-
-                    for &k in &keys {
-                        let (path, root, count) =
-                            merged.inclusion_proof(&k).expect("key is a member");
-                        assert!(verify_causal_inclusion(&k, &path, root, count));
-                    }
-
-                    let absent = dense_keys(0x0000_BEEF_4321_FACE, 1)[0];
-                    let (path, depth, root, count) =
-                        merged.non_inclusion_proof(&absent).expect("key absent");
-                    assert!(verify_causal_non_inclusion(
-                        &absent, depth, &path, root, count
-                    ));
-                })
-                .unwrap();
-            child.join().unwrap();
-        }
-
-        /// Differential test for `CausalSet::extend`: build a set from one
-        /// half, extend with the other, and verify root/count/proofs against
-        /// the oracle for the full key set.
-        #[test]
-        fn differential_extend_matches_oracle() {
-            let child = std::thread::Builder::new()
-                .stack_size(16 * 1024 * 1024)
-                .spawn(move || {
-                    let keys = dense_keys(0x1234_5678_9ABC_DEF0, 16);
-                    let (left, right) = keys.split_at(8);
-
-                    let mut set = CausalSet::empty();
-                    for &k in left {
-                        set.insert_mut(k);
-                    }
-                    set.extend(right.iter().copied());
-
-                    let (ref_root, ref_count) = subtree_root_or_empty(&keys, 0);
-                    assert_eq!(set.root(), ref_root, "extend root diverges");
-                    assert_eq!(set.count(), ref_count, "extend count diverges");
-
-                    for &k in &keys {
-                        let (path, root, count) = set.inclusion_proof(&k).expect("key is a member");
-                        assert!(verify_causal_inclusion(&k, &path, root, count));
-                    }
-
-                    let absent = dense_keys(0xFEDC_BA98_7654_3210, 1)[0];
-                    let (path, depth, root, count) =
-                        set.non_inclusion_proof(&absent).expect("key absent");
-                    assert!(verify_causal_non_inclusion(
-                        &absent, depth, &path, root, count
-                    ));
-                })
-                .unwrap();
-            child.join().unwrap();
-        }
-
-        /// Regression test for a non-minimality attack on non-inclusion
-        /// proofs: prepend an empty-table step and bump `terminal_depth` by 1.
-        /// The prepended fold produces empty[terminal_depth-1] by
-        /// construction, so the proof is length-consistent and verifies
-        /// against the original root. Run BEFORE applying the minimality
-        /// fix to confirm the bug exists.
-        #[test]
-        fn non_minimal_terminal_depth_is_rejected() {
-            let (a, b) = (bit_key(7), bit_key(8));
-            let absent = bit_key(47);
-            let mut set = CausalSet::empty();
-            set.insert_mut(a);
-            set.insert_mut(b);
-
-            let (path, t, root, count) = set.non_inclusion_proof(&absent).unwrap();
-            assert!(verify_causal_non_inclusion(&absent, t, &path, root, count));
-
-            let mut extended = alloc::vec![CausalProofStep {
-                hash: empty_table()[t + 1],
-                count: 0,
-            }];
-            extended.extend_from_slice(&path);
-            // Pre-fix: this assertion FAILS — the non-minimal proof
-            // passes verification. Post-fix: it must pass (reject).
-            assert!(!verify_causal_non_inclusion(
-                &absent,
-                t + 1,
-                &extended,
-                root,
-                count
-            ));
-        }
-
-        // ---- Multiproofs ---------------------------------------------------
-
-        fn set_from_keys(keys: &[Hash]) -> CausalSet {
-            let mut set = CausalSet::empty();
-            for &key in keys {
-                set.insert_mut(key);
-            }
-            set
-        }
-
-        /// Builds and verifies a multiproof, then cross-checks every query
-        /// result against the independent single-key proof.
-        fn assert_multiproof_ok(set: &CausalSet, keys: &[Hash]) {
-            let proof = set.multiproof(keys).expect("build multiproof");
-            let verdict = verify_causal_multiproof(&proof, set.root(), set.count())
-                .expect("structurally valid multiproof");
-            assert!(verdict, "multiproof did not verify");
-
-            for query in &proof.queries {
-                match query.kind {
-                    CausalQueryKind::Inclusion => {
-                        let (path, root, count) =
-                            set.inclusion_proof(&query.key).expect("query is a member");
-                        assert!(verify_causal_inclusion(&query.key, &path, root, count));
-                    }
-                    CausalQueryKind::NonInclusion => {
-                        let (path, depth, root, count) = set
-                            .non_inclusion_proof(&query.key)
-                            .expect("query is absent");
-                        assert_eq!(depth, query.terminal_depth as usize);
-                        assert!(verify_causal_non_inclusion(
-                            &query.key, depth, &path, root, count
-                        ));
-                    }
-                }
-            }
-        }
-
-        fn plan_and_expand(proof: &CausalMultiproof) -> Vec<CausalProofStep> {
-            let mut slots = Vec::new();
-            let mut next_segment = 1u32;
-            plan_multiproof(0, &proof.queries, 0, &mut next_segment, &mut slots).expect("plan");
-            expand_multiproof_witnesses(&proof.witnesses, &slots).expect("expand")
-        }
-
-        /// Cross-checks the planned witness stream against a single-key path
-        /// and confirms the proof verifies.
-        fn assert_plan_matches_path(
-            proof: &CausalMultiproof,
-            path: &[CausalProofStep],
-            set: &CausalSet,
-        ) {
-            let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
-            assert_eq!(plan_and_expand(proof), reversed);
-            assert!(verify_causal_multiproof(proof, set.root(), set.count()).unwrap());
-        }
-
-        /// Asserts verification fails with exactly `expected`.
-        fn assert_multiproof_error(
-            proof: &CausalMultiproof,
-            set: &CausalSet,
-            expected: CausalProofError,
-        ) {
-            assert_eq!(
-                verify_causal_multiproof(proof, set.root(), set.count()),
-                Err(expected)
-            );
-        }
-
-        /// A non-inclusion claim at `terminal_depth`.
-        fn absent_query(key: Hash, terminal_depth: u16) -> CausalQuery {
-            CausalQuery {
-                key,
-                kind: CausalQueryKind::NonInclusion,
-                terminal_depth,
-            }
-        }
-
-        #[test]
-        fn multiproof_single_query_matches_single_key_path() {
-            let members = [bit_key(7), bit_key(8), bit_key(255)];
-            let set = set_from_keys(&members);
-
-            for &key in &members {
-                let proof = set.multiproof(&[key]).unwrap();
-                assert_eq!(proof.queries.len(), 1);
-                assert_eq!(proof.queries[0].kind, CausalQueryKind::Inclusion);
-                let (path, _, _) = set.inclusion_proof(&key).unwrap();
-                assert_plan_matches_path(&proof, &path, &set);
-            }
-
-            let absent = bit_key(47);
-            let proof = set.multiproof(&[absent]).unwrap();
-            assert_eq!(proof.queries[0].kind, CausalQueryKind::NonInclusion);
-            let (path, depth, _, _) = set.non_inclusion_proof(&absent).unwrap();
-            assert_eq!(depth, proof.queries[0].terminal_depth as usize);
-            assert_plan_matches_path(&proof, &path, &set);
-        }
-
-        #[test]
-        fn multiproof_streaming_matches_batch() {
-            let members = dense_keys(0xA11C_E000_1234_5678, 24);
-            let set = set_from_keys(&members);
-            let mut queries = members.clone();
-            queries.extend(dense_keys(0xA11C_E000_8765_4321, 6));
-            queries.sort_unstable();
-            queries.dedup();
-
-            let proof = set.multiproof(&queries).unwrap();
-            assert_eq!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                verify_causal_multiproof_batch(&proof, set.root(), set.count())
-            );
-
-            // Mutations must fail identically, including the error class.
-            let bytes = proof.encode();
-            for index in (0..bytes.len()).step_by(7) {
-                let mut mutated = bytes.clone();
-                mutated[index] ^= 0x01;
-                if let Ok(decoded) = CausalMultiproof::decode(&mutated) {
-                    assert_eq!(
-                        verify_causal_multiproof(&decoded, set.root(), set.count()),
-                        verify_causal_multiproof_batch(&decoded, set.root(), set.count()),
-                        "streaming/batch mismatch at byte {index}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn multiproof_exhaustive_small_tries() {
-            let pool = [bit_key(0), bit_key(1), bit_key(2), bit_key(255)];
-            for membership in 0u8..16 {
-                let members: Vec<Hash> = pool
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| membership & (1 << index) != 0)
-                    .map(|(_, key)| *key)
-                    .collect();
-                let set = set_from_keys(&members);
-                for query_mask in 1u8..16 {
-                    let mut queries: Vec<Hash> = pool
-                        .iter()
-                        .enumerate()
-                        .filter(|(index, _)| query_mask & (1 << index) != 0)
-                        .map(|(_, key)| *key)
-                        .collect();
-                    queries.sort_unstable();
-                    assert_multiproof_ok(&set, &queries);
-                }
-            }
-        }
-
-        #[test]
-        fn multiproof_mixed_dense_verifies_and_size_bound_holds() {
-            let members = dense_keys(0x5EED_1234_ABCD_0001, 32);
-            let set = set_from_keys(&members);
-            let mut sorted = members.clone();
-            sorted.sort_unstable();
-
-            let mut queries: Vec<Hash> = sorted.iter().copied().step_by(3).collect();
-            queries.extend(dense_keys(0x5EED_1234_ABCD_0002, 8));
-            queries.sort_unstable();
-            queries.dedup();
-            assert_multiproof_ok(&set, &queries);
-
-            let proof = set.multiproof(&queries).unwrap();
-            let steps = proof
-                .witnesses
-                .iter()
-                .filter(|witness| matches!(witness, CompressedCausalStep::Step(_)))
-                .count();
-            let expanded: usize = proof
-                .witnesses
-                .iter()
-                .map(|witness| match witness {
-                    CompressedCausalStep::Step(_) => 1,
-                    CompressedCausalStep::EmptyRun { length, .. } => *length as usize,
-                })
-                .sum();
-            assert!(expanded <= CAUSAL_DEPTH * queries.len());
-            let encoded = proof.encode();
-            assert!(encoded.len() <= 1 + 45 * queries.len() + 46 * steps);
-
-            let decoded = CausalMultiproof::decode(&encoded).unwrap();
-            assert_eq!(decoded, proof);
-            assert_eq!(decoded.encode(), encoded);
-        }
-
-        #[test]
-        fn multiproof_mutations_never_verify() {
-            let key = bit_key(0);
-            let set = set_from_keys(&[key]);
-            let proof = set.multiproof(&[key]).unwrap();
-            let bytes = proof.encode();
-            for index in 0..bytes.len() {
-                for bit in 0..8 {
-                    let mut mutated = bytes.clone();
-                    mutated[index] ^= 1 << bit;
-                    if let Ok(decoded) = CausalMultiproof::decode(&mutated) {
-                        let verdict = verify_causal_multiproof(&decoded, set.root(), set.count())
-                            .unwrap_or(false);
-                        assert!(
-                            !verdict,
-                            "mutation at byte {index} bit {bit} still verified"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn multiproof_rejects_bad_query_sets() {
-            let set = set_from_keys(&[bit_key(7), bit_key(8)]);
-            assert!(matches!(
-                set.multiproof(&[]),
-                Err(CausalProofError::NoQueries)
-            ));
-            assert!(matches!(
-                set.multiproof(&[bit_key(0), [0u8; 32]]),
-                Err(CausalProofError::UnsortedQueries)
-            ));
-            assert!(matches!(
-                set.multiproof(&[bit_key(7), bit_key(7)]),
-                Err(CausalProofError::UnsortedQueries)
-            ));
-
-            let mut too_many = dense_keys(0x1111_2222_3333_4444, MAX_MULTIPROOF_QUERIES + 8);
-            too_many.sort_unstable();
-            too_many.dedup();
-            assert!(too_many.len() > MAX_MULTIPROOF_QUERIES);
-            assert!(matches!(
-                set.multiproof(&too_many),
-                Err(CausalProofError::TooManyQueries)
-            ));
-
-            let mut proof = set.multiproof(&[bit_key(7)]).unwrap();
-            proof.queries[0].terminal_depth = 100;
-            assert_multiproof_error(&proof, &set, CausalProofError::InvalidDepth(100));
-        }
-
-        #[test]
-        fn multiproof_rejects_non_minimal_terminal() {
-            let left = [0u8; 32];
-            let right = bit_key(0);
-            let proof = CausalMultiproof {
-                queries: alloc::vec![absent_query(left, 1), absent_query(right, 1)],
-                witnesses: Vec::new(),
-            };
-            let set = CausalSet::empty();
-            assert_multiproof_error(&proof, &set, CausalProofError::NonMinimalTerminal);
-        }
-
-        #[test]
-        fn multiproof_rejects_terminal_conflict() {
-            let shared = [0u8; 32];
-            let deeper = bit_key(1);
-            let proof = CausalMultiproof {
-                queries: alloc::vec![absent_query(shared, 1), absent_query(deeper, 2)],
-                witnesses: Vec::new(),
-            };
-            let set = CausalSet::empty();
-            assert_multiproof_error(&proof, &set, CausalProofError::TerminalConflict);
-        }
-
-        #[test]
-        fn multiproof_rejects_cross_segment_run() {
-            // Both keys go left at bit 0, so the root chain has one slot at
-            // depth 1; they branch at bit 1, so that segment ends there. A
-            // two-slot run starting at depth 1 crosses the branch.
-            let set = set_from_keys(&[[0u8; 32], bit_key(1)]);
-            let proof = CausalMultiproof {
-                queries: alloc::vec![
-                    CausalQuery {
-                        key: [0u8; 32],
-                        kind: CausalQueryKind::Inclusion,
-                        terminal_depth: 256,
-                    },
-                    CausalQuery {
-                        key: bit_key(1),
-                        kind: CausalQueryKind::Inclusion,
-                        terminal_depth: 256,
-                    },
-                ],
-                witnesses: alloc::vec![CompressedCausalStep::EmptyRun {
-                    start_depth: 1,
-                    length: 2,
-                }],
-            };
-            assert_multiproof_error(&proof, &set, CausalProofError::RunCrossesSegment);
-        }
-
-        #[test]
-        fn multiproof_rejects_noncanonical_step_and_nonmaximal_run() {
-            let key = bit_key(0);
-            let set = set_from_keys(&[key]);
-            let proof = set.multiproof(&[key]).unwrap();
-
-            let mut noncanonical = proof.clone();
-            noncanonical.witnesses[0] = CompressedCausalStep::Step(CausalProofStep {
-                hash: empty_table()[1],
-                count: 0,
-            });
-            assert!(matches!(
-                verify_causal_multiproof(&noncanonical, set.root(), set.count()),
-                Err(CausalProofError::NonCanonicalStep)
-            ));
-
-            let position = proof.witnesses.iter().position(|witness| {
-                matches!(witness, CompressedCausalStep::EmptyRun { length, .. } if *length >= 2)
-            });
-            if let Some(position) = position {
-                let mut split = proof.clone();
-                let CompressedCausalStep::EmptyRun {
-                    start_depth,
-                    length,
-                } = split.witnesses[position]
-                else {
-                    unreachable!();
-                };
-                split.witnesses[position] = CompressedCausalStep::EmptyRun {
-                    start_depth,
-                    length: 1,
-                };
-                split.witnesses.insert(
-                    position + 1,
-                    CompressedCausalStep::EmptyRun {
-                        start_depth: start_depth + 1,
-                        length: length - 1,
-                    },
-                );
-                assert!(matches!(
-                    verify_causal_multiproof(&split, set.root(), set.count()),
-                    Err(CausalProofError::NonMaximalRun)
-                ));
-            }
-        }
-
-        #[test]
-        fn multiproof_rejects_truncated_and_excess_witnesses() {
-            let key = bit_key(0);
-            let set = set_from_keys(&[key]);
-            let proof = set.multiproof(&[key]).unwrap();
-
-            let mut truncated = proof.clone();
-            truncated.witnesses.pop();
-            assert!(matches!(
-                verify_causal_multiproof(&truncated, set.root(), set.count()),
-                Err(CausalProofError::Truncated)
-            ));
-
-            let mut excess = proof.clone();
-            excess
-                .witnesses
-                .push(CompressedCausalStep::Step(CausalProofStep {
-                    hash: [7u8; 32],
-                    count: 1,
-                }));
-            assert!(matches!(
-                verify_causal_multiproof(&excess, set.root(), set.count()),
-                Err(CausalProofError::ExcessData)
-            ));
-        }
-
-        #[test]
-        fn multiproof_rejects_count_overflow() {
-            let key = bit_key(0);
-            let set = set_from_keys(&[key]);
-            let proof = CausalMultiproof {
-                queries: alloc::vec![CausalQuery {
-                    key,
-                    kind: CausalQueryKind::Inclusion,
-                    terminal_depth: 256,
-                }],
-                witnesses: alloc::vec![
-                    CompressedCausalStep::Step(CausalProofStep {
-                        hash: [9u8; 32],
-                        count: u64::MAX,
-                    }),
-                    CompressedCausalStep::EmptyRun {
-                        start_depth: 2,
-                        length: 255,
-                    },
-                ],
-            };
-            assert_multiproof_error(&proof, &set, CausalProofError::CountOverflow);
-        }
-
-        #[test]
-        fn multiproof_decode_rejects_unknown_tags_and_trailing_bytes() {
-            let mut unknown_query = Vec::new();
-            unknown_query.extend_from_slice(&1u16.to_be_bytes());
-            unknown_query.extend_from_slice(&[0u8; 32]);
-            unknown_query.push(0x02);
-            unknown_query.extend_from_slice(&256u16.to_be_bytes());
-            unknown_query.extend_from_slice(&0u32.to_be_bytes());
-            assert!(matches!(
-                CausalMultiproof::decode(&unknown_query),
-                Err(CausalProofError::UnknownTag)
-            ));
-
-            let mut unknown_witness = Vec::new();
-            unknown_witness.extend_from_slice(&1u16.to_be_bytes());
-            unknown_witness.extend_from_slice(&[0u8; 32]);
-            unknown_witness.push(0x00);
-            unknown_witness.extend_from_slice(&256u16.to_be_bytes());
-            unknown_witness.extend_from_slice(&1u32.to_be_bytes());
-            unknown_witness.push(0x02);
-            assert!(matches!(
-                CausalMultiproof::decode(&unknown_witness),
-                Err(CausalProofError::UnknownTag)
-            ));
-
-            // q=1 admits at most 513 encoded witness entries under the hard
-            // size bound, so reject a larger declared count before parsing.
-            let mut oversized = Vec::new();
-            oversized.extend_from_slice(&1u16.to_be_bytes());
-            oversized.extend_from_slice(&[0u8; 32]);
-            oversized.push(0x00);
-            oversized.extend_from_slice(&256u16.to_be_bytes());
-            oversized.extend_from_slice(&514u32.to_be_bytes());
-            assert!(matches!(
-                CausalMultiproof::decode(&oversized),
-                Err(CausalProofError::ExcessData)
-            ));
-
-            let set = set_from_keys(&[bit_key(0)]);
-            let proof = set.multiproof(&[bit_key(0)]).unwrap();
-            let mut trailing = proof.encode();
-            trailing.push(0);
-            assert!(matches!(
-                CausalMultiproof::decode(&trailing),
-                Err(CausalProofError::ExcessData)
-            ));
-        }
-
-        #[test]
-        fn multiproof_shared_empty_terminal() {
-            let set = CausalSet::empty();
-            let mut queries = [bit_key(1), bit_key(2), bit_key(3)];
-            queries.sort_unstable();
-            let proof = set.multiproof(&queries).unwrap();
-            assert_eq!(proof.witnesses.len(), 0);
-            assert!(proof.queries.iter().all(|query| query.terminal_depth == 0));
-            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
-        }
-
-        #[test]
-        fn multiproof_non_inclusion_at_depth_256() {
-            let member = bit_key(0);
-            let mut absent = member;
-            absent[31] |= 0x01; // differ only at bit 255
-            let set = set_from_keys(&[member]);
-            let proof = set.multiproof(&[absent]).unwrap();
-            assert_eq!(proof.queries[0].kind, CausalQueryKind::NonInclusion);
-            assert_eq!(proof.queries[0].terminal_depth as usize, CAUSAL_DEPTH);
-            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
-        }
-    }
-}
-
-/// Persistent, path-compressed causal trie (Patricia) over 256-bit keys.
-///
-/// This is the v2 logical model from `docs/msc4511_compressed_trie.md`: a
-/// canonical `Empty`/`Leaf`/`Branch` tree in final immutable `Arc` form. A
-/// branch commits its absolute `[0, d)` prefix, both child hashes and both
-/// child counts, so non-inclusion can stop at a diverged branch.
-///
-/// The type is additive for now; the v1 [`causal::CausalSet`] remains the
-/// public reference until the proof and multiproof codecs move over.
-pub mod patricia {
-    use super::{causal::CausalQueryKind, hash_parts, Hash};
-    use alloc::{boxed::Box, sync::Arc, vec::Vec};
-
-    /// The number of key bits in the Patricia keyspace.
-    pub const CAUSAL_DEPTH: usize = super::causal::CAUSAL_DEPTH;
 
     /// The commitment of the empty causal set.
     ///
@@ -3593,7 +634,7 @@ pub mod patricia {
     /// Immutable Patricia node. Hashes and counts are stored so `root()` and
     /// `count()` are O(1) and untouched subtrees are never rehashed.
     ///
-    /// There is no `Empty` variant: an empty set is `PatriciaCausalSet {
+    /// There is no `Empty` variant: an empty set is `CausalSet {
     /// root: None }`, so a branch can never have an empty child.
     #[derive(Debug)]
     enum Node {
@@ -3655,7 +696,7 @@ pub mod patricia {
         }
     }
 
-    /// One root-first branch step in a v2 single-key proof.
+    /// One root-first branch step in a causal single-key proof.
     ///
     /// `depth` is the branch's absolute split bit, and `sibling` is the child
     /// not on the target's path. The side is derived from the target key, so
@@ -3667,7 +708,7 @@ pub mod patricia {
         pub sibling_count: u64,
     }
 
-    /// The terminal of a v2 single-key proof.
+    /// The terminal of a causal single-key proof.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ProofTerminal {
         /// The empty set. Requires an empty step list.
@@ -3687,14 +728,14 @@ pub mod patricia {
         },
     }
 
-    /// A v2 single-key proof: root-first steps plus one terminal.
+    /// A causal single-key proof: root-first steps plus one terminal.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct CausalProof {
         pub steps: Vec<ProofStep>,
         pub terminal: ProofTerminal,
     }
 
-    /// Why a v2 single-key proof was structurally rejected.
+    /// Why a causal single-key proof was structurally rejected.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum ProofError {
         EmptyWithSteps,
@@ -3709,11 +750,17 @@ pub mod patricia {
 
     /// A persistent causal set backed by the Patricia trie.
     #[derive(Clone, Default)]
-    pub struct PatriciaCausalSet {
+    pub struct CausalSet {
         root: Option<NodePtr>,
     }
 
-    impl PatriciaCausalSet {
+    /// Returns the canonical root of the empty causal set.
+    #[must_use]
+    pub const fn empty_root() -> Hash {
+        EMPTY_HASH
+    }
+
+    impl CausalSet {
         /// Creates the empty set without allocating.
         #[must_use]
         pub const fn empty() -> Self {
@@ -3724,6 +771,12 @@ pub mod patricia {
         #[must_use]
         pub fn root(&self) -> Hash {
             self.root.as_ref().map_or(EMPTY_HASH, |node| node.hash())
+        }
+
+        /// Returns the root with its unsigned provenance made explicit.
+        #[must_use]
+        pub fn unsigned_root(&self) -> UnsignedRoot {
+            UnsignedRoot(self.root())
         }
 
         /// Returns the committed key count.
@@ -3831,7 +884,7 @@ pub mod patricia {
             }
         }
 
-        /// Builds the v2 single-key proof for `key`.
+        /// Builds the causal single-key proof for `key`.
         ///
         /// Steps are collected root-first, so their depths strictly increase
         /// and verification folds them from the terminal upward.
@@ -3948,14 +1001,14 @@ pub mod patricia {
         }
     }
 
-    /// One key claim in a v2 multiproof.
+    /// One key claim in a causal multiproof.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct MultiproofQuery {
         pub key: Hash,
         pub kind: CausalQueryKind,
     }
 
-    /// One node of the pruned v2 multiproof tree, in wire preorder.
+    /// One node of the pruned causal multiproof tree, in wire preorder.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum MultiproofNode {
         Empty,
@@ -3981,14 +1034,14 @@ pub mod patricia {
         },
     }
 
-    /// A v2 multiproof: sorted queries plus the pruned proof tree.
+    /// A causal multiproof: sorted queries plus the pruned proof tree.
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct PatriciaMultiproof {
+    pub struct CausalMultiproof {
         pub queries: Vec<MultiproofQuery>,
         pub root: MultiproofNode,
     }
 
-    /// Why a v2 multiproof was rejected.
+    /// Why a causal multiproof was rejected.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum MultiproofError {
         NoQueries,
@@ -4012,8 +1065,8 @@ pub mod patricia {
         TooLarge,
     }
 
-    impl PatriciaCausalSet {
-        /// Builds the v2 multiproof for `queries`.
+    impl CausalSet {
+        /// Builds the causal multiproof for `queries`.
         ///
         /// The tree is a direct top-down walk over the trie and the sorted
         /// query slice. It is not derived from query LCAs alone: Patricia
@@ -4027,8 +1080,8 @@ pub mod patricia {
         pub fn multiproof(
             &self,
             queries: &[MultiproofQuery],
-        ) -> Result<PatriciaMultiproof, MultiproofError> {
-            let max = super::causal::MAX_MULTIPROOF_QUERIES;
+        ) -> Result<CausalMultiproof, MultiproofError> {
+            let max = MAX_MULTIPROOF_QUERIES;
             if queries.is_empty() {
                 return Err(MultiproofError::NoQueries);
             }
@@ -4041,7 +1094,7 @@ pub mod patricia {
                 return Err(MultiproofError::DuplicateQuery);
             }
             let root = build_multiproof_node(self.root.as_deref(), &sorted)?;
-            Ok(PatriciaMultiproof {
+            Ok(CausalMultiproof {
                 queries: sorted,
                 root,
             })
@@ -4057,8 +1110,8 @@ pub mod patricia {
         pub fn multiproof_for_keys(
             &self,
             keys: &[Hash],
-        ) -> Result<PatriciaMultiproof, MultiproofError> {
-            let max = super::causal::MAX_MULTIPROOF_QUERIES;
+        ) -> Result<CausalMultiproof, MultiproofError> {
+            let max = MAX_MULTIPROOF_QUERIES;
             if keys.is_empty() {
                 return Err(MultiproofError::NoQueries);
             }
@@ -4078,7 +1131,7 @@ pub mod patricia {
                 return Err(MultiproofError::DuplicateQuery);
             }
             let root = build_multiproof_node_infer(self.root.as_deref(), &mut queries)?;
-            Ok(PatriciaMultiproof { queries, root })
+            Ok(CausalMultiproof { queries, root })
         }
     }
 
@@ -4464,7 +1517,7 @@ pub mod patricia {
         }
     }
 
-    /// Verifies a v2 multiproof against `root` and `count`.
+    /// Verifies a causal multiproof against `root` and `count`.
     ///
     /// This binds the proof to the queries embedded in `proof.queries`, not to
     /// a caller-supplied request. A network caller that asked for a specific
@@ -4478,9 +1531,9 @@ pub mod patricia {
     /// # Errors
     ///
     /// Returns [`MultiproofError`] when the query list or proof tree violates
-    /// the v2 shape, claim, depth, prefix, or count rules.
+    /// the proof shape, claim, depth, prefix, or count rules.
     pub fn verify_multiproof(
-        proof: &PatriciaMultiproof,
+        proof: &CausalMultiproof,
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
@@ -4499,12 +1552,12 @@ pub mod patricia {
     /// Returns [`MultiproofError::QueryMismatch`] when the proof carries a
     /// different query set, plus every error from [`verify_multiproof`].
     pub fn verify_multiproof_queries(
-        proof: &PatriciaMultiproof,
+        proof: &CausalMultiproof,
         expected: &[MultiproofQuery],
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
-        if expected.len() > super::causal::MAX_MULTIPROOF_QUERIES {
+        if expected.len() > MAX_MULTIPROOF_QUERIES {
             return Err(MultiproofError::TooManyQueries);
         }
         let mut expected = expected.to_vec();
@@ -4531,12 +1584,12 @@ pub mod patricia {
     /// Returns [`MultiproofError::QueryMismatch`] when the key list differs,
     /// plus every error from [`verify_multiproof`].
     pub fn verify_multiproof_for_keys(
-        proof: &PatriciaMultiproof,
+        proof: &CausalMultiproof,
         keys: &[Hash],
         root: Hash,
         count: u64,
     ) -> Result<bool, MultiproofError> {
-        if keys.len() > super::causal::MAX_MULTIPROOF_QUERIES {
+        if keys.len() > MAX_MULTIPROOF_QUERIES {
             return Err(MultiproofError::TooManyQueries);
         }
         let mut sorted = keys.to_vec();
@@ -4557,7 +1610,7 @@ pub mod patricia {
         if queries.is_empty() {
             return Err(MultiproofError::NoQueries);
         }
-        if queries.len() > super::causal::MAX_MULTIPROOF_QUERIES {
+        if queries.len() > MAX_MULTIPROOF_QUERIES {
             return Err(MultiproofError::TooManyQueries);
         }
         for pair in queries.windows(2) {
@@ -4793,8 +1846,8 @@ pub mod patricia {
         }
     }
 
-    impl PatriciaMultiproof {
-        /// Encodes the proof in the v2 wire format.
+    impl CausalMultiproof {
+        /// Encodes the proof in the wire format.
         ///
         /// # Errors
         ///
@@ -4836,7 +1889,7 @@ pub mod patricia {
             Ok(out)
         }
 
-        /// Decodes the v2 wire format, enforcing the full structural shape.
+        /// Decodes the wire format, enforcing the full structural shape.
         ///
         /// # Errors
         ///
@@ -4845,7 +1898,7 @@ pub mod patricia {
         pub fn decode(bytes: &[u8]) -> Result<Self, MultiproofError> {
             let mut reader = ByteReader::new(bytes);
             let query_count = usize::from(reader.read_u16()?);
-            let max_queries = super::causal::MAX_MULTIPROOF_QUERIES;
+            let max_queries = MAX_MULTIPROOF_QUERIES;
             if query_count == 0 {
                 return Err(MultiproofError::NoQueries);
             }
@@ -5666,7 +2719,7 @@ pub mod patricia {
         }
     }
 
-    /// Verifies a v2 single-key proof against `root` and `count`.
+    /// Verifies a causal single-key proof against `root` and `count`.
     ///
     /// Structural and claim violations return `Err`; a well-formed proof that
     /// folds to a different root or count returns `Ok(false)`. Count overflow
@@ -5675,7 +2728,7 @@ pub mod patricia {
     /// # Errors
     ///
     /// Returns [`ProofError`] when the step order, sibling counts, terminal
-    /// prefix, divergence range, claim kind, or count sums violate the v2
+    /// prefix, divergence range, claim kind, or count sums violate the
     /// proof rules.
     pub fn verify_proof(
         key: &Hash,
@@ -5732,6 +2785,48 @@ pub mod patricia {
         Ok(hash == root && current_count == count)
     }
 
+    /// Verifies that `key` is included in the supplied causal-set root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] for a malformed proof or a proof that claims the
+    /// wrong query kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the proof is malformed or claims the
+    /// opposite inclusion outcome. A well-formed proof for another root or
+    /// count returns `Ok(false)`.
+    pub fn verify_causal_inclusion(
+        key: &Hash,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        verify_proof(key, CausalQueryKind::Inclusion, proof, root, count)
+    }
+
+    /// Verifies that `key` is absent from the supplied causal-set root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] for a malformed proof or a proof that claims the
+    /// wrong query kind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProofError`] when the proof is malformed or claims the
+    /// opposite inclusion outcome. A well-formed proof for another root or
+    /// count returns `Ok(false)`.
+    pub fn verify_causal_non_inclusion(
+        key: &Hash,
+        proof: &CausalProof,
+        root: Hash,
+        count: u64,
+    ) -> Result<bool, ProofError> {
+        verify_proof(key, CausalQueryKind::NonInclusion, proof, root, count)
+    }
+
     /// Builds the canonical trie from a sorted, deduplicated key slice.
     /// Splits each range on the first bit where its first and last keys
     /// differ, so it never consults `insert` or `merge`.
@@ -5776,18 +2871,18 @@ pub mod patricia {
         use crate::merkle::merkle_keys::keys;
         use alloc::{vec, vec::Vec};
 
-        fn build(keys: &[Hash]) -> PatriciaCausalSet {
-            let mut set = PatriciaCausalSet::empty();
+        fn build(keys: &[Hash]) -> CausalSet {
+            let mut set = CausalSet::empty();
             set.extend(keys.iter().copied());
             set
         }
 
-        fn root_ptr(set: &PatriciaCausalSet) -> &NodePtr {
+        fn root_ptr(set: &CausalSet) -> &NodePtr {
             set.root.as_ref().expect("expected a non-empty set")
         }
 
         /// Asserts either union order returns the superset's root pointer.
-        fn assert_union_is_superset(subset: &PatriciaCausalSet, superset: &PatriciaCausalSet) {
+        fn assert_union_is_superset(subset: &CausalSet, superset: &CausalSet) {
             let merged = subset.union(superset);
             assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(superset)));
             let merged = superset.union(subset);
@@ -5836,9 +2931,9 @@ pub mod patricia {
                 0x77, 0x45, 0x12, 0x37,
             ];
 
-            assert_eq!(PatriciaCausalSet::from_keys([a]).root(), expected_a);
-            assert_eq!(PatriciaCausalSet::from_keys([a, b]).root(), expected_ab);
-            assert_eq!(PatriciaCausalSet::from_keys([a, b, c]).root(), expected_abc);
+            assert_eq!(CausalSet::from_keys([a]).root(), expected_a);
+            assert_eq!(CausalSet::from_keys([a, b]).root(), expected_ab);
+            assert_eq!(CausalSet::from_keys([a, b, c]).root(), expected_abc);
         }
 
         #[test]
@@ -5897,7 +2992,7 @@ pub mod patricia {
             let keys = keys(0xB01D_0000, 300);
             let mut with_dupes = keys.clone();
             with_dupes.extend_from_slice(&keys[..20]);
-            let bulk = PatriciaCausalSet::from_keys(with_dupes);
+            let bulk = CausalSet::from_keys(with_dupes);
             let inserted = build(&keys);
             assert_eq!(bulk.root(), inserted.root());
             assert_eq!(bulk.count(), inserted.count());
@@ -5925,7 +3020,7 @@ pub mod patricia {
         #[test]
         fn insert_existing_key_is_noop() {
             let key = keys(7, 1)[0];
-            let set = PatriciaCausalSet::empty().insert(key);
+            let set = CausalSet::empty().insert(key);
             let again = set.insert(key);
             assert!(Arc::ptr_eq(root_ptr(&set), root_ptr(&again)));
             assert_eq!(again.count(), 1);
@@ -5936,7 +3031,7 @@ pub mod patricia {
             let first = [0_u8; 32];
             let mut second = first;
             second[0] = 0x80;
-            let one = PatriciaCausalSet::empty().insert(first);
+            let one = CausalSet::empty().insert(first);
             let two = one.insert(second);
             let Node::Branch { left, right, .. } = &**root_ptr(&two) else {
                 panic!("two keys must form a branch");
@@ -6019,7 +3114,7 @@ pub mod patricia {
                 .iter()
                 .skip(1)
                 .fold(sets[0].clone(), |acc, set| acc.union(set));
-            let actual = PatriciaCausalSet::union_all(&sets);
+            let actual = CausalSet::union_all(&sets);
             assert_eq!(
                 (actual.root(), actual.count()),
                 (expected.root(), expected.count())
@@ -6035,32 +3130,27 @@ pub mod patricia {
                 [subset_a.clone(), subset_b.clone(), superset.clone()],
                 [superset.clone(), subset_a.clone(), subset_b.clone()],
             ] {
-                let merged = PatriciaCausalSet::union_all(&sets);
+                let merged = CausalSet::union_all(&sets);
                 assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
                 assert_eq!(merged.count(), superset.count());
             }
 
             // Duplicate roots are deduplicated inside each partition.
-            let duplicated = PatriciaCausalSet::union_all(&[
-                superset.clone(),
-                subset_a,
-                superset.clone(),
-                subset_b,
-            ]);
+            let duplicated =
+                CausalSet::union_all(&[superset.clone(), subset_a, superset.clone(), subset_b]);
             assert!(Arc::ptr_eq(root_ptr(&duplicated), root_ptr(&superset)));
         }
 
         #[test]
         fn union_all_handles_empty_and_singleton_inputs() {
-            let empty = PatriciaCausalSet::union_all(&[]);
+            let empty = CausalSet::union_all(&[]);
             assert_eq!((empty.root(), empty.count()), (EMPTY_HASH, 0));
 
             let set = build(&keys(0xD00D_0000, 4));
-            let singleton = PatriciaCausalSet::union_all(core::slice::from_ref(&set));
+            let singleton = CausalSet::union_all(core::slice::from_ref(&set));
             assert!(Arc::ptr_eq(root_ptr(&singleton), root_ptr(&set)));
 
-            let with_empty =
-                PatriciaCausalSet::union_all(&[PatriciaCausalSet::empty(), set.clone()]);
+            let with_empty = CausalSet::union_all(&[CausalSet::empty(), set.clone()]);
             assert!(Arc::ptr_eq(root_ptr(&with_empty), root_ptr(&set)));
         }
 
@@ -6073,7 +3163,7 @@ pub mod patricia {
             third[0] = 0x80;
 
             let sets = [build(&[first]), build(&[second]), build(&[third])];
-            let merged = PatriciaCausalSet::union_all(&sets);
+            let merged = CausalSet::union_all(&sets);
             assert_eq!(
                 (merged.root(), merged.count()),
                 oracle_root(vec![first, second, third])
@@ -6087,18 +3177,17 @@ pub mod patricia {
             let parent = build(&keys(0xA660_0000, 20));
             let second_parent = build(&keys(0xA770_0000, 18));
 
-            let genesis = PatriciaCausalSet::from_predecessors(&[], &[]);
+            let genesis = CausalSet::from_predecessors(&[], &[]);
             assert_eq!((genesis.root(), genesis.count()), (EMPTY_HASH, 0));
 
-            let no_parents = PatriciaCausalSet::from_predecessors(&[], &[id, other_id]);
-            let expected = PatriciaCausalSet::from_keys([id, other_id]);
+            let no_parents = CausalSet::from_predecessors(&[], &[id, other_id]);
+            let expected = CausalSet::from_keys([id, other_id]);
             assert_eq!(
                 (no_parents.root(), no_parents.count()),
                 (expected.root(), expected.count())
             );
 
-            let single =
-                PatriciaCausalSet::from_predecessors(core::slice::from_ref(&parent), &[id]);
+            let single = CausalSet::from_predecessors(core::slice::from_ref(&parent), &[id]);
             let expected = parent.insert(id);
             assert_eq!(
                 (single.root(), single.count()),
@@ -6106,8 +3195,8 @@ pub mod patricia {
             );
 
             let no_ids =
-                PatriciaCausalSet::from_predecessors(&[parent.clone(), second_parent.clone()], &[]);
-            let expected = PatriciaCausalSet::union_all(&[parent, second_parent]);
+                CausalSet::from_predecessors(&[parent.clone(), second_parent.clone()], &[]);
+            let expected = CausalSet::union_all(&[parent, second_parent]);
             assert_eq!(
                 (no_ids.root(), no_ids.count()),
                 (expected.root(), expected.count())
@@ -6120,13 +3209,13 @@ pub mod patricia {
             let second_id = keys(0xA550_0000, 1)[0];
             let first_past = build(&keys(0xA660_0000, 20));
             let second_past = build(&keys(0xA770_0000, 18));
-            let actual = PatriciaCausalSet::from_predecessors(
+            let actual = CausalSet::from_predecessors(
                 &[first_past.clone(), second_past.clone()],
                 &[first_id, second_id],
             );
             let expected = first_past
                 .union(&second_past)
-                .union(&PatriciaCausalSet::from_keys([first_id, second_id]));
+                .union(&CausalSet::from_keys([first_id, second_id]));
             assert_eq!(
                 (actual.root(), actual.count()),
                 (expected.root(), expected.count())
@@ -6167,7 +3256,7 @@ pub mod patricia {
             let set = build(&[member]);
             assert!(set.contains(&member));
             assert!(!set.contains(&absent));
-            assert!(!PatriciaCausalSet::empty().contains(&member));
+            assert!(!CausalSet::empty().contains(&member));
 
             let two = set.insert(absent);
             assert!(two.contains(&member));
@@ -6209,7 +3298,7 @@ pub mod patricia {
                 );
             }
 
-            let empty = PatriciaCausalSet::empty();
+            let empty = CausalSet::empty();
             let proof = empty.prove(&members[0]);
             assert_eq!(proof.terminal, ProofTerminal::Empty);
             assert!(verify_proof(
@@ -6405,7 +3494,7 @@ pub mod patricia {
             assert!(verify_multiproof(&proof, set.root(), set.count()).unwrap());
 
             let bytes = proof.encode().unwrap();
-            let decoded = PatriciaMultiproof::decode(&bytes).unwrap();
+            let decoded = CausalMultiproof::decode(&bytes).unwrap();
             assert_eq!(decoded, proof);
             assert!(verify_multiproof(&decoded, set.root(), set.count()).unwrap());
             assert!(!verify_multiproof(&decoded, [0_u8; 32], set.count()).unwrap());
@@ -6417,7 +3506,7 @@ pub mod patricia {
             let mut other = member;
             other[31] = 0x01;
 
-            let empty = PatriciaCausalSet::empty();
+            let empty = CausalSet::empty();
             let proof = empty
                 .multiproof(&[MultiproofQuery {
                     key: other,
@@ -6460,7 +3549,7 @@ pub mod patricia {
                 hash: [0_u8; 32],
                 count: 1,
             };
-            let non_minimal = PatriciaMultiproof {
+            let non_minimal = CausalMultiproof {
                 queries: vec![MultiproofQuery {
                     key,
                     kind: CausalQueryKind::NonInclusion,
@@ -6495,7 +3584,7 @@ pub mod patricia {
             bytes[node_offset..node_offset + 4]
                 .copy_from_slice(&declared.saturating_add(1).to_be_bytes());
             assert_eq!(
-                PatriciaMultiproof::decode(&bytes).unwrap_err(),
+                CausalMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::NodeCountMismatch
             );
         }
@@ -6514,7 +3603,7 @@ pub mod patricia {
             bytes.extend_from_slice(&[0_u8; 32]);
             bytes.extend_from_slice(&1_u64.to_be_bytes());
             assert_eq!(
-                PatriciaMultiproof::decode(&bytes).unwrap_err(),
+                CausalMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::NestedEmpty
             );
         }
@@ -6529,7 +3618,7 @@ pub mod patricia {
             // The sole query diverges above d = 8, so no query enters this
             // branch. That is a structural NonMinimal, not a claim mismatch,
             // even though an Inclusion claim could never be proven here.
-            let proof = PatriciaMultiproof {
+            let proof = CausalMultiproof {
                 queries: vec![MultiproofQuery {
                     key: [0x80_u8; 32],
                     kind: CausalQueryKind::Inclusion,
@@ -6552,7 +3641,7 @@ pub mod patricia {
             let mut right = [0_u8; 32];
             right[0] = 0x01; // differs from left inside [0, d)
             right[1] = 0x80; // but sits on the right of d = 8
-            let proof = PatriciaMultiproof {
+            let proof = CausalMultiproof {
                 queries: vec![
                     MultiproofQuery {
                         key: left,
@@ -6581,7 +3670,7 @@ pub mod patricia {
             bytes.push(MP_TAG_INTERNAL);
             push_leaf_pair(&mut bytes, 8, &left, &right);
             assert_eq!(
-                PatriciaMultiproof::decode(&bytes).unwrap_err(),
+                CausalMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::PrefixMismatch
             );
         }
@@ -6600,14 +3689,14 @@ pub mod patricia {
             bytes.push(MP_TAG_INTERNAL);
             push_leaf_pair(&mut bytes, 0, &left, &right);
             assert_eq!(
-                PatriciaMultiproof::decode(&bytes).unwrap_err(),
+                CausalMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::TooLarge
             );
 
             let mut oversized = vec![0_u8; 20_000];
             oversized[..2].copy_from_slice(&1_u16.to_be_bytes());
             assert_eq!(
-                PatriciaMultiproof::decode(&oversized).unwrap_err(),
+                CausalMultiproof::decode(&oversized).unwrap_err(),
                 MultiproofError::TooLarge
             );
         }
@@ -6705,7 +3794,7 @@ pub mod patricia {
                 for bit in 0..8_u8 {
                     let mut mutated = bytes.clone();
                     mutated[index] ^= 1_u8 << bit;
-                    if let Ok(decoded) = PatriciaMultiproof::decode(&mutated) {
+                    if let Ok(decoded) = CausalMultiproof::decode(&mutated) {
                         let verdict =
                             verify_multiproof(&decoded, set.root(), set.count()).unwrap_or(false);
                         assert!(
@@ -6758,7 +3847,7 @@ pub mod patricia {
 
         #[test]
         fn empty_and_single_leaf_roots_are_stable() {
-            let empty = PatriciaCausalSet::empty();
+            let empty = CausalSet::empty();
             assert_eq!(empty.count(), 0);
             assert!(empty.is_empty());
             assert_eq!(empty.root(), EMPTY_HASH);

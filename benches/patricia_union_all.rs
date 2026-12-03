@@ -8,7 +8,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use rezzy::merkle::patricia::PatriciaCausalSet;
+use rezzy::merkle::causal::CausalSet;
 
 extern crate alloc;
 
@@ -17,10 +17,10 @@ mod merkle;
 
 use merkle::keys;
 
-fn timed_union(sets: &[PatriciaCausalSet], multiway: bool) -> (std::time::Duration, u64) {
+fn timed_union(sets: &[CausalSet], multiway: bool) -> (std::time::Duration, u64) {
     let start = Instant::now();
     let result = if multiway {
-        PatriciaCausalSet::union_all(black_box(sets))
+        CausalSet::union_all(black_box(sets))
     } else {
         sets.iter()
             .skip(1)
@@ -35,7 +35,7 @@ fn timed_union(sets: &[PatriciaCausalSet], multiway: bool) -> (std::time::Durati
 fn measure(n: usize, seed: u64) {
     let max_parents = 8;
     let generated = keys(seed, n.saturating_add(max_parents));
-    let base = PatriciaCausalSet::from_keys(generated[..n].iter().copied());
+    let base = CausalSet::from_keys(generated[..n].iter().copied());
 
     for parent_count in [2, 4, 8] {
         let parents: Vec<_> = generated[n..n + parent_count]
@@ -66,7 +66,7 @@ fn measure_disjoint(n: usize, parent_count: usize, seed: u64) {
     let generated = keys(seed, n);
     let parents: Vec<_> = generated
         .chunks(n.div_ceil(parent_count))
-        .map(|chunk| PatriciaCausalSet::from_keys(chunk.iter().copied()))
+        .map(|chunk| CausalSet::from_keys(chunk.iter().copied()))
         .collect();
     let samples = if n >= 1_000_000 { 1 } else { 3 };
     for (label, multiway) in [("pairwise-disjoint", false), ("union_all-disjoint", true)] {

@@ -61,11 +61,6 @@ path = "compare_ruma.rs"
 harness = false
 
 [[bench]]
-name = "causal_union"
-path = "causal_union.rs"
-harness = false
-
-[[bench]]
 name = "patricia_union_all"
 path = "patricia_union_all.rs"
 harness = false

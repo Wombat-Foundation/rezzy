@@ -7,8 +7,9 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
-use rezzy::merkle::causal::CausalQueryKind;
-use rezzy::merkle::patricia::{verify_multiproof_for_keys, verify_proof, PatriciaCausalSet};
+use rezzy::merkle::causal::{
+    verify_multiproof_for_keys, verify_proof, CausalQueryKind, CausalSet,
+};
 
 extern crate alloc;
 
@@ -40,7 +41,7 @@ fn measure(n: usize, seed: u64) {
     let generated = keys(seed, n.saturating_add(64));
 
     let start = Instant::now();
-    let set = PatriciaCausalSet::from_keys(generated[..n].iter().copied());
+    let set = CausalSet::from_keys(generated[..n].iter().copied());
     let build = start.elapsed();
     assert_eq!(set.count(), n as u64);
 
