@@ -10,7 +10,7 @@ use rezzy::merkle::causal::{
 };
 use rezzy::merkle::Hash;
 use rezzy::{JsonObject, JsonValue};
-use std::{env, fs, path::PathBuf};
+use std::{env, fmt::Write as _, fs, path::PathBuf};
 
 const UPDATE_ENV: &str = "UPDATE_CAUSAL_VECTORS";
 
@@ -21,7 +21,7 @@ fn key(byte: u8) -> Hash {
 fn hex(hash: &Hash) -> String {
     let mut out = String::with_capacity(64);
     for byte in hash {
-        out.push_str(&format!("{byte:02x}"));
+        write!(out, "{byte:02x}").unwrap();
     }
     out
 }
@@ -30,16 +30,11 @@ fn unhex(text: &str) -> Vec<u8> {
     assert!(text.len() % 2 == 0, "odd hex length");
     (0..text.len())
         .step_by(2)
-        .map(|index| u8::from_str_radix(&text[index..index + 2], 16).unwrap())
+        .map(|index| {
+            let end = index.checked_add(2).expect("hex chunk");
+            u8::from_str_radix(&text[index..end], 16).unwrap()
+        })
         .collect()
-}
-
-fn hash_from_hex(text: &str) -> Hash {
-    let bytes = unhex(text);
-    assert_eq!(bytes.len(), 32);
-    let mut hash = [0_u8; 32];
-    hash.copy_from_slice(&bytes);
-    hash
 }
 
 #[derive(Clone, Copy)]
@@ -87,8 +82,8 @@ fn valid_case(name: &'static str, set_keys: Vec<Hash>, queries: Vec<MultiproofQu
 
 fn invalid_case(
     name: &'static str,
-    queries: Vec<(Hash, u8)>,
-    root: Raw,
+    queries: &[(Hash, u8)],
+    root: &Raw,
     expect: &'static str,
 ) -> Case {
     Case {
@@ -97,13 +92,13 @@ fn invalid_case(
         root: [0_u8; 32],
         count: 0,
         queries: vec![],
-        proof: raw_proof(&queries, &root),
+        proof: raw_proof(queries, root),
         expect: Expect::Invalid(expect),
         apply_insert: None,
     }
 }
 
-fn build_cases() -> Vec<Case> {
+fn build_valid_cases() -> Vec<Case> {
     let zero = [0_u8; 32];
     let mut bit255 = zero;
     bit255[31] = 0x01;
@@ -215,8 +210,21 @@ fn build_cases() -> Vec<Case> {
         ],
     ));
 
+    cases
+}
+
+fn build_invalid_cases() -> Vec<Case> {
+    let mut cases = build_header_cases();
+    cases.extend(build_structure_cases());
+    cases.extend(build_limit_cases());
+    cases.extend(build_size_cases());
+    cases.extend(build_mutation_cases());
+    cases
+}
+
+fn build_header_cases() -> Vec<Case> {
     // Single-fault decode rejections.
-    cases.push(invalid_case("no-queries", vec![], Raw::Empty, "NoQueries"));
+    let mut cases = vec![invalid_case("no-queries", &[], &Raw::Empty, "NoQueries")];
     cases.push(Case {
         name: "too-many-queries",
         set_keys: vec![],
@@ -229,26 +237,26 @@ fn build_cases() -> Vec<Case> {
     });
     cases.push(invalid_case(
         "unsorted-queries",
-        vec![(key(0xB2), 1), (key(0xA1), 1)],
-        Raw::Empty,
+        &[(key(0xB2), 1), (key(0xA1), 1)],
+        &Raw::Empty,
         "UnsortedQueries",
     ));
     cases.push(invalid_case(
         "duplicate-query",
-        vec![(key(0xA1), 1), (key(0xA1), 1)],
-        Raw::Empty,
+        &[(key(0xA1), 1), (key(0xA1), 1)],
+        &Raw::Empty,
         "DuplicateQuery",
     ));
     cases.push(invalid_case(
         "invalid-query-tag",
-        vec![(key(0xA1), 2)],
-        Raw::Empty,
+        &[(key(0xA1), 2)],
+        &Raw::Empty,
         "InvalidTag",
     ));
     cases.push(invalid_case(
         "invalid-node-tag",
-        vec![(key(0xA1), 1)],
-        Raw::Opaque(0x05),
+        &[(key(0xA1), 1)],
+        &Raw::Opaque(0x05),
         "InvalidTag",
     ));
     cases.push(Case {
@@ -261,26 +269,35 @@ fn build_cases() -> Vec<Case> {
         expect: Expect::Invalid("Truncated"),
         apply_insert: None,
     });
-    cases.push(invalid_case(
+    cases
+}
+
+fn build_structure_cases() -> Vec<Case> {
+    let zero = [0_u8; 32];
+    let mut diverging = zero;
+    diverging[0] = 0x40;
+    let mut shallow = zero;
+    shallow[0] = 0x80;
+    let mut cases = vec![invalid_case(
         "nested-empty",
-        vec![(key(0xA1), 1)],
-        Raw::Internal {
+        &[(key(0xA1), 1)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Empty),
             right: Box::new(Raw::Witness(key(0x55), 1)),
         },
         "NestedEmpty",
-    ));
+    )];
     cases.push(invalid_case(
         "zero-count",
-        vec![(key(0xA1), 1)],
-        Raw::Witness(key(0x55), 0),
+        &[(key(0xA1), 1)],
+        &Raw::Witness(key(0x55), 0),
         "ZeroCount",
     ));
     cases.push(invalid_case(
         "count-overflow",
-        vec![(diverging, 1)],
-        Raw::Internal {
+        &[(diverging, 1)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Diverged {
                 depth: 2,
@@ -294,10 +311,18 @@ fn build_cases() -> Vec<Case> {
         },
         "CountOverflow",
     ));
+    cases
+}
+
+fn build_limit_cases() -> Vec<Case> {
+    let zero = [0_u8; 32];
+    let mut shallow = zero;
+    shallow[0] = 0x80;
+    let mut cases = Vec::new();
     cases.push(invalid_case(
         "invalid-depth",
-        vec![(key(0xA1), 1)],
-        Raw::Internal {
+        &[(key(0xA1), 1)],
+        &Raw::Internal {
             depth: 256,
             left: Box::new(Raw::Witness(key(0x55), 1)),
             right: Box::new(Raw::Witness(key(0x66), 1)),
@@ -306,8 +331,8 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "invalid-divergence-adjacent",
-        vec![(key(0xA1), 1)],
-        Raw::Internal {
+        &[(key(0xA1), 1)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Diverged {
                 depth: 1,
@@ -323,8 +348,8 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "invalid-divergence-query",
-        vec![(zero, 1)],
-        Raw::Diverged {
+        &[(zero, 1)],
+        &Raw::Diverged {
             depth: 8,
             prefix: zero,
             left: key(0x55),
@@ -336,8 +361,8 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "unmasked-prefix",
-        vec![(key(0xA1), 1)],
-        Raw::Diverged {
+        &[(key(0xA1), 1)],
+        &Raw::Diverged {
             depth: 1,
             prefix: {
                 let mut prefix = zero;
@@ -353,8 +378,8 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "prefix-mismatch-wrong-side",
-        vec![(shallow, 0)],
-        Raw::Internal {
+        &[(shallow, 0)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Leaf(shallow)),
             right: Box::new(Raw::Witness(key(0x55), 1)),
@@ -363,8 +388,8 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "non-minimal-two-witnesses",
-        vec![(key(0xA1), 1)],
-        Raw::Internal {
+        &[(key(0xA1), 1)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Witness(key(0x55), 1)),
             right: Box::new(Raw::Witness(key(0x66), 1)),
@@ -373,14 +398,22 @@ fn build_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "claim-mismatch-inclusion-on-foreign-leaf",
-        vec![(zero, 0)],
-        Raw::Leaf(key(0x01)),
+        &[(zero, 0)],
+        &Raw::Leaf(key(0x01)),
         "ClaimMismatch",
     ));
+    cases
+}
+
+fn build_size_cases() -> Vec<Case> {
+    let zero = [0_u8; 32];
+    let mut shallow = zero;
+    shallow[0] = 0x80;
+    let mut cases = Vec::new();
     cases.push(invalid_case(
         "too-large-terminals",
-        vec![(zero, 0)],
-        Raw::Internal {
+        &[(zero, 0)],
+        &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Leaf(zero)),
             right: Box::new(Raw::Leaf(shallow)),
@@ -401,7 +434,11 @@ fn build_cases() -> Vec<Case> {
         expect: Expect::Invalid("TooLarge"),
         apply_insert: None,
     });
+    cases
+}
 
+fn build_mutation_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
     // Mutations of a valid encoding.
     {
         let base = valid_case(
@@ -422,14 +459,17 @@ fn build_cases() -> Vec<Case> {
             apply_insert: None,
         });
         let mut mismatch = base.proof.clone();
-        let offset = 2 + base.queries.len() * 33;
+        let offset = 2_usize
+            .checked_add(base.queries.len().saturating_mul(33))
+            .expect("query header offset");
         let declared = u32::from_be_bytes([
             mismatch[offset],
-            mismatch[offset + 1],
-            mismatch[offset + 2],
-            mismatch[offset + 3],
+            mismatch[offset.checked_add(1).expect("offset")],
+            mismatch[offset.checked_add(2).expect("offset")],
+            mismatch[offset.checked_add(3).expect("offset")],
         ]);
-        mismatch[offset..offset + 4].copy_from_slice(&declared.saturating_add(1).to_be_bytes());
+        mismatch[offset..offset.checked_add(4).expect("offset")]
+            .copy_from_slice(&declared.saturating_add(1).to_be_bytes());
         cases.push(Case {
             name: "node-count-mismatch",
             set_keys: base.set_keys,
@@ -472,6 +512,12 @@ fn verify_case(
     verify_multiproof_for_keys(decoded, &keys, root, count)
 }
 
+fn build_cases() -> Vec<Case> {
+    let mut cases = build_valid_cases();
+    cases.extend(build_invalid_cases());
+    cases
+}
+
 fn run_case(case: &Case) {
     match case.expect {
         Expect::Valid => {
@@ -483,7 +529,13 @@ fn run_case(case: &Case) {
                 case.name
             );
             assert!(!verify_case(&decoded, &case.queries, [0_u8; 32], case.count).unwrap());
-            assert!(!verify_case(&decoded, &case.queries, case.root, case.count + 1).unwrap());
+            assert!(!verify_case(
+                &decoded,
+                &case.queries,
+                case.root,
+                case.count.saturating_add(1)
+            )
+            .unwrap());
 
             if case.queries.len() == 1 {
                 let query = case.queries[0];
@@ -593,9 +645,9 @@ fn fixture_json(cases: &[Case]) -> String {
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
+        write!(out, "{byte:02x}").unwrap();
     }
     out
 }
@@ -648,7 +700,7 @@ fn causal_multiproof_fixture_round_trips() {
             panic!("case is not an object");
         };
         let name = case.get("name").and_then(JsonValue::as_str).unwrap();
-        let proof = hash_from_hex(case.get("proof_hex").and_then(JsonValue::as_str).unwrap());
+        let proof = unhex(case.get("proof_hex").and_then(JsonValue::as_str).unwrap());
         assert!(
             CausalMultiproof::decode(&proof).is_ok()
                 || case
@@ -684,7 +736,9 @@ enum Raw {
 impl Raw {
     fn node_count(&self) -> u32 {
         match self {
-            Self::Internal { left, right, .. } => 1 + left.node_count() + right.node_count(),
+            Self::Internal { left, right, .. } => 1_u32
+                .saturating_add(left.node_count())
+                .saturating_add(right.node_count()),
             _ => 1,
         }
     }
