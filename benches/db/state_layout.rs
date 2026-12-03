@@ -1455,7 +1455,8 @@ fn bench_stream(
         );
     }
     println!(
-        "    overlay lookup CPU (model): {:.1} ns/op",
+        "    overlay lookup CPU (model) n={} shape={shape:?}: {:.1} ns/op",
+        fixture.entries.len(),
         overlay_read_elapsed.as_nanos() as f64 / queries.len() as f64,
     );
     println!();
