@@ -118,6 +118,9 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
 ///
 /// [`DepthError::CountBound`] when the claimed depth exceeds the bound.
 pub fn check_depth_bound<Id>(depth: u64, count: u64) -> Result<(), DepthError<Id>> {
+    if depth == 0 || depth > MAX_SAFE_JSON_INTEGER {
+        return Err(DepthError::InvalidDepth { actual: depth });
+    }
     if depth.saturating_sub(1) > count {
         return Err(DepthError::CountBound { depth, count });
     }
@@ -426,6 +429,16 @@ mod tests {
     fn causal_count_bounds_depth() {
         assert_eq!(check_depth_bound::<()>(1, 0), Ok(()));
         assert_eq!(check_depth_bound::<()>(2, 1), Ok(()));
+        assert_eq!(
+            check_depth_bound::<()>(MAX_SAFE_JSON_INTEGER + 1, 0),
+            Err(DepthError::InvalidDepth {
+                actual: MAX_SAFE_JSON_INTEGER + 1
+            })
+        );
+        assert_eq!(
+            check_depth_bound::<()>(0, 0),
+            Err(DepthError::InvalidDepth { actual: 0 })
+        );
         assert_eq!(
             check_depth_bound::<()>(3, 1),
             Err(DepthError::CountBound { depth: 3, count: 1 })

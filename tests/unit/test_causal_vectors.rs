@@ -6,7 +6,7 @@
 
 use rezzy::merkle::causal::{
     apply_insert, verify_multiproof_for_keys, verify_proof, CausalMultiproof, CausalProof,
-    CausalQueryKind, CausalSet, MultiproofQuery,
+    CausalQueryKind, CausalSet, MultiproofQuery, ProofStep, ProofTerminal,
 };
 use rezzy::merkle::Hash;
 use rezzy::{JsonObject, JsonValue};
@@ -16,6 +16,21 @@ const UPDATE_ENV: &str = "UPDATE_CAUSAL_VECTORS";
 
 fn key(byte: u8) -> Hash {
     [byte; 32]
+}
+
+const CAUSAL_LEAF_TAG: &[u8] = b"msc4511:causal-leaf:blake3:v1";
+const CAUSAL_BRANCH_TAG: &[u8] = b"msc4511:causal-branch:blake3:v1";
+
+/// Mirrors `merkle::hash_parts` for synthetic commitments that no real set
+/// can produce (a count at `u64::MAX`).
+fn hash_segments(parts: &[&[u8]]) -> Hash {
+    let total: usize = parts.iter().map(|part| part.len()).sum();
+    assert!(total <= 256, "synthetic hash stays on the one-shot path");
+    let mut buffer = Vec::with_capacity(total);
+    for part in parts {
+        buffer.extend_from_slice(part);
+    }
+    *blake3::hash(&buffer).as_bytes()
 }
 
 fn hex(hash: &Hash) -> String {
@@ -297,7 +312,7 @@ fn build_structure_cases() -> Vec<Case> {
         &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Empty),
-            right: Box::new(Raw::Witness(key(0x55), 1)),
+            right: Box::new(Raw::Leaf(key(0xA1))),
         },
         "NestedEmpty",
     )];
@@ -327,6 +342,63 @@ fn build_structure_cases() -> Vec<Case> {
             right: Box::new(Raw::Witness(key(0x77), 1)),
         },
         "CountOverflow",
+    ));
+    // A nested branch that no query enters is non-minimal even though every
+    // node is well formed.
+    cases.push(invalid_case(
+        "non-minimal-empty-branch",
+        &[(key(0x80), 0), (key(0xC0), 0)],
+        &Raw::Internal {
+            depth: 0,
+            left: Box::new(Raw::Internal {
+                depth: 1,
+                left: Box::new(Raw::Leaf(zero)),
+                right: Box::new(Raw::Witness(key(0x55), 1)),
+            }),
+            right: Box::new(Raw::Internal {
+                depth: 1,
+                left: Box::new(Raw::Leaf(key(0x80))),
+                right: Box::new(Raw::Witness(key(0x66), 1)),
+            }),
+        },
+        "NonMinimal",
+    ));
+    // A Witness is opaque, so a query routed to it cannot be proved.
+    cases.push(invalid_case(
+        "non-minimal-witness-with-queries",
+        &[(zero, 0)],
+        &Raw::Internal {
+            depth: 0,
+            left: Box::new(Raw::Witness(key(0x55), 1)),
+            right: Box::new(Raw::Leaf(key(0x80))),
+        },
+        "NonMinimal",
+    ));
+    // Two non-Witness children whose known prefixes disagree above the split.
+    cases.push(invalid_case(
+        "prefix-mismatch-children-disagree",
+        &[(key(0x01), 0), (key(0xC0), 0)],
+        &Raw::Internal {
+            depth: 1,
+            left: Box::new(Raw::Leaf(key(0x01))),
+            right: Box::new(Raw::Leaf(key(0xC0))),
+        },
+        "PrefixMismatch",
+    ));
+    // A nested branch must be strictly deeper than its parent.
+    cases.push(invalid_case(
+        "internal-depth-not-increasing",
+        &[(key(0x01), 0)],
+        &Raw::Internal {
+            depth: 0,
+            left: Box::new(Raw::Internal {
+                depth: 0,
+                left: Box::new(Raw::Leaf(key(0x01))),
+                right: Box::new(Raw::Leaf(key(0x02))),
+            }),
+            right: Box::new(Raw::Witness(key(0x77), 1)),
+        },
+        "InvalidDepth",
     ));
     cases
 }
@@ -511,6 +583,91 @@ fn build_mutation_cases() -> Vec<Case> {
         cases.push(case);
     }
 
+    // `apply_insert` rejects an inclusion proof for the inserted key.
+    {
+        let present = key(0xA1);
+        let mut case = valid_case(
+            "apply-insert-claim-mismatch",
+            vec![present],
+            vec![query(present, CausalQueryKind::Inclusion)],
+        );
+        case.apply_insert = Some(ApplyInsert {
+            key: present,
+            parent_root: case.root,
+            parent_count: case.count,
+            expected: Err("ClaimMismatch"),
+        });
+        cases.push(case);
+    }
+
+    // A single-key decode rejects a multiproof with more than one query.
+    {
+        let first = key(0xA1);
+        let second = key(0xB2);
+        let mut case = valid_case(
+            "apply-insert-query-mismatch",
+            vec![first, second],
+            vec![
+                query(first, CausalQueryKind::Inclusion),
+                query(second, CausalQueryKind::Inclusion),
+            ],
+        );
+        case.apply_insert = Some(ApplyInsert {
+            key: first,
+            parent_root: case.root,
+            parent_count: case.count,
+            expected: Err("QueryMismatch"),
+        });
+        cases.push(case);
+    }
+
+    // A verified parent at the count ceiling overflows when the inserted key
+    // adds one more member. No real set can reach this count, so build the
+    // commitment directly; the proof is still a canonical q = 1 multiproof.
+    {
+        let absent = [0_u8; 32];
+        let mut foreign = absent;
+        foreign[31] = 0x01;
+        let sibling_count = u64::MAX - 1;
+        let sibling_hash = [0xA5_u8; 32];
+        let terminal_hash = hash_segments(&[CAUSAL_LEAF_TAG, &foreign]);
+        let parent_root = hash_segments(&[
+            CAUSAL_BRANCH_TAG,
+            &0_u16.to_be_bytes(),
+            &[],
+            &terminal_hash,
+            &1_u64.to_be_bytes(),
+            &sibling_hash,
+            &sibling_count.to_be_bytes(),
+        ]);
+        let proof = CausalProof {
+            steps: vec![ProofStep {
+                depth: 0,
+                sibling_hash,
+                sibling_count,
+            }],
+            terminal: ProofTerminal::ForeignLeaf { key: foreign },
+        };
+        let encoded = proof
+            .encode(&absent, CausalQueryKind::NonInclusion)
+            .unwrap();
+        cases.push(Case {
+            name: "apply-insert-count-overflow",
+            set_keys: vec![],
+            root: parent_root,
+            count: u64::MAX,
+            queries: vec![query(absent, CausalQueryKind::NonInclusion)],
+            proof: encoded,
+            expect: Expect::Valid,
+            apply_insert: Some(ApplyInsert {
+                key: absent,
+                parent_root,
+                parent_count: u64::MAX,
+                expected: Err("CountOverflow"),
+            }),
+        });
+    }
+
     cases
 }
 
@@ -541,13 +698,15 @@ fn run_case(case: &Case) {
                 case.name
             );
             assert!(!verify_case(&decoded, &case.queries, [0_u8; 32], case.count).unwrap());
-            assert!(!verify_case(
-                &decoded,
-                &case.queries,
-                case.root,
-                case.count.saturating_add(1)
-            )
-            .unwrap());
+            if case.count < u64::MAX {
+                assert!(!verify_case(
+                    &decoded,
+                    &case.queries,
+                    case.root,
+                    case.count.saturating_add(1)
+                )
+                .unwrap());
+            }
 
             if case.queries.len() == 1 {
                 let query = case.queries[0];
@@ -571,9 +730,11 @@ fn run_case(case: &Case) {
 
     if let Some(insert) = &case.apply_insert {
         let query = case.queries[0];
-        let proof = CausalProof::decode(&case.proof, &query.key, query.kind).unwrap();
-        let actual = apply_insert(&insert.key, &proof, insert.parent_root, insert.parent_count)
-            .map_err(|error| format!("{error:?}"));
+        let actual = match CausalProof::decode(&case.proof, &query.key, query.kind) {
+            Ok(proof) => apply_insert(&insert.key, &proof, insert.parent_root, insert.parent_count)
+                .map_err(|error| format!("{error:?}")),
+            Err(error) => Err(format!("{error:?}")),
+        };
         match &insert.expected {
             Ok(expected) => assert_eq!(actual.unwrap(), *expected, "{}", case.name),
             Err(expected) => assert_eq!(actual.unwrap_err(), *expected, "{}", case.name),
