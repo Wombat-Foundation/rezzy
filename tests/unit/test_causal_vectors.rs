@@ -314,19 +314,20 @@ fn build_structure_cases() -> Vec<Case> {
     cases
 }
 
-fn build_limit_cases() -> Vec<Case> {
+fn size_keys() -> (Hash, Hash) {
     let zero = [0_u8; 32];
     let mut shallow = zero;
     shallow[0] = 0x80;
+    (zero, shallow)
+}
+
+fn build_limit_cases() -> Vec<Case> {
+    let (zero, shallow) = size_keys();
     let mut cases = Vec::new();
     cases.push(invalid_case(
         "invalid-depth",
         &[(key(0xA1), 1)],
-        &Raw::Internal {
-            depth: 256,
-            left: Box::new(Raw::Witness(key(0x55), 1)),
-            right: Box::new(Raw::Witness(key(0x66), 1)),
-        },
+        &raw_internal(256, Raw::Witness(key(0x55), 1), Raw::Witness(key(0x66), 1)),
         "InvalidDepth",
     ));
     cases.push(invalid_case(
@@ -406,18 +407,12 @@ fn build_limit_cases() -> Vec<Case> {
 }
 
 fn build_size_cases() -> Vec<Case> {
-    let zero = [0_u8; 32];
-    let mut shallow = zero;
-    shallow[0] = 0x80;
+    let (zero, shallow) = size_keys();
     let mut cases = Vec::new();
     cases.push(invalid_case(
         "too-large-terminals",
         &[(zero, 0)],
-        &Raw::Internal {
-            depth: 0,
-            left: Box::new(Raw::Leaf(zero)),
-            right: Box::new(Raw::Leaf(shallow)),
-        },
+        &raw_internal(0, Raw::Leaf(zero), Raw::Leaf(shallow)),
         "TooLarge",
     ));
     cases.push(Case {
@@ -641,7 +636,9 @@ fn fixture_json(cases: &[Case]) -> String {
         json_cases.push(JsonValue::Object(object));
     }
     root.insert("cases".to_string(), JsonValue::Array(json_cases));
-    rezzy::json::write_string_pretty(&JsonValue::Object(root)).unwrap()
+    let mut text = rezzy::json::write_string_pretty(&JsonValue::Object(root)).unwrap();
+    text.push('\n');
+    text
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -731,6 +728,14 @@ enum Raw {
         right: Box<Raw>,
     },
     Opaque(u8),
+}
+
+fn raw_internal(depth: u16, left: Raw, right: Raw) -> Raw {
+    Raw::Internal {
+        depth,
+        left: Box::new(left),
+        right: Box::new(right),
+    }
 }
 
 impl Raw {
