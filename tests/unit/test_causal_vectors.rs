@@ -290,8 +290,12 @@ fn build_structure_cases() -> Vec<Case> {
     )];
     cases.push(invalid_case(
         "zero-count",
-        &[(key(0xA1), 1)],
-        &Raw::Witness(key(0x55), 0),
+        &[(key(0xA1), 0)],
+        &Raw::Internal {
+            depth: 0,
+            left: Box::new(Raw::Witness(key(0x55), 0)),
+            right: Box::new(Raw::Leaf(key(0xA1))),
+        },
         "ZeroCount",
     ));
     cases.push(invalid_case(
@@ -326,13 +330,13 @@ fn build_limit_cases() -> Vec<Case> {
     let mut cases = Vec::new();
     cases.push(invalid_case(
         "invalid-depth",
-        &[(key(0xA1), 1)],
-        &raw_internal(256, Raw::Witness(key(0x55), 1), Raw::Witness(key(0x66), 1)),
+        &[(key(0xA1), 0)],
+        &raw_internal(256, Raw::Leaf(key(0xA1)), Raw::Witness(key(0x55), 1)),
         "InvalidDepth",
     ));
     cases.push(invalid_case(
         "invalid-divergence-adjacent",
-        &[(key(0xA1), 1)],
+        &[(key(0x20), 1)],
         &Raw::Internal {
             depth: 0,
             left: Box::new(Raw::Diverged {
@@ -693,17 +697,110 @@ fn causal_multiproof_fixture_round_trips() {
     };
     assert!(!cases.is_empty());
     for case in cases {
-        let JsonValue::Object(case) = case else {
-            panic!("case is not an object");
+        run_json_case(case);
+    }
+}
+
+fn json_array<'a>(value: &'a JsonValue, field: &str) -> &'a [JsonValue] {
+    let JsonValue::Array(items) = value
+        .get(field)
+        .unwrap_or_else(|| panic!("missing {field}"))
+    else {
+        panic!("{field} is not an array");
+    };
+    items
+}
+
+fn json_u64(value: &JsonValue, field: &str) -> u64 {
+    value
+        .get(field)
+        .and_then(JsonValue::as_u64)
+        .unwrap_or_else(|| panic!("missing {field}"))
+}
+
+fn json_str<'a>(value: &'a JsonValue, field: &str) -> &'a str {
+    value
+        .get(field)
+        .and_then(JsonValue::as_str)
+        .unwrap_or_else(|| panic!("missing {field}"))
+}
+
+fn json_hash(value: &JsonValue, field: &str) -> Hash {
+    let bytes = unhex(json_str(value, field));
+    assert_eq!(bytes.len(), 32, "{field}");
+    let mut hash = [0_u8; 32];
+    hash.copy_from_slice(&bytes);
+    hash
+}
+
+fn run_json_case(value: &JsonValue) {
+    let name = json_str(value, "name");
+    let proof_bytes = unhex(json_str(value, "proof_hex"));
+    let root = json_hash(value, "root_hex");
+    let count = json_u64(value, "count");
+    let expect = json_str(value, "expect");
+    let queries: Vec<MultiproofQuery> = json_array(value, "queries")
+        .iter()
+        .map(|query| {
+            let kind = match json_str(query, "kind") {
+                "inclusion" => CausalQueryKind::Inclusion,
+                "non_inclusion" => CausalQueryKind::NonInclusion,
+                other => panic!("{name}: unknown kind {other}"),
+            };
+            MultiproofQuery {
+                key: json_hash(query, "key_hex"),
+                kind,
+            }
+        })
+        .collect();
+
+    if let Some(expected) = expect.strip_prefix("invalid:") {
+        let actual = match CausalMultiproof::decode(&proof_bytes) {
+            Err(error) => format!("{error:?}"),
+            Ok(decoded) => match verify_case(&decoded, &queries, root, count) {
+                Err(error) => format!("{error:?}"),
+                Ok(verdict) => panic!("{name} unexpectedly returned {verdict:?}"),
+            },
         };
-        let name = case.get("name").and_then(JsonValue::as_str).unwrap();
-        let proof = unhex(case.get("proof_hex").and_then(JsonValue::as_str).unwrap());
+        assert_eq!(actual, expected, "{name}");
+    } else {
+        assert_eq!(expect, "valid", "{name}");
+        let decoded = CausalMultiproof::decode(&proof_bytes).unwrap();
+        assert_eq!(decoded.queries, queries, "{name}");
         assert!(
-            CausalMultiproof::decode(&proof).is_ok()
-                || case
-                    .get("expect")
-                    .and_then(JsonValue::as_str)
-                    .is_some_and(|text| text.starts_with("invalid:")),
+            verify_case(&decoded, &queries, root, count).unwrap(),
+            "{name}"
+        );
+        assert!(!verify_case(&decoded, &queries, [0_u8; 32], count).unwrap());
+        assert!(!verify_case(&decoded, &queries, root, count.saturating_add(1)).unwrap());
+        if queries.len() == 1 {
+            let query = queries[0];
+            let proof = CausalProof::decode(&proof_bytes, &query.key, query.kind).unwrap();
+            assert!(verify_proof(&query.key, query.kind, &proof, root, count).unwrap());
+        }
+    }
+
+    let Some(apply) = value.get("apply_insert") else {
+        return;
+    };
+    let query = queries[0];
+    let proof = CausalProof::decode(&proof_bytes, &query.key, query.kind).unwrap();
+    let actual = apply_insert(
+        &json_hash(apply, "key_hex"),
+        &proof,
+        json_hash(apply, "parent_root_hex"),
+        json_u64(apply, "parent_count"),
+    )
+    .map_err(|error| format!("{error:?}"));
+    if let Some(expected) = apply.get("expect_error").and_then(JsonValue::as_str) {
+        assert_eq!(actual.unwrap_err(), expected, "{name}");
+    } else {
+        assert_eq!(
+            actual.unwrap(),
+            (
+                json_hash(apply, "expected_root_hex"),
+                json_u64(apply, "expected_count")
+            ),
             "{name}"
         );
     }
