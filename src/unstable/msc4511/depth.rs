@@ -116,6 +116,7 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
 ///
 /// # Errors
 ///
+/// [`DepthError::InvalidDepth`] when `depth` is outside the allowed range, or
 /// [`DepthError::CountBound`] when the claimed depth exceeds the bound.
 pub fn check_depth_bound<Id>(depth: u64, count: u64) -> Result<(), DepthError<Id>> {
     if depth == 0 || depth > MAX_SAFE_JSON_INTEGER {
