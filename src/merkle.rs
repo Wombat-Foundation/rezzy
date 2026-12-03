@@ -761,10 +761,28 @@ pub mod causal {
             key: &Hash,
             kind: CausalQueryKind,
         ) -> Result<Vec<u8>, MultiproofError> {
+            if self.steps.len() > CAUSAL_DEPTH {
+                return Err(MultiproofError::TooLarge);
+            }
             let mut node = match self.terminal {
                 ProofTerminal::Empty => MultiproofNode::Empty,
-                ProofTerminal::Leaf { key } | ProofTerminal::ForeignLeaf { key } => {
-                    MultiproofNode::Leaf { key }
+                ProofTerminal::Leaf { key: leaf_key } => {
+                    if kind != CausalQueryKind::Inclusion {
+                        return Err(MultiproofError::ClaimMismatch);
+                    }
+                    if leaf_key != *key {
+                        return Err(MultiproofError::PrefixMismatch);
+                    }
+                    MultiproofNode::Leaf { key: leaf_key }
+                }
+                ProofTerminal::ForeignLeaf { key: leaf_key } => {
+                    if kind != CausalQueryKind::NonInclusion {
+                        return Err(MultiproofError::ClaimMismatch);
+                    }
+                    if leaf_key == *key {
+                        return Err(MultiproofError::PrefixMismatch);
+                    }
+                    MultiproofNode::Leaf { key: leaf_key }
                 }
                 ProofTerminal::DivergedBranch {
                     depth,
@@ -824,6 +842,18 @@ pub mod causal {
             expected_key: &Hash,
             expected_kind: CausalQueryKind,
         ) -> Result<Self, MultiproofError> {
+            if bytes.len() < 2 {
+                return Err(MultiproofError::Truncated);
+            }
+            let query_count = u16::from_be_bytes([bytes[0], bytes[1]]);
+            match query_count {
+                0 => return Err(MultiproofError::NoQueries),
+                1 => {}
+                count if usize::from(count) > MAX_MULTIPROOF_QUERIES => {
+                    return Err(MultiproofError::TooManyQueries);
+                }
+                _ => return Err(MultiproofError::QueryMismatch),
+            }
             let proof = CausalMultiproof::decode(bytes)?;
             let [query] = proof.queries.as_slice() else {
                 return Err(MultiproofError::QueryMismatch);
@@ -2597,10 +2627,7 @@ pub mod causal {
                 .copied()
                 .find(|candidate| ordered[*candidate].1.contains(key))
                 .ok_or(UnionWitnessError::UncoverablePredecessor)?;
-            member_groups
-                .entry(ids[against])
-                .or_default()
-                .push(*key);
+            member_groups.entry(ids[against]).or_default().push(*key);
         }
         let mut members = Vec::with_capacity(member_groups.len());
         for (against, keys) in member_groups {
@@ -2678,11 +2705,7 @@ pub mod causal {
     }
 
     fn verify_union_step_cap(witness: &UnionWitness) -> Result<(), UnionWitnessError> {
-        let total_steps: usize = witness
-            .chains
-            .iter()
-            .map(|chain| chain.inserts.len())
-            .sum();
+        let total_steps: usize = witness.chains.iter().map(|chain| chain.inserts.len()).sum();
         if total_steps > MAX_UNION_WITNESS_STEPS {
             return Err(UnionWitnessError::TooLarge);
         }
@@ -4578,8 +4601,8 @@ pub mod causal {
             let member = [0_u8; 32];
             let mut neighbour = member;
             neighbour[31] = 0x01;
-            let mut sibling = member;
-            sibling[31] = 0x01;
+            let mut bit255_sibling = member;
+            bit255_sibling[31] = 0x01;
             let mut diverging = [0_u8; 32];
             diverging[0] = 0x40;
 
@@ -4595,7 +4618,7 @@ pub mod causal {
                 (build(&[member]), neighbour, CausalQueryKind::NonInclusion),
                 (CausalSet::empty(), member, CausalQueryKind::NonInclusion),
                 (
-                    build(&[member, sibling]),
+                    build(&[member, bit255_sibling]),
                     diverging,
                     CausalQueryKind::NonInclusion,
                 ),
@@ -4646,6 +4669,83 @@ pub mod causal {
             assert_eq!(
                 CausalProof::decode(&multi, &key, CausalQueryKind::Inclusion).unwrap_err(),
                 MultiproofError::QueryMismatch
+            );
+            assert_eq!(
+                CausalProof::decode(&[0x00, 0x00], &key, CausalQueryKind::Inclusion).unwrap_err(),
+                MultiproofError::NoQueries
+            );
+            assert_eq!(
+                CausalProof::decode(&[0x04, 0x01], &key, CausalQueryKind::Inclusion).unwrap_err(),
+                MultiproofError::TooManyQueries
+            );
+            assert_eq!(
+                CausalProof::decode(&[0x01], &key, CausalQueryKind::Inclusion).unwrap_err(),
+                MultiproofError::Truncated
+            );
+        }
+
+        #[test]
+        fn single_key_codec_rejects_mismatched_terminal_variants() {
+            let key = [0xAB_u8; 32];
+            let mut other = key;
+            other[31] ^= 1;
+            let foreign_as_inclusion = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::ForeignLeaf { key },
+            };
+            assert_eq!(
+                foreign_as_inclusion
+                    .encode(&key, CausalQueryKind::Inclusion)
+                    .unwrap_err(),
+                MultiproofError::ClaimMismatch
+            );
+            let leaf_as_non_inclusion = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::Leaf { key: other },
+            };
+            assert_eq!(
+                leaf_as_non_inclusion
+                    .encode(&key, CausalQueryKind::NonInclusion)
+                    .unwrap_err(),
+                MultiproofError::ClaimMismatch
+            );
+
+            let wrong_leaf_key = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::Leaf { key: other },
+            };
+            assert_eq!(
+                wrong_leaf_key
+                    .encode(&key, CausalQueryKind::Inclusion)
+                    .unwrap_err(),
+                MultiproofError::PrefixMismatch
+            );
+            let self_foreign = CausalProof {
+                steps: vec![],
+                terminal: ProofTerminal::ForeignLeaf { key },
+            };
+            assert_eq!(
+                self_foreign
+                    .encode(&key, CausalQueryKind::NonInclusion)
+                    .unwrap_err(),
+                MultiproofError::PrefixMismatch
+            );
+
+            let too_deep = CausalProof {
+                steps: (0..=CAUSAL_DEPTH)
+                    .map(|depth| ProofStep {
+                        depth: u8::try_from(depth % CAUSAL_DEPTH).unwrap_or_default(),
+                        sibling_hash: key,
+                        sibling_count: 1,
+                    })
+                    .collect(),
+                terminal: ProofTerminal::Empty,
+            };
+            assert_eq!(
+                too_deep
+                    .encode(&key, CausalQueryKind::NonInclusion)
+                    .unwrap_err(),
+                MultiproofError::TooLarge
             );
         }
 
