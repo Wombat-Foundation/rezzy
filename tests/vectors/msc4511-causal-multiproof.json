@@ -267,11 +267,11 @@
       "count": 0,
       "expect": "invalid:InvalidTag",
       "name": "invalid-node-tag",
-      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1010000000105",
+      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000105",
       "queries": [
         {
           "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
-          "kind": "non_inclusion"
+          "kind": "inclusion"
         }
       ],
       "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -290,7 +290,7 @@
       "count": 0,
       "expect": "invalid:NestedEmpty",
       "name": "nested-empty",
-      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a10100000003040000000255555555555555555555555555555555555555555555555555555555555555550000000000000001",
+      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a101000000030400000001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
       "queries": [
         {
           "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
@@ -323,6 +323,70 @@
         {
           "key_hex": "4000000000000000000000000000000000000000000000000000000000000000",
           "kind": "non_inclusion"
+        }
+      ],
+      "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "set_keys_hex": []
+    },
+    {
+      "count": 0,
+      "expect": "invalid:NonMinimal",
+      "name": "non-minimal-empty-branch",
+      "proof_hex": "0002808080808080808080808080808080808080808080808080808080808080808000c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000000704000004000101000000000000000000000000000000000000000000000000000000000000000002555555555555555555555555555555555555555555555555555555555555555500000000000000010400010180808080808080808080808080808080808080808080808080808080808080800266666666666666666666666666666666666666666666666666666666666666660000000000000001",
+      "queries": [
+        {
+          "key_hex": "8080808080808080808080808080808080808080808080808080808080808080",
+          "kind": "inclusion"
+        },
+        {
+          "key_hex": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "set_keys_hex": []
+    },
+    {
+      "count": 0,
+      "expect": "invalid:NonMinimal",
+      "name": "non-minimal-witness-with-queries",
+      "proof_hex": "0001000000000000000000000000000000000000000000000000000000000000000000000000030400000255555555555555555555555555555555555555555555555555555555555555550000000000000001018080808080808080808080808080808080808080808080808080808080808080",
+      "queries": [
+        {
+          "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "set_keys_hex": []
+    },
+    {
+      "count": 0,
+      "expect": "invalid:PrefixMismatch",
+      "name": "prefix-mismatch-children-disagree",
+      "proof_hex": "0002010101010101010101010101010101010101010101010101010101010101010100c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0000000000304000101010101010101010101010101010101010101010101010101010101010101010101c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+      "queries": [
+        {
+          "key_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+          "kind": "inclusion"
+        },
+        {
+          "key_hex": "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "set_keys_hex": []
+    },
+    {
+      "count": 0,
+      "expect": "invalid:InvalidDepth",
+      "name": "internal-depth-not-increasing",
+      "proof_hex": "0001010101010101010101010101010101010101010101010101010101010101010100000000050400000400000101010101010101010101010101010101010101010101010101010101010101010102020202020202020202020202020202020202020202020202020202020202020277777777777777777777777777777777777777777777777777777777777777770000000000000001",
+      "queries": [
+        {
+          "key_hex": "0101010101010101010101010101010101010101010101010101010101010101",
+          "kind": "inclusion"
         }
       ],
       "root_hex": "0000000000000000000000000000000000000000000000000000000000000000",
@@ -482,6 +546,22 @@
       ]
     },
     {
+      "count": 1,
+      "expect": "invalid:QueryMismatch",
+      "name": "query-mismatch",
+      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000101a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "queries": [
+        {
+          "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "f155bfe86734a13a44bb2673572433ffa4fecf61dd674d043dc61538e75e443c",
+      "set_keys_hex": [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      ]
+    },
+    {
       "apply_insert": {
         "expect_error": "ParentMismatch",
         "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
@@ -502,6 +582,75 @@
       "set_keys_hex": [
         "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
       ]
+    },
+    {
+      "apply_insert": {
+        "expect_error": "ClaimMismatch",
+        "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "parent_count": 1,
+        "parent_root_hex": "f155bfe86734a13a44bb2673572433ffa4fecf61dd674d043dc61538e75e443c"
+      },
+      "count": 1,
+      "expect": "valid",
+      "name": "apply-insert-claim-mismatch",
+      "proof_hex": "0001a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1000000000101a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "queries": [
+        {
+          "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "f155bfe86734a13a44bb2673572433ffa4fecf61dd674d043dc61538e75e443c",
+      "set_keys_hex": [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+      ]
+    },
+    {
+      "apply_insert": {
+        "expect_error": "QueryMismatch",
+        "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "parent_count": 2,
+        "parent_root_hex": "f2051ab4f4174fde643ccce4064bba9966f5963b80c00679cafcbd25a8bf11c3"
+      },
+      "count": 2,
+      "expect": "valid",
+      "name": "apply-insert-query-mismatch",
+      "proof_hex": "0002a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a100b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2000000000304000301a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a101b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "queries": [
+        {
+          "key_hex": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+          "kind": "inclusion"
+        },
+        {
+          "key_hex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+          "kind": "inclusion"
+        }
+      ],
+      "root_hex": "f2051ab4f4174fde643ccce4064bba9966f5963b80c00679cafcbd25a8bf11c3",
+      "set_keys_hex": [
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+      ]
+    },
+    {
+      "apply_insert": {
+        "expect_error": "CountOverflow",
+        "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+        "parent_count": 18446744073709551615,
+        "parent_root_hex": "49a3e5d436b7e9c9534b8a19ac5898cee9ab1e4f4d3b8d7f720f5b54d306a45a"
+      },
+      "count": 18446744073709551615,
+      "expect": "valid",
+      "name": "apply-insert-count-overflow",
+      "proof_hex": "00010000000000000000000000000000000000000000000000000000000000000000010000000304000001000000000000000000000000000000000000000000000000000000000000000102a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5fffffffffffffffe",
+      "queries": [
+        {
+          "key_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+          "kind": "non_inclusion"
+        }
+      ],
+      "root_hex": "49a3e5d436b7e9c9534b8a19ac5898cee9ab1e4f4d3b8d7f720f5b54d306a45a",
+      "set_keys_hex": []
     }
   ],
   "format": "msc4511-causal-multiproof-vectors",

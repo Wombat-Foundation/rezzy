@@ -5,8 +5,9 @@
 //! same file in its own test suite.
 
 use rezzy::merkle::causal::{
-    apply_insert, verify_multiproof_for_keys, verify_proof, CausalMultiproof, CausalProof,
-    CausalQueryKind, CausalSet, MultiproofQuery, ProofStep, ProofTerminal,
+    apply_insert, verify_multiproof_for_keys, verify_multiproof_queries, verify_proof,
+    CausalMultiproof, CausalProof, CausalQueryKind, CausalSet, MultiproofQuery, ProofStep,
+    ProofTerminal,
 };
 use rezzy::merkle::Hash;
 use rezzy::{JsonObject, JsonValue};
@@ -247,6 +248,7 @@ fn build_invalid_cases() -> Vec<Case> {
     cases.extend(build_limit_cases());
     cases.extend(build_size_cases());
     cases.extend(build_mutation_cases());
+    cases.extend(build_apply_insert_cases());
     cases
 }
 
@@ -283,7 +285,7 @@ fn build_header_cases() -> Vec<Case> {
     ));
     cases.push(invalid_case(
         "invalid-node-tag",
-        &[(key(0xA1), 1)],
+        &[(key(0xA1), 0)],
         &Raw::Opaque(0x05),
         "InvalidTag",
     ));
@@ -564,8 +566,31 @@ fn build_mutation_cases() -> Vec<Case> {
             expect: Expect::Invalid("NodeCountMismatch"),
             apply_insert: None,
         });
+
+        let encoded_key = key(0xA1);
+        let substituted_key = key(0xB2);
+        let encoded = valid_case(
+            "query-mismatch-base",
+            vec![encoded_key],
+            vec![query(encoded_key, CausalQueryKind::Inclusion)],
+        );
+        cases.push(Case {
+            name: "query-mismatch",
+            set_keys: encoded.set_keys,
+            root: encoded.root,
+            count: encoded.count,
+            queries: vec![query(substituted_key, CausalQueryKind::Inclusion)],
+            proof: encoded.proof,
+            expect: Expect::Invalid("QueryMismatch"),
+            apply_insert: None,
+        });
     }
 
+    cases
+}
+
+fn build_apply_insert_cases() -> Vec<Case> {
+    let mut cases = Vec::new();
     // `apply_insert` parent mismatch.
     {
         let case = valid_case(
@@ -677,8 +702,11 @@ fn verify_case(
     root: Hash,
     count: u64,
 ) -> Result<bool, rezzy::merkle::causal::MultiproofError> {
+    let verdict = verify_multiproof_queries(decoded, queries, root, count)?;
     let keys: Vec<Hash> = queries.iter().map(|query| query.key).collect();
-    verify_multiproof_for_keys(decoded, &keys, root, count)
+    let by_keys = verify_multiproof_for_keys(decoded, &keys, root, count)?;
+    assert_eq!(verdict, by_keys, "query and key-only verifiers disagree");
+    Ok(verdict)
 }
 
 fn build_cases() -> Vec<Case> {
@@ -946,7 +974,9 @@ fn run_json_case(value: &JsonValue) {
             "{name}"
         );
         assert!(!verify_case(&decoded, &queries, [0_u8; 32], count).unwrap());
-        assert!(!verify_case(&decoded, &queries, root, count.saturating_add(1)).unwrap());
+        if count < u64::MAX {
+            assert!(!verify_case(&decoded, &queries, root, count.saturating_add(1)).unwrap());
+        }
         if queries.len() == 1 {
             let query = queries[0];
             let proof = CausalProof::decode(&proof_bytes, &query.key, query.kind).unwrap();
@@ -958,14 +988,16 @@ fn run_json_case(value: &JsonValue) {
         return;
     };
     let query = queries[0];
-    let proof = CausalProof::decode(&proof_bytes, &query.key, query.kind).unwrap();
-    let actual = apply_insert(
-        &json_hash(apply, "key_hex"),
-        &proof,
-        json_hash(apply, "parent_root_hex"),
-        json_u64(apply, "parent_count"),
-    )
-    .map_err(|error| format!("{error:?}"));
+    let actual = match CausalProof::decode(&proof_bytes, &query.key, query.kind) {
+        Ok(proof) => apply_insert(
+            &json_hash(apply, "key_hex"),
+            &proof,
+            json_hash(apply, "parent_root_hex"),
+            json_u64(apply, "parent_count"),
+        )
+        .map_err(|error| format!("{error:?}")),
+        Err(error) => Err(format!("{error:?}")),
+    };
     if let Some(expected) = apply.get("expect_error").and_then(JsonValue::as_str) {
         assert_eq!(actual.unwrap_err(), expected, "{name}");
     } else {
