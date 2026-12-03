@@ -17,6 +17,7 @@
 //! Implements iterative auth-checking of events against the room state at
 //! their `prev_events` — never the current time.
 
+pub mod depth;
 pub mod roaring;
 pub mod user;
 
@@ -102,6 +103,11 @@ pub enum AuthError<Id = String> {
     },
     /// MSC4242 Rule 4.3: an auth event derived from state was rejected during PDU receipt.
     RejectedAuthEvent { event_id: Id, auth_event_id: Id },
+    /// A `prev_events` entry needed for the depth check is not available.
+    MissingPrevEvent(Id),
+    /// The PDU's wire `depth` is not `1 + max(parent depths)`, or a create
+    /// event does not use depth 0.
+    DepthInconsistency { expected: u64, actual: u64 },
 }
 
 impl<Id: fmt::Display> fmt::Display for AuthError<Id> {

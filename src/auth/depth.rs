@@ -1,0 +1,190 @@
+// Copyright 2026 Shane Jaroch
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+
+//! MSC4511C depth rule: `depth == 1 + max(prev depth)`.
+//!
+//! Current Matrix room versions do not check an event's `depth` against its
+//! `prev_events`, so [`check_auth`](super::check_auth) does not call this. A
+//! room version that adopts MSC4511C MUST reject an event that fails it. The
+//! check is a single hop: parents must already have passed it, so by
+//! induction every accepted depth equals the longest path back to
+//! `m.room.create`.
+
+use core::fmt;
+
+use crate::basespec::event_types::MAX_SAFE_JSON_INTEGER;
+use crate::basespec::rezzy_types::DagNode;
+
+/// Why an event failed the MSC4511C depth rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepthError<Id> {
+    /// A `prev_events` entry's depth is not known locally. Validation is
+    /// deferred until the parent is fetched and validated; this is not a
+    /// rejection.
+    MissingPrev(Id),
+    /// The claimed depth differs from `1 + max(prev depth)`.
+    Mismatch { expected: u64, actual: u64 },
+    /// `1 + max(prev depth)` exceeds `2^53 - 1`, the largest canonical JSON
+    /// integer. The event is rejected; depth is never clamped.
+    Overflow,
+}
+
+impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingPrev(id) => write!(f, "depth of prev event {id:?} is unknown"),
+            Self::Mismatch { expected, actual } => {
+                write!(f, "depth {actual} != 1 + max(prev depth) = {expected}")
+            }
+            Self::Overflow => f.write_str("depth exceeds 2^53 - 1"),
+        }
+    }
+}
+
+/// The depth an event with these parents must claim: `1 + max(prev depth)`,
+/// or `1` with no parents (`m.room.create`).
+///
+/// # Errors
+///
+/// [`DepthError::MissingPrev`] if `prev_depth` returns `None` for a parent;
+/// [`DepthError::Overflow`] if the result exceeds `2^53 - 1`.
+pub fn expected_depth<'a, Id: 'a + Clone>(
+    prev_events: impl IntoIterator<Item = &'a Id>,
+    mut prev_depth: impl FnMut(&Id) -> Option<u64>,
+) -> Result<u64, DepthError<Id>> {
+    let mut max = 0_u64;
+    for id in prev_events {
+        let d = prev_depth(id).ok_or_else(|| DepthError::MissingPrev(id.clone()))?;
+        max = max.max(d);
+    }
+    match max.checked_add(1) {
+        Some(d) if d <= MAX_SAFE_JSON_INTEGER => Ok(d),
+        _ => Err(DepthError::Overflow),
+    }
+}
+
+/// Checks `event.depth() == 1 + max(prev depth)`.
+///
+/// `prev_depth` returns the depth of an already validated parent, or `None`
+/// if it is not held locally.
+///
+/// # Errors
+///
+/// See [`DepthError`].
+pub fn check_depth<E: DagNode>(
+    event: &E,
+    prev_depth: impl FnMut(&E::Id) -> Option<u64>,
+) -> Result<(), DepthError<E::Id>> {
+    let expected = expected_depth(event.prev_events(), prev_depth)?;
+    let actual = event.depth();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(DepthError::Mismatch { expected, actual })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::collections::BTreeMap;
+
+    fn depths(pairs: &[(&'static str, u64)]) -> BTreeMap<&'static str, u64> {
+        pairs.iter().copied().collect()
+    }
+
+    fn exp(
+        prevs: &[&'static str],
+        m: &BTreeMap<&'static str, u64>,
+    ) -> Result<u64, DepthError<&'static str>> {
+        expected_depth(prevs, |id| m.get(id).copied())
+    }
+
+    #[test]
+    fn create_is_one() {
+        assert_eq!(exp(&[], &depths(&[])), Ok(1));
+    }
+
+    #[test]
+    fn one_plus_max_of_parents() {
+        let m = depths(&[("a", 3), ("b", 9), ("c", 5)]);
+        assert_eq!(exp(&["a", "b", "c"], &m), Ok(10));
+    }
+
+    #[test]
+    fn missing_parent_defers() {
+        let m = depths(&[("a", 3)]);
+        assert_eq!(exp(&["a", "x"], &m), Err(DepthError::MissingPrev("x")));
+    }
+
+    #[test]
+    fn overflow_is_rejected_not_clamped() {
+        let m = depths(&[
+            ("a", MAX_SAFE_JSON_INTEGER - 1),
+            ("b", MAX_SAFE_JSON_INTEGER),
+        ]);
+        assert_eq!(exp(&["a"], &m), Ok(MAX_SAFE_JSON_INTEGER));
+        assert_eq!(exp(&["b"], &m), Err(DepthError::Overflow));
+        let m = depths(&[("c", u64::MAX)]);
+        assert_eq!(exp(&["c"], &m), Err(DepthError::Overflow));
+    }
+
+    struct Ev {
+        id: &'static str,
+        depth: u64,
+        prev: alloc::vec::Vec<&'static str>,
+    }
+
+    impl DagNode for Ev {
+        type Id = &'static str;
+        fn event_id(&self) -> &Self::Id {
+            &self.id
+        }
+        fn depth(&self) -> u64 {
+            self.depth
+        }
+        fn prev_events(&self) -> &[Self::Id] {
+            &self.prev
+        }
+        fn auth_events(&self) -> &[Self::Id] {
+            &[]
+        }
+    }
+
+    #[test]
+    fn check_depth_accepts_and_rejects() {
+        let m = depths(&[("a", 4), ("b", 7)]);
+        let ok = Ev {
+            id: "e",
+            depth: 8,
+            prev: alloc::vec!["a", "b"],
+        };
+        assert_eq!(check_depth(&ok, |id| m.get(id).copied()), Ok(()));
+        for depth in [7, 9, 1] {
+            let bad = Ev {
+                id: "e",
+                depth,
+                prev: alloc::vec!["a", "b"],
+            };
+            assert_eq!(
+                check_depth(&bad, |id| m.get(id).copied()),
+                Err(DepthError::Mismatch {
+                    expected: 8,
+                    actual: depth
+                })
+            );
+        }
+    }
+}
