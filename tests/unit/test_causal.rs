@@ -97,9 +97,6 @@ fn multiproof_binds_keys_and_claims() {
 
     let proof = causal.multiproof_for_keys(&keys).unwrap();
     assert!(verify_multiproof_for_keys(&proof, &keys, causal.root(), causal.count()).unwrap());
-    assert!(
-        rezzy::merkle::causal::verify_multiproof(&proof, causal.root(), causal.count()).unwrap()
-    );
 
     let queries: Vec<MultiproofQuery> = proof.queries.clone();
     assert_eq!(queries.len(), 4);

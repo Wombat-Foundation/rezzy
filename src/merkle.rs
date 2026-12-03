@@ -757,7 +757,7 @@ pub mod causal {
                 Self::CountOverflow => "proof count overflow",
                 Self::InvalidDivergence => "invalid divergence terminal",
                 Self::UnmaskedPrefix => "divergence prefix is not masked",
-                Self::PrefixMismatch => "divergence prefix mismatch",
+                Self::PrefixMismatch => "proof terminal key or prefix mismatch",
                 Self::ClaimMismatch => "proof claim mismatch",
             };
             f.write_str(message)
@@ -780,12 +780,16 @@ pub mod causal {
 
     impl CausalSet {
         /// Creates the empty set without allocating.
+        ///
+        /// Runs in `O(1)` time and space.
         #[must_use]
         pub const fn empty() -> Self {
             Self { root: None }
         }
 
         /// Returns the committed root hash.
+        ///
+        /// Runs in `O(1)` time without hashing or allocating.
         #[must_use]
         pub fn root(&self) -> Hash {
             self.root.as_ref().map_or(EMPTY_HASH, |node| node.hash())
@@ -798,6 +802,8 @@ pub mod causal {
         }
 
         /// Returns the committed key count.
+        ///
+        /// Runs in `O(1)` time.
         #[must_use]
         pub fn count(&self) -> u64 {
             self.root.as_ref().map_or(0, |node| node.count())
@@ -1611,7 +1617,7 @@ pub mod causal {
     ///
     /// Returns [`MultiproofError`] when the query list or proof tree violates
     /// the proof shape, claim, depth, prefix, or count rules.
-    pub fn verify_multiproof(
+    pub(crate) fn verify_multiproof(
         proof: &CausalMultiproof,
         root: Hash,
         count: u64,
