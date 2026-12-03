@@ -4693,6 +4693,68 @@ pub mod causal {
         }
 
         #[test]
+        fn union_witness_rejects_commitments_with_the_wrong_role() {
+            let ancestor = key(0xA1);
+            let maximal_id = key(0xE1);
+            let covered_id = key(0xE2);
+            let maximal_set = build(&[ancestor, covered_id]);
+            let covered_set = build(&[ancestor]);
+            let witness = build_union_witness(&[
+                (maximal_id, maximal_set.clone()),
+                (covered_id, covered_set.clone()),
+            ])
+            .unwrap();
+            let expected = maximal_set.insert(maximal_id);
+            let mut trusted = witness.predecessors.clone();
+
+            // Covered entries must omit their commitment even when the
+            // verifier happens to know that predecessor's root and count.
+            let covered_position = trusted
+                .iter()
+                .position(|predecessor| predecessor.id == covered_id)
+                .unwrap();
+            trusted[covered_position].root = Some(covered_set.root());
+            trusted[covered_position].count = Some(covered_set.count());
+            let mut covered_with_commitment = witness.clone();
+            let witness_covered = covered_with_commitment
+                .predecessors
+                .iter_mut()
+                .find(|predecessor| predecessor.id == covered_id)
+                .unwrap();
+            witness_covered.root = Some(covered_set.root());
+            witness_covered.count = Some(covered_set.count());
+            assert_eq!(
+                verify_union_witness(
+                    &covered_with_commitment,
+                    &trusted,
+                    expected.root(),
+                    expected.count()
+                )
+                .unwrap_err(),
+                UnionWitnessError::PredecessorMismatch
+            );
+
+            // Maximal entries must carry the authenticated commitment.
+            let mut missing_trusted = witness.predecessors.clone();
+            let maximal_position = missing_trusted
+                .iter()
+                .position(|predecessor| predecessor.id == maximal_id)
+                .unwrap();
+            missing_trusted[maximal_position].root = None;
+            missing_trusted[maximal_position].count = None;
+            assert_eq!(
+                verify_union_witness(
+                    &witness,
+                    &missing_trusted,
+                    expected.root(),
+                    expected.count()
+                )
+                .unwrap_err(),
+                UnionWitnessError::PredecessorMismatch
+            );
+        }
+
+        #[test]
         #[allow(clippy::many_single_char_names)]
         fn union_witness_rejects_missing_members_and_bad_step_counts() {
             let a = key(0xA1);
