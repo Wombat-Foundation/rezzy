@@ -1094,7 +1094,7 @@ fn test_descend_level_returns_every_key_in_a_collision_bucket() {
             ([0_u8; 32], 3, 30),
         ]
     );
-    assert!(result.absent.is_empty());
+    assert_eq!(result.absent.len(), 0);
 }
 
 #[test]
@@ -1778,6 +1778,26 @@ fn created_map(
     map
 }
 
+/// A batch result: root, displaced values, and created nodes.
+type PersistOutcome<K, V> = (
+    NodePtr<K, V>,
+    Vec<Option<V>>,
+    Vec<(StructuralHash, Vec<u8>)>,
+);
+
+/// Asserts a batch result is byte-for-byte equivalent to the sequential path.
+fn assert_batch_matches_sequential<K, V>(
+    batch: PersistOutcome<K, V>,
+    sequential: PersistOutcome<K, V>,
+) where
+    K: HamtKey,
+    V: HamtValue + PartialEq + core::fmt::Debug,
+{
+    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
+    assert_eq!(batch.1, sequential.1);
+    assert_eq!(created_map(batch.2), created_map(sequential.2));
+}
+
 #[test]
 fn test_persist_mutations_batch_matches_sequential_reference() {
     let structural_key = b"persist_batch_equivalence";
@@ -2008,9 +2028,7 @@ fn test_persist_mutations_batch_keeps_lazy_sibling_during_child_contraction() {
     let sequential = persist_mutations(&root, key, mutations, &mut sequential_resolver)
         .expect("lazy sibling sequential reference");
 
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 }
 
 #[test]
@@ -2024,7 +2042,7 @@ fn test_persist_mutations_batch_noop_batch_reuses_root() {
             .expect("no-op batch");
     assert_eq!(new_root.structural_hash, root.structural_hash);
     assert_eq!(displaced, vec![Some(10), Some(20)]);
-    assert!(created.is_empty());
+    assert_eq!(created.len(), 0);
 }
 
 #[test]
@@ -2060,9 +2078,7 @@ fn test_persist_mutations_batch_duplicates_and_removals_native() {
         &mut sequential_resolver,
     )
     .expect("sequential duplicate reference");
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 
     let empty_all = vec![(1_u64, None), (2_u64, None), (3_u64, None), (99_u64, None)];
     let mut batch_resolver = unreachable_resolver();
@@ -2076,9 +2092,7 @@ fn test_persist_mutations_batch_duplicates_and_removals_native() {
     let mut sequential_resolver = unreachable_resolver();
     let sequential = persist_mutations(&root, structural_key, empty_all, &mut sequential_resolver)
         .expect("empty-all sequential reference");
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 
     let removal_batch = vec![(1_u64, None), (4_u64, Some(40_u64))];
     let mut batch_resolver = unreachable_resolver();
@@ -2097,9 +2111,7 @@ fn test_persist_mutations_batch_duplicates_and_removals_native() {
         &mut sequential_resolver,
     )
     .expect("sequential removal reference");
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 }
 
 #[test]
@@ -2120,9 +2132,7 @@ fn test_persist_mutations_batch_handles_partial_collision_path() {
     let sequential = persist_mutations(&root, key, mutations, &mut sequential_resolver)
         .expect("sequential collision reference");
 
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 }
 
 #[test]
@@ -2148,9 +2158,7 @@ fn test_persist_mutations_batch_resolves_lazy_child() {
     let mut reference_resolver = single_child_resolver(&child, &calls);
     let sequential = persist_mutations(&root, key, mutations, &mut reference_resolver)
         .expect("lazy sequential reference");
-    assert_eq!(batch.0.structural_hash, sequential.0.structural_hash);
-    assert_eq!(batch.1, sequential.1);
-    assert_eq!(created_map(batch.2), created_map(sequential.2));
+    assert_batch_matches_sequential(batch, sequential);
 }
 
 #[test]

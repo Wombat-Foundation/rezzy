@@ -1512,7 +1512,7 @@ mod tests {
         let (unconflicted, conflicted) =
             partition_state_maps_fast(&[], &events, StateResVersion::V2_1, false);
         assert_eq!(unconflicted.iter().count(), 0);
-        assert!(conflicted.is_empty());
+        assert_eq!(conflicted, [] as [std::string::String; 0]);
     }
 
     #[test]
@@ -1549,6 +1549,6 @@ mod tests {
             )),
             Some(&String::from("$join"))
         );
-        assert!(approx_conflicted.is_empty());
+        assert_eq!(approx_conflicted, [] as [std::string::String; 0]);
     }
 }

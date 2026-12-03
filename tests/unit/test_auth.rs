@@ -3659,7 +3659,7 @@ fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_even
     good_alias.auth_events.push("$c".to_string());
     let (accepted, rejected) = check_auth_chain(&[good_alias], &state, StateResVersion::V2);
     assert_eq!(accepted, vec!["$alias_good"]);
-    assert!(rejected.is_empty());
+    assert_eq!(rejected.len(), 0);
 }
 
 #[test]
@@ -3697,7 +3697,7 @@ fn test_check_auth_chain_aliases_v5_checks_power_levels_citations_and_duplicates
             &state,
             StateResVersion::V2,
         );
-        assert!(accepted.is_empty());
+        assert_eq!(accepted.len(), 0);
         assert_eq!(rejected.len(), 1);
         rejected.into_iter().next().unwrap().1
     };

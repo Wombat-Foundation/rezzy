@@ -669,6 +669,16 @@ mod tests {
         )
     }
 
+    fn fetch_batch(
+        records: &BTreeMap<StructuralHash, Vec<u8>>,
+        hashes: &[StructuralHash],
+    ) -> Vec<Option<Vec<u8>>> {
+        hashes
+            .iter()
+            .map(|hash| records.get(hash).cloned())
+            .collect()
+    }
+
     fn collect<K: HamtCodec + Clone, V: HamtCodec + Clone>(
         node: &Arc<HamtNode<K, V>>,
         records: &mut BTreeMap<StructuralHash, Vec<u8>>,
@@ -709,13 +719,7 @@ mod tests {
 
     #[test]
     fn get_many_batched_matches_sequential_and_batches_by_depth() {
-        let entries = (0..128_u64)
-            .map(|index| (format!("key-{index}"), format!("value-{index}")))
-            .collect::<Vec<_>>();
-        let (handle, root_node) = build_hamt_root_handle(KEY, &LtHash::default(), entries);
-        let root = handle.structural_hash;
-        let mut records = BTreeMap::new();
-        collect(&root_node, &mut records);
+        let (records, root) = multi_level_fixture();
 
         let keys = (0..64_u64)
             .map(|index| format!("key-{index}"))
@@ -731,10 +735,7 @@ mod tests {
         let actual = batched
             .get_many_batched(root, &keys, |hashes| {
                 batch_calls += 1;
-                Ok(hashes
-                    .iter()
-                    .map(|hash| records.get(hash).cloned())
-                    .collect())
+                Ok(fetch_batch(&records, hashes))
             })
             .expect("batched lookups");
 
@@ -763,10 +764,7 @@ mod tests {
         let actual = batched
             .get_many_batched(root, &keys, |hashes| {
                 batch_calls += 1;
-                Ok(hashes
-                    .iter()
-                    .map(|hash| records.get(hash).cloned())
-                    .collect())
+                Ok(fetch_batch(&records, hashes))
             })
             .expect("batched collision lookups");
 

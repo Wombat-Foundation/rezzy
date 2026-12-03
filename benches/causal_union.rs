@@ -10,25 +10,14 @@ use std::time::Instant;
 
 use rezzy::merkle::causal::CausalSet;
 
-type Key = [u8; 32];
+extern crate alloc;
 
-fn keys(count: usize, seed: u64) -> Vec<Key> {
-    // xorshift64 is stuck at zero forever if it ever enters the all-zero
-    // state, so never let a caller supply zero as the initial state.
-    let mut state = if seed == 0 { 1 } else { seed };
-    (0..count)
-        .map(|_| {
-            let mut key = [0_u8; 32];
-            for chunk in key.as_chunks_mut::<8>().0 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                chunk.copy_from_slice(&state.to_be_bytes());
-            }
-            key
-        })
-        .collect()
-}
+#[path = "../support/merkle_keys.rs"]
+mod merkle;
+
+use merkle::keys;
+
+type Key = [u8; 32];
 
 fn next_seed(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(1);
@@ -42,7 +31,7 @@ fn fresh_keys(count: usize, seed: u64, occupied: &mut BTreeSet<Key>) -> Vec<Key>
     let mut result = Vec::with_capacity(count);
     let mut seed = seed;
     while result.len() < count {
-        let candidate = keys(1, seed.max(1))[0];
+        let candidate = keys(seed.max(1), 1)[0];
         if occupied.insert(candidate) {
             result.push(candidate);
         }
@@ -83,7 +72,7 @@ fn bench_union(label: &str, left: &CausalSet, right: &CausalSet, expected_count:
 }
 
 fn measure_independent_overlap(n: usize, seed: u64) {
-    let common = keys(n.saturating_sub(1), seed);
+    let common = keys(seed, n.saturating_sub(1));
     let mut occupied: BTreeSet<Key> = common.iter().copied().collect();
     let extras = fresh_keys(2, seed ^ 0xD1B5_4A32_D192_ED03, &mut occupied);
     let mut left_keys = common.clone();
@@ -97,7 +86,7 @@ fn measure_independent_overlap(n: usize, seed: u64) {
 
 fn measure_shared_ancestor(n: usize, unique_per_side: usize, seed: u64) {
     let common_count = n.saturating_sub(unique_per_side);
-    let common = keys(common_count, seed);
+    let common = keys(seed, common_count);
     let mut occupied: BTreeSet<Key> = common.iter().copied().collect();
     let extras = fresh_keys(
         unique_per_side.saturating_mul(2),
@@ -121,7 +110,7 @@ fn measure_shared_ancestor(n: usize, unique_per_side: usize, seed: u64) {
 }
 
 fn measure_disjoint(n: usize, seed: u64) {
-    let left_keys = keys(n, seed);
+    let left_keys = keys(seed, n);
     let mut occupied: BTreeSet<Key> = left_keys.iter().copied().collect();
     let right_keys = fresh_keys(n, seed ^ 0x9E37_79B9_7F4A_7C15, &mut occupied);
     let left = build(&left_keys);

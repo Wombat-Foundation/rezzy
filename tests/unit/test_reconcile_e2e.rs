@@ -791,7 +791,7 @@ const GF256_E2E_BUDGET: usize = 2_000_000;
 fn gf256_test_digest(seed: u64) -> [u8; 32] {
     let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     let mut out = [0_u8; 32];
-    for chunk in out.chunks_exact_mut(8) {
+    for chunk in out.as_chunks_mut::<8>().0 {
         state ^= state >> 12;
         state ^= state << 25;
         state ^= state >> 27;

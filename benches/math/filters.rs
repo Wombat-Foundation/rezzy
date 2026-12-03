@@ -240,7 +240,7 @@ pub(crate) const REMAINDER_PROBE_LOAD_FACTOR: f64 = 10.0 / 11.0;
 pub(crate) fn remainder_probe_bits_for_fpr(target_fpr: f64) -> u32 {
     assert!((0.0..1.0).contains(&target_fpr));
     let alpha: f64 = REMAINDER_PROBE_LOAD_FACTOR;
-    let probes = 0.5 * (1.0 + 1.0 / (1.0 - alpha).powi(2));
+    let probes = f64::midpoint(1.0, 1.0 / (1.0 - alpha).powi(2));
     // FPR ≈ probes / 2^(bits-1) because remainder values are always odd.
     // The higher (correct) probe count needs one more bit than before to
     // reach a target_fpr of 0.001 (as used by both callers above): 17 bits

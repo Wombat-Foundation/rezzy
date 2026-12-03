@@ -813,7 +813,7 @@ where
     // duplicate run while preserving insertion order. That keeps the dedup
     // work proportional to the number of actual duplicates — almost always
     // zero or one — instead of scanning the whole input for every entry.
-    all.sort_by(|left, right| left.path_hash.cmp(&right.path_hash));
+    all.sort_by_key(|left| left.path_hash);
 
     let mut unique = Vec::with_capacity(all.len());
     let mut iter = all.into_iter().peekable();

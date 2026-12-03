@@ -387,7 +387,7 @@ fn decode_hex(spec: &str) -> Result<Vec<u8>, AppError> {
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
     let bytes = cleaned.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = hex_digit(pair[0])?;
         let lo = hex_digit(pair[1])?;
         out.push((hi << 4) | lo);

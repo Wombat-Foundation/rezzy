@@ -10,23 +10,14 @@ use std::time::{Duration, Instant};
 use rezzy::merkle::causal::CausalQueryKind;
 use rezzy::merkle::patricia::{verify_multiproof_for_keys, verify_proof, PatriciaCausalSet};
 
-type Key = [u8; 32];
+extern crate alloc;
 
-fn keys(count: usize, seed: u64) -> Vec<Key> {
-    let mut state = if seed == 0 { 1 } else { seed };
-    (0..count)
-        .map(|_| {
-            let mut key = [0_u8; 32];
-            for chunk in key.as_chunks_mut::<8>().0 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                chunk.copy_from_slice(&state.to_be_bytes());
-            }
-            key
-        })
-        .collect()
-}
+#[path = "../support/merkle_keys.rs"]
+mod merkle;
+
+use merkle::keys;
+
+type Key = [u8; 32];
 
 fn median(samples: &mut [Duration]) -> Duration {
     samples.sort_unstable();
@@ -46,7 +37,7 @@ fn peak_rss_kib() -> u64 {
 }
 
 fn measure(n: usize, seed: u64) {
-    let generated = keys(n.saturating_add(64), seed);
+    let generated = keys(seed, n.saturating_add(64));
 
     let start = Instant::now();
     let set = PatriciaCausalSet::from_keys(generated[..n].iter().copied());

@@ -120,7 +120,9 @@ pub fn open(file: &[u8], passphrase: &[u8]) -> Result<Vec<u8>, String> {
         .get(8..20)
         .ok_or_else(|| "truncated key file".to_owned())?;
     let mut words = params
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]));
     let (m, t, p) = (
         words.next().unwrap_or(0),

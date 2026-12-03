@@ -6,6 +6,10 @@ use core::fmt;
 use crate::json::Value;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+#[cfg(test)]
+#[path = "../support/merkle_keys.rs"]
+mod merkle_keys;
+
 /// BLAKE3 digest size (32 bytes) used by MSC4511.
 pub const HASH_SIZE: usize = 32;
 
@@ -741,6 +745,16 @@ pub mod causal {
         NonInclusion,
     }
 
+    impl CausalQueryKind {
+        /// Wire tag used by both multiproof encodings.
+        pub(crate) fn to_byte(self) -> u8 {
+            match self {
+                Self::Inclusion => 0x00,
+                Self::NonInclusion => 0x01,
+            }
+        }
+    }
+
     /// One sorted key claim in a causal multiproof.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct CausalQuery {
@@ -1296,6 +1310,117 @@ pub mod causal {
         Ok(())
     }
 
+    /// Outcome of classifying a query slice at `depth`.
+    enum QueryWalk<'q> {
+        /// Every query terminates here.
+        Terminal,
+        /// Queries split into the zero-bit and one-bit children.
+        Split(&'q [CausalQuery], &'q [CausalQuery]),
+    }
+
+    /// Classifies `queries` at `depth`, rejecting an over-deep walk.
+    fn classify_queries(
+        depth: usize,
+        queries: &[CausalQuery],
+    ) -> Result<QueryWalk<'_>, CausalProofError> {
+        if terminal_status(queries, depth)? {
+            return Ok(QueryWalk::Terminal);
+        }
+        if depth >= CAUSAL_DEPTH {
+            return Err(CausalProofError::TerminalConflict);
+        }
+        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
+        let (left, right) = queries.split_at(cut);
+        Ok(QueryWalk::Split(left, right))
+    }
+
+    /// Value contributed by a terminal query slice.
+    fn terminal_multiproof_value(
+        queries: &[CausalQuery],
+        depth: usize,
+        empty: &EmptyTable,
+    ) -> (Hash, u64) {
+        if depth == CAUSAL_DEPTH {
+            match queries[0].kind {
+                CausalQueryKind::Inclusion => (causal_leaf(queries[0].key), 1),
+                CausalQueryKind::NonInclusion => (empty[depth], 0),
+            }
+        } else {
+            (empty[depth], 0)
+        }
+    }
+
+    /// Returns whether `depth` is a terminal for every query in `queries`, or
+    /// an error when only some queries terminate there.
+    fn terminal_status(queries: &[CausalQuery], depth: usize) -> Result<bool, CausalProofError> {
+        if !queries
+            .iter()
+            .any(|query| query.terminal_depth as usize == depth)
+        {
+            return Ok(false);
+        }
+        if queries
+            .iter()
+            .any(|query| query.terminal_depth as usize != depth)
+        {
+            return Err(CausalProofError::TerminalConflict);
+        }
+        Ok(true)
+    }
+
+    /// Validates an empty run's depth bounds against the expected sibling
+    /// depth, returning its length.
+    fn empty_run_len(
+        start_depth: u16,
+        length: u16,
+        expected_depth: usize,
+    ) -> Result<usize, CausalProofError> {
+        let start = start_depth as usize;
+        let len = length as usize;
+        if len == 0 {
+            return Err(CausalProofError::Truncated);
+        }
+        if start == 0 || start > CAUSAL_DEPTH {
+            return Err(CausalProofError::InvalidDepth(start_depth));
+        }
+        if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
+            return Err(CausalProofError::InvalidDepth(start_depth));
+        }
+        if start != expected_depth {
+            return Err(CausalProofError::NonContiguousRun {
+                expected_sibling_depth: expected_depth,
+                actual_start: start,
+            });
+        }
+        Ok(len)
+    }
+
+    /// Combines sibling hashes/counts into the parent node, rejecting a
+    /// non-minimal empty terminal.
+    fn combine_multiproof_node(
+        depth: usize,
+        left: (Hash, u64),
+        right: (Hash, u64),
+        empty: &EmptyTable,
+    ) -> Result<(Hash, u64), CausalProofError> {
+        let (left_hash, left_count) = left;
+        let (right_hash, right_count) = right;
+        let count = left_count
+            .checked_add(right_count)
+            .ok_or(CausalProofError::CountOverflow)?;
+        let hash = causal_node(
+            depth_u16(depth),
+            left_hash,
+            left_count,
+            right_hash,
+            right_count,
+        );
+        if count == 0 && hash == empty[depth] {
+            return Err(CausalProofError::NonMinimalTerminal);
+        }
+        Ok((hash, count))
+    }
+
     /// Builds the ordered witness-slot plan from the queries alone.
     ///
     /// This mirrors the verifier's walk, so a run in the witness stream can
@@ -1310,24 +1435,10 @@ pub mod causal {
         next_segment: &mut u32,
         slots: &mut Vec<MultiproofPlanSlot>,
     ) -> Result<(), CausalProofError> {
-        debug_assert!(!queries.is_empty());
-        if queries
-            .iter()
-            .any(|query| query.terminal_depth as usize == depth)
-        {
-            if queries
-                .iter()
-                .any(|query| query.terminal_depth as usize != depth)
-            {
-                return Err(CausalProofError::TerminalConflict);
-            }
+        debug_assert_ne!(queries.len(), 0);
+        let QueryWalk::Split(left, right) = classify_queries(depth, queries)? else {
             return Ok(());
-        }
-        if depth >= CAUSAL_DEPTH {
-            return Err(CausalProofError::TerminalConflict);
-        }
-        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-        let (left, right) = queries.split_at(cut);
+        };
         if left.is_empty() || right.is_empty() {
             slots.push(MultiproofPlanSlot {
                 depth: depth_u16(depth.wrapping_add(1)),
@@ -1386,23 +1497,8 @@ pub mod causal {
                     start_depth,
                     length,
                 } => {
+                    let len = empty_run_len(start_depth, length, slot.depth as usize)?;
                     let start = start_depth as usize;
-                    let len = length as usize;
-                    if len == 0 {
-                        return Err(CausalProofError::Truncated);
-                    }
-                    if start == 0 || start > CAUSAL_DEPTH {
-                        return Err(CausalProofError::InvalidDepth(start_depth));
-                    }
-                    if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
-                        return Err(CausalProofError::InvalidDepth(start_depth));
-                    }
-                    if start != slot.depth as usize {
-                        return Err(CausalProofError::NonContiguousRun {
-                            expected_sibling_depth: slot.depth as usize,
-                            actual_start: start,
-                        });
-                    }
                     let segment = slot.segment;
                     let remaining = plan[values.len()..]
                         .iter()
@@ -1440,30 +1536,12 @@ pub mod causal {
         values: &mut core::slice::Iter<'_, CausalProofStep>,
         empty: &EmptyTable,
     ) -> Result<(Hash, u64), CausalProofError> {
-        if queries
-            .iter()
-            .any(|query| query.terminal_depth as usize == depth)
-        {
-            if queries
-                .iter()
-                .any(|query| query.terminal_depth as usize != depth)
-            {
-                return Err(CausalProofError::TerminalConflict);
+        let (left_queries, right_queries) = match classify_queries(depth, queries)? {
+            QueryWalk::Terminal => {
+                return Ok(terminal_multiproof_value(queries, depth, empty));
             }
-            if depth == CAUSAL_DEPTH {
-                return match queries[0].kind {
-                    CausalQueryKind::Inclusion => Ok((causal_leaf(queries[0].key), 1)),
-                    CausalQueryKind::NonInclusion => Ok((empty[depth], 0)),
-                };
-            }
-            return Ok((empty[depth], 0));
-        }
-        if depth >= CAUSAL_DEPTH {
-            return Err(CausalProofError::TerminalConflict);
-        }
-
-        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-        let (left_queries, right_queries) = queries.split_at(cut);
+            QueryWalk::Split(left, right) => (left, right),
+        };
 
         let mut left: Option<(Hash, u64)> = None;
         let mut right: Option<(Hash, u64)> = None;
@@ -1589,23 +1667,7 @@ pub mod causal {
                     start_depth,
                     length,
                 } => {
-                    let start = start_depth as usize;
-                    let len = length as usize;
-                    if len == 0 {
-                        return Err(CausalProofError::Truncated);
-                    }
-                    if start == 0 || start > CAUSAL_DEPTH {
-                        return Err(CausalProofError::InvalidDepth(start_depth));
-                    }
-                    if start.saturating_add(len).saturating_sub(1) > CAUSAL_DEPTH {
-                        return Err(CausalProofError::InvalidDepth(start_depth));
-                    }
-                    if start != depth {
-                        return Err(CausalProofError::NonContiguousRun {
-                            expected_sibling_depth: depth,
-                            actual_start: start,
-                        });
-                    }
+                    let len = empty_run_len(start_depth, length, depth)?;
                     if len > segment_remaining {
                         return Err(CausalProofError::RunCrossesSegment);
                     }
@@ -1632,23 +1694,9 @@ pub mod causal {
         depth: usize,
         queries: &[CausalQuery],
     ) -> Result<(), CausalProofError> {
-        if queries
-            .iter()
-            .any(|query| query.terminal_depth as usize == depth)
-        {
-            if queries
-                .iter()
-                .any(|query| query.terminal_depth as usize != depth)
-            {
-                return Err(CausalProofError::TerminalConflict);
-            }
+        let QueryWalk::Split(left, right) = classify_queries(depth, queries)? else {
             return Ok(());
-        }
-        if depth >= CAUSAL_DEPTH {
-            return Err(CausalProofError::TerminalConflict);
-        }
-        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-        let (left, right) = queries.split_at(cut);
+        };
         if !left.is_empty() {
             validate_multiproof_terminals(depth.saturating_add(1), left)?;
         }
@@ -1697,31 +1745,13 @@ pub mod causal {
         cursor: &mut MultiproofWitnessCursor<'_>,
         empty: &EmptyTable,
     ) -> Result<(Hash, u64), CausalProofError> {
-        if queries
-            .iter()
-            .any(|query| query.terminal_depth as usize == depth)
-        {
-            if queries
-                .iter()
-                .any(|query| query.terminal_depth as usize != depth)
-            {
-                return Err(CausalProofError::TerminalConflict);
+        let (left_queries, right_queries) = match classify_queries(depth, queries)? {
+            QueryWalk::Terminal => {
+                cursor.end_segment()?;
+                return Ok(terminal_multiproof_value(queries, depth, empty));
             }
-            cursor.end_segment()?;
-            if depth == CAUSAL_DEPTH {
-                return match queries[0].kind {
-                    CausalQueryKind::Inclusion => Ok((causal_leaf(queries[0].key), 1)),
-                    CausalQueryKind::NonInclusion => Ok((empty[depth], 0)),
-                };
-            }
-            return Ok((empty[depth], 0));
-        }
-        if depth >= CAUSAL_DEPTH {
-            return Err(CausalProofError::TerminalConflict);
-        }
-
-        let cut = queries.partition_point(|query| causal_bit(&query.key, depth) == 0);
-        let (left_queries, right_queries) = queries.split_at(cut);
+            QueryWalk::Split(left, right) => (left, right),
+        };
 
         if left_queries.is_empty() || right_queries.is_empty() {
             let step = cursor.take(depth.saturating_add(1), segment_remaining, empty)?;
@@ -1737,25 +1767,12 @@ pub mod causal {
                 cursor,
                 empty,
             )?;
-            let (left_hash, left_count, right_hash, right_count) = if left_queries.is_empty() {
-                (step.hash, step.count, child_hash, child_count)
+            let (left, right) = if left_queries.is_empty() {
+                ((step.hash, step.count), (child_hash, child_count))
             } else {
-                (child_hash, child_count, step.hash, step.count)
+                ((child_hash, child_count), (step.hash, step.count))
             };
-            let count = left_count
-                .checked_add(right_count)
-                .ok_or(CausalProofError::CountOverflow)?;
-            let hash = causal_node(
-                depth_u16(depth),
-                left_hash,
-                left_count,
-                right_hash,
-                right_count,
-            );
-            if count == 0 && hash == empty[depth] {
-                return Err(CausalProofError::NonMinimalTerminal);
-            }
-            return Ok((hash, count));
+            return combine_multiproof_node(depth, left, right, empty);
         }
 
         // A branch ends the parent segment; each child starts a new one.
@@ -1776,20 +1793,12 @@ pub mod causal {
             cursor,
             empty,
         )?;
-        let count = left_count
-            .checked_add(right_count)
-            .ok_or(CausalProofError::CountOverflow)?;
-        let hash = causal_node(
-            depth_u16(depth),
-            left_hash,
-            left_count,
-            right_hash,
-            right_count,
-        );
-        if count == 0 && hash == empty[depth] {
-            return Err(CausalProofError::NonMinimalTerminal);
-        }
-        Ok((hash, count))
+        combine_multiproof_node(
+            depth,
+            (left_hash, left_count),
+            (right_hash, right_count),
+            empty,
+        )
     }
 
     /// Reference batch verifier retained for differential tests. It is not on
@@ -1944,10 +1953,7 @@ pub mod causal {
             out.extend_from_slice(&query_count.to_be_bytes());
             for query in &self.queries {
                 out.extend_from_slice(&query.key);
-                out.push(match query.kind {
-                    CausalQueryKind::Inclusion => 0x00,
-                    CausalQueryKind::NonInclusion => 0x01,
-                });
+                out.push(query.kind.to_byte());
                 out.extend_from_slice(&query.terminal_depth.to_be_bytes());
             }
             let witness_count = u32::try_from(self.witnesses.len()).unwrap_or(u32::MAX);
@@ -3131,6 +3137,39 @@ pub mod causal {
             expand_multiproof_witnesses(&proof.witnesses, &slots).expect("expand")
         }
 
+        /// Cross-checks the planned witness stream against a single-key path
+        /// and confirms the proof verifies.
+        fn assert_plan_matches_path(
+            proof: &CausalMultiproof,
+            path: &[CausalProofStep],
+            set: &CausalSet,
+        ) {
+            let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
+            assert_eq!(plan_and_expand(proof), reversed);
+            assert!(verify_causal_multiproof(proof, set.root(), set.count()).unwrap());
+        }
+
+        /// Asserts verification fails with exactly `expected`.
+        fn assert_multiproof_error(
+            proof: &CausalMultiproof,
+            set: &CausalSet,
+            expected: CausalProofError,
+        ) {
+            assert_eq!(
+                verify_causal_multiproof(proof, set.root(), set.count()),
+                Err(expected)
+            );
+        }
+
+        /// A non-inclusion claim at `terminal_depth`.
+        fn absent_query(key: Hash, terminal_depth: u16) -> CausalQuery {
+            CausalQuery {
+                key,
+                kind: CausalQueryKind::NonInclusion,
+                terminal_depth,
+            }
+        }
+
         #[test]
         fn multiproof_single_query_matches_single_key_path() {
             let members = [bit_key(7), bit_key(8), bit_key(255)];
@@ -3141,9 +3180,7 @@ pub mod causal {
                 assert_eq!(proof.queries.len(), 1);
                 assert_eq!(proof.queries[0].kind, CausalQueryKind::Inclusion);
                 let (path, _, _) = set.inclusion_proof(&key).unwrap();
-                let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
-                assert_eq!(plan_and_expand(&proof), reversed);
-                assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+                assert_plan_matches_path(&proof, &path, &set);
             }
 
             let absent = bit_key(47);
@@ -3151,9 +3188,7 @@ pub mod causal {
             assert_eq!(proof.queries[0].kind, CausalQueryKind::NonInclusion);
             let (path, depth, _, _) = set.non_inclusion_proof(&absent).unwrap();
             assert_eq!(depth, proof.queries[0].terminal_depth as usize);
-            let reversed: Vec<CausalProofStep> = path.iter().rev().copied().collect();
-            assert_eq!(plan_and_expand(&proof), reversed);
-            assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
+            assert_plan_matches_path(&proof, &path, &set);
         }
 
         #[test]
@@ -3295,10 +3330,7 @@ pub mod causal {
 
             let mut proof = set.multiproof(&[bit_key(7)]).unwrap();
             proof.queries[0].terminal_depth = 100;
-            assert!(matches!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                Err(CausalProofError::InvalidDepth(100))
-            ));
+            assert_multiproof_error(&proof, &set, CausalProofError::InvalidDepth(100));
         }
 
         #[test]
@@ -3306,25 +3338,11 @@ pub mod causal {
             let left = [0u8; 32];
             let right = bit_key(0);
             let proof = CausalMultiproof {
-                queries: alloc::vec![
-                    CausalQuery {
-                        key: left,
-                        kind: CausalQueryKind::NonInclusion,
-                        terminal_depth: 1,
-                    },
-                    CausalQuery {
-                        key: right,
-                        kind: CausalQueryKind::NonInclusion,
-                        terminal_depth: 1,
-                    },
-                ],
+                queries: alloc::vec![absent_query(left, 1), absent_query(right, 1)],
                 witnesses: Vec::new(),
             };
             let set = CausalSet::empty();
-            assert!(matches!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                Err(CausalProofError::NonMinimalTerminal)
-            ));
+            assert_multiproof_error(&proof, &set, CausalProofError::NonMinimalTerminal);
         }
 
         #[test]
@@ -3332,25 +3350,11 @@ pub mod causal {
             let shared = [0u8; 32];
             let deeper = bit_key(1);
             let proof = CausalMultiproof {
-                queries: alloc::vec![
-                    CausalQuery {
-                        key: shared,
-                        kind: CausalQueryKind::NonInclusion,
-                        terminal_depth: 1,
-                    },
-                    CausalQuery {
-                        key: deeper,
-                        kind: CausalQueryKind::NonInclusion,
-                        terminal_depth: 2,
-                    },
-                ],
+                queries: alloc::vec![absent_query(shared, 1), absent_query(deeper, 2)],
                 witnesses: Vec::new(),
             };
             let set = CausalSet::empty();
-            assert!(matches!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                Err(CausalProofError::TerminalConflict)
-            ));
+            assert_multiproof_error(&proof, &set, CausalProofError::TerminalConflict);
         }
 
         #[test]
@@ -3377,10 +3381,7 @@ pub mod causal {
                     length: 2,
                 }],
             };
-            assert!(matches!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                Err(CausalProofError::RunCrossesSegment)
-            ));
+            assert_multiproof_error(&proof, &set, CausalProofError::RunCrossesSegment);
         }
 
         #[test]
@@ -3476,10 +3477,7 @@ pub mod causal {
                     },
                 ],
             };
-            assert!(matches!(
-                verify_causal_multiproof(&proof, set.root(), set.count()),
-                Err(CausalProofError::CountOverflow)
-            ));
+            assert_multiproof_error(&proof, &set, CausalProofError::CountOverflow);
         }
 
         #[test]
@@ -3536,7 +3534,7 @@ pub mod causal {
             let mut queries = [bit_key(1), bit_key(2), bit_key(3)];
             queries.sort_unstable();
             let proof = set.multiproof(&queries).unwrap();
-            assert!(proof.witnesses.is_empty());
+            assert_eq!(proof.witnesses.len(), 0);
             assert!(proof.queries.iter().all(|query| query.terminal_depth == 0));
             assert!(verify_causal_multiproof(&proof, set.root(), set.count()).unwrap());
         }
@@ -4038,7 +4036,7 @@ pub mod patricia {
                 return Err(MultiproofError::TooManyQueries);
             }
             let mut sorted = queries.to_vec();
-            sorted.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+            sorted.sort_unstable_by_key(|a| a.key);
             if sorted.windows(2).any(|pair| pair[0].key == pair[1].key) {
                 return Err(MultiproofError::DuplicateQuery);
             }
@@ -4141,12 +4139,8 @@ pub mod patricia {
                 right,
                 ..
             } => {
-                let depth_usize = usize::from(*depth);
-                let low = queries.partition_point(|query| query.key < *prefix);
-                let high = low.saturating_add(
-                    queries[low..]
-                        .partition_point(|query| prefix_eq(&query.key, prefix, depth_usize)),
-                );
+                let (depth_usize, low, high) =
+                    branch_query_window(queries, *depth, prefix, |query| &query.key);
 
                 for query in &mut queries[..low] {
                     if infer_claims {
@@ -4639,12 +4633,8 @@ pub mod patricia {
                 right,
                 ..
             } => {
-                let depth_usize = usize::from(*depth);
-                let low = queries.partition_point(|query| query.key < *prefix);
-                let high = low.saturating_add(
-                    queries[low..]
-                        .partition_point(|query| prefix_eq(&query.key, prefix, depth_usize)),
-                );
+                let (depth_usize, low, high) =
+                    branch_query_window(queries, *depth, prefix, |query| &query.key);
                 if low == high {
                     return Err(MultiproofError::NonMinimal);
                 }
@@ -4837,10 +4827,7 @@ pub mod patricia {
             out.extend_from_slice(&query_count_u16.to_be_bytes());
             for query in &self.queries {
                 out.extend_from_slice(&query.key);
-                out.push(match query.kind {
-                    CausalQueryKind::Inclusion => 0x00,
-                    CausalQueryKind::NonInclusion => 0x01,
-                });
+                out.push(query.kind.to_byte());
             }
             let node_count_u32 =
                 u32::try_from(node_count).map_err(|_| MultiproofError::TooLarge)?;
@@ -5302,12 +5289,50 @@ pub mod patricia {
         rem == 0 || ((a[bytes] ^ b[bytes]) & !(0xFF_u8 >> rem)) == 0
     }
 
+    /// Range of queries whose keys start with the `depth`-bit `prefix`.
+    fn prefix_query_range<T, F>(
+        queries: &[T],
+        prefix: &Hash,
+        depth: usize,
+        key: F,
+    ) -> (usize, usize)
+    where
+        F: Fn(&T) -> &Hash,
+    {
+        let low = queries.partition_point(|query| key(query) < prefix);
+        let high = low.saturating_add(
+            queries[low..].partition_point(|query| prefix_eq(key(query), prefix, depth)),
+        );
+        (low, high)
+    }
+
+    /// Decodes a branch depth and returns the matching query window.
+    fn branch_query_window<T, F>(
+        queries: &[T],
+        depth: u8,
+        prefix: &Hash,
+        key: F,
+    ) -> (usize, usize, usize)
+    where
+        F: Fn(&T) -> &Hash,
+    {
+        let depth = usize::from(depth);
+        let (low, high) = prefix_query_range(queries, prefix, depth, key);
+        (depth, low, high)
+    }
+
     /// Returns the first bit where `a` and `b` differ, or `CAUSAL_DEPTH`.
     ///
     /// Word-at-a-time: four `u64` XORs plus `leading_zeros`, not 256 bit
     /// tests.
     fn first_differing_bit(a: &Hash, b: &Hash) -> usize {
-        for (index, (a_word, b_word)) in a.chunks_exact(8).zip(b.chunks_exact(8)).enumerate() {
+        for (index, (a_word, b_word)) in a
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(b.as_chunks::<8>().0)
+            .enumerate()
+        {
             let a_word = u64::from_be_bytes([
                 a_word[0], a_word[1], a_word[2], a_word[3], a_word[4], a_word[5], a_word[6],
                 a_word[7],
@@ -5748,27 +5773,8 @@ pub mod patricia {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::merkle::merkle_keys::keys;
         use alloc::{vec, vec::Vec};
-
-        fn xorshift(state: &mut u64) -> u64 {
-            *state ^= *state << 13;
-            *state ^= *state >> 7;
-            *state ^= *state << 17;
-            *state
-        }
-
-        fn keys(seed: u64, count: usize) -> Vec<Hash> {
-            let mut state = if seed == 0 { 1 } else { seed };
-            (0..count)
-                .map(|_| {
-                    let mut key = [0_u8; 32];
-                    for chunk in key.chunks_exact_mut(8) {
-                        chunk.copy_from_slice(&xorshift(&mut state).to_be_bytes());
-                    }
-                    key
-                })
-                .collect()
-        }
 
         fn build(keys: &[Hash]) -> PatriciaCausalSet {
             let mut set = PatriciaCausalSet::empty();
@@ -5778,6 +5784,23 @@ pub mod patricia {
 
         fn root_ptr(set: &PatriciaCausalSet) -> &NodePtr {
             set.root.as_ref().expect("expected a non-empty set")
+        }
+
+        /// Asserts either union order returns the superset's root pointer.
+        fn assert_union_is_superset(subset: &PatriciaCausalSet, superset: &PatriciaCausalSet) {
+            let merged = subset.union(superset);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(superset)));
+            let merged = superset.union(subset);
+            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(superset)));
+        }
+
+        /// Appends a `depth` prefix followed by two leaf nodes.
+        fn push_leaf_pair(bytes: &mut Vec<u8>, depth: u16, left: &Hash, right: &Hash) {
+            bytes.extend_from_slice(&depth.to_be_bytes());
+            for key in [left, right] {
+                bytes.push(MP_TAG_LEAF);
+                bytes.extend_from_slice(key);
+            }
         }
 
         fn sorted(keys: &[Hash]) -> Vec<Hash> {
@@ -5927,10 +5950,7 @@ pub mod patricia {
             // Shared-ancestor case.
             let base = build(&base_keys);
             let superset = base.insert(extra);
-            let merged = base.union(&superset);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
-            let merged = superset.union(&base);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            assert_union_is_superset(&base, &superset);
 
             // Independently built case: hash/count must short-circuit even
             // though the two roots share no pointers.
@@ -5938,10 +5958,7 @@ pub mod patricia {
             let mut superset_keys = base_keys;
             superset_keys.push(extra);
             let superset = build(&superset_keys);
-            let merged = subset.union(&superset);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
-            let merged = superset.union(&subset);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            assert_union_is_superset(&subset, &superset);
         }
 
         #[test]
@@ -5961,10 +5978,8 @@ pub mod patricia {
             all_keys.push(extra);
             let superset = build(&all_keys);
 
-            let merged = subset.union(&superset);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
+            assert_union_is_superset(&subset, &superset);
             let merged = superset.union(&subset);
-            assert!(Arc::ptr_eq(root_ptr(&merged), root_ptr(&superset)));
             assert_eq!((merged.root(), merged.count()), oracle_root(all_keys));
         }
 
@@ -6538,11 +6553,7 @@ pub mod patricia {
             bytes.push(0x00);
             bytes.extend_from_slice(&3_u32.to_be_bytes());
             bytes.push(MP_TAG_INTERNAL);
-            bytes.extend_from_slice(&8_u16.to_be_bytes());
-            bytes.push(MP_TAG_LEAF);
-            bytes.extend_from_slice(&left);
-            bytes.push(MP_TAG_LEAF);
-            bytes.extend_from_slice(&right);
+            push_leaf_pair(&mut bytes, 8, &left, &right);
             assert_eq!(
                 PatriciaMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::PrefixMismatch
@@ -6561,11 +6572,7 @@ pub mod patricia {
             bytes.push(0x00);
             bytes.extend_from_slice(&3_u32.to_be_bytes());
             bytes.push(MP_TAG_INTERNAL);
-            bytes.extend_from_slice(&0_u16.to_be_bytes());
-            bytes.push(MP_TAG_LEAF);
-            bytes.extend_from_slice(&left);
-            bytes.push(MP_TAG_LEAF);
-            bytes.extend_from_slice(&right);
+            push_leaf_pair(&mut bytes, 0, &left, &right);
             assert_eq!(
                 PatriciaMultiproof::decode(&bytes).unwrap_err(),
                 MultiproofError::TooLarge

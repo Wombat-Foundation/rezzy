@@ -52,7 +52,7 @@ pub(crate) fn expand_lanes<const LANES: usize>(
     for chunk in out.chunks_mut(128) {
         let n = chunk.len().wrapping_mul(2);
         reader.fill(&mut scratch[..n]);
-        for (lane, pair) in chunk.iter_mut().zip(scratch[..n].chunks_exact(2)) {
+        for (lane, pair) in chunk.iter_mut().zip(scratch[..n].as_chunks::<2>().0) {
             *lane = u16::from_le_bytes([pair[0], pair[1]]);
         }
     }
@@ -130,9 +130,9 @@ pub(crate) fn seed_field_lattice<const LANES: usize>(
 /// (only reachable for a `LANES` that is not a multiple of 8) are handled scalar-wise.
 #[inline]
 pub(crate) fn add_lattice<const LANES: usize>(dst: &mut [u16; LANES], src: &[u16; LANES]) {
-    let mut dst_chunks = dst.chunks_exact_mut(8);
-    let mut src_chunks = src.chunks_exact(8);
-    for (a, b) in (&mut dst_chunks).zip(&mut src_chunks) {
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    for (a, b) in dst_chunks.iter_mut().zip(src_chunks) {
         a[0] = a[0].wrapping_add(b[0]);
         a[1] = a[1].wrapping_add(b[1]);
         a[2] = a[2].wrapping_add(b[2]);
@@ -142,11 +142,7 @@ pub(crate) fn add_lattice<const LANES: usize>(dst: &mut [u16; LANES], src: &[u16
         a[6] = a[6].wrapping_add(b[6]);
         a[7] = a[7].wrapping_add(b[7]);
     }
-    for (a, b) in dst_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(src_chunks.remainder())
-    {
+    for (a, b) in dst_tail.iter_mut().zip(src_tail) {
         *a = a.wrapping_add(*b);
     }
 }
@@ -156,9 +152,9 @@ pub(crate) fn add_lattice<const LANES: usize>(dst: &mut [u16; LANES], src: &[u16
 /// Processed in 8-lane chunks to assist SIMD auto-vectorization; see [`add_lattice`].
 #[inline]
 pub(crate) fn sub_lattice<const LANES: usize>(dst: &mut [u16; LANES], src: &[u16; LANES]) {
-    let mut dst_chunks = dst.chunks_exact_mut(8);
-    let mut src_chunks = src.chunks_exact(8);
-    for (a, b) in (&mut dst_chunks).zip(&mut src_chunks) {
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (src_chunks, src_tail) = src.as_chunks::<8>();
+    for (a, b) in dst_chunks.iter_mut().zip(src_chunks) {
         a[0] = a[0].wrapping_sub(b[0]);
         a[1] = a[1].wrapping_sub(b[1]);
         a[2] = a[2].wrapping_sub(b[2]);
@@ -168,11 +164,7 @@ pub(crate) fn sub_lattice<const LANES: usize>(dst: &mut [u16; LANES], src: &[u16
         a[6] = a[6].wrapping_sub(b[6]);
         a[7] = a[7].wrapping_sub(b[7]);
     }
-    for (a, b) in dst_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(src_chunks.remainder())
-    {
+    for (a, b) in dst_tail.iter_mut().zip(src_tail) {
         *a = a.wrapping_sub(*b);
     }
 }
@@ -185,7 +177,7 @@ pub(crate) fn lattice_digest<const LANES: usize>(lattice: &[u16; LANES]) -> [u8;
     let mut scratch = [0u8; 256];
     for chunk in lattice.chunks(128) {
         let n = chunk.len().wrapping_mul(2);
-        for (pair, lane) in scratch[..n].chunks_exact_mut(2).zip(chunk) {
+        for (pair, lane) in scratch[..n].as_chunks_mut::<2>().0.iter_mut().zip(chunk) {
             pair.copy_from_slice(&lane.to_le_bytes());
         }
         hasher.update(&scratch[..n]);

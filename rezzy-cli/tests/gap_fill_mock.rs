@@ -496,7 +496,7 @@ fn get_remote_dag_known_file_stops_crawling_at_held_events() {
 #[test]
 fn every_request_is_signed() {
     let (mock, _fx, _out) = run("signed", Backfill::Blank, EventShape::Pdus);
-    assert!(!mock.requests().is_empty());
+    assert_ne!(mock.requests(), [] as [std::string::String; 0]);
     assert!(
         mock.requests().iter().all(|r| !r.ends_with("UNSIGNED")),
         "{:?}",

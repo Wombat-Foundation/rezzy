@@ -364,7 +364,7 @@ const fn format_name(format: OutputFormat) -> &'static str {
 pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     validate_timeline_args(args)?;
     let input_val = load_or_fetch_input_value(args)?;
-    let (raw_events, heads) = parse_and_extract_heads(input_val, args.debug)?;
+    let (raw_events, mut heads) = parse_and_extract_heads(input_val, args.debug)?;
 
     // --check mode: validate input only, suppress state output
     if args.check {
@@ -488,9 +488,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         }
     }
 
-    let mut heads = if args.at.is_some() || !heads.is_empty() {
-        heads
-    } else {
+    if args.at.is_none() && heads.is_empty() {
         // Borrow while scanning: cloning every id and every referenced id into
         // two string sets is measurable on a backfilled room.
         let mut referenced: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -518,8 +516,8 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
                 auto_heads
             );
         }
-        auto_heads
-    };
+        heads = auto_heads;
+    }
 
     if let Some(target) = args.at.as_deref() {
         let Some(target_event) = events_map.get(target) else {

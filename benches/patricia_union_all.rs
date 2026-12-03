@@ -10,23 +10,12 @@ use std::time::Instant;
 
 use rezzy::merkle::patricia::PatriciaCausalSet;
 
-type Key = [u8; 32];
+extern crate alloc;
 
-fn keys(count: usize, seed: u64) -> Vec<Key> {
-    let mut state = if seed == 0 { 1 } else { seed };
-    (0..count)
-        .map(|_| {
-            let mut key = [0_u8; 32];
-            for chunk in key.as_chunks_mut::<8>().0 {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                chunk.copy_from_slice(&state.to_be_bytes());
-            }
-            key
-        })
-        .collect()
-}
+#[path = "../support/merkle_keys.rs"]
+mod merkle;
+
+use merkle::keys;
 
 fn timed_union(sets: &[PatriciaCausalSet], multiway: bool) -> (std::time::Duration, u64) {
     let start = Instant::now();
@@ -45,7 +34,7 @@ fn timed_union(sets: &[PatriciaCausalSet], multiway: bool) -> (std::time::Durati
 
 fn measure(n: usize, seed: u64) {
     let max_parents = 8;
-    let generated = keys(n.saturating_add(max_parents), seed);
+    let generated = keys(seed, n.saturating_add(max_parents));
     let base = PatriciaCausalSet::from_keys(generated[..n].iter().copied());
 
     for parent_count in [2, 4, 8] {
@@ -74,7 +63,7 @@ fn measure(n: usize, seed: u64) {
 }
 
 fn measure_disjoint(n: usize, parent_count: usize, seed: u64) {
-    let generated = keys(n, seed);
+    let generated = keys(seed, n);
     let parents: Vec<_> = generated
         .chunks(n.div_ceil(parent_count))
         .map(|chunk| PatriciaCausalSet::from_keys(chunk.iter().copied()))

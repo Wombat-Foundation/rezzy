@@ -78,7 +78,7 @@ impl ResidentKernel {
         out[1..17].copy_from_slice(&self.accumulator.digest().to_be_bytes());
         out[17..25].copy_from_slice(&self.accumulator.known_event_count().to_be_bytes());
         let coordinates = self.strata.iter().flatten();
-        for (chunk, coordinate) in out[25..].chunks_exact_mut(8).zip(coordinates) {
+        for (chunk, coordinate) in out[25..].as_chunks_mut::<8>().0.iter_mut().zip(coordinates) {
             chunk.copy_from_slice(&coordinate.to_le_bytes());
         }
         out
@@ -108,11 +108,8 @@ impl ResidentKernel {
         };
         let mut strata = [[0; STRATUM_CAPACITY]; STRATA_COUNT];
         let coordinates = strata.iter_mut().flatten();
-        for (coordinate, chunk) in coordinates.zip(bytes[25..].chunks_exact(8)) {
-            let chunk = chunk
-                .try_into()
-                .map_err(|_| AlgebraicError::InvalidSketchLength)?;
-            *coordinate = u64::from_le_bytes(chunk);
+        for (coordinate, chunk) in coordinates.zip(bytes[25..].as_chunks::<8>().0) {
+            *coordinate = u64::from_le_bytes(*chunk);
         }
         let kernel = Self::from_parts(RoomAccumulator::from_parts(digest, count), strata);
         if count == 0 && kernel != Self::new() {
@@ -197,7 +194,7 @@ pub fn encode_strata(strata: &[[u64; STRATUM_CAPACITY]; STRATA_COUNT]) -> Vec<St
         .iter()
         .map(|stratum| {
             let mut bytes = [0_u8; STRATUM_WIRE_BYTES];
-            for (chunk, coordinate) in bytes.chunks_exact_mut(8).zip(stratum) {
+            for (chunk, coordinate) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(stratum) {
                 chunk.copy_from_slice(&coordinate.to_le_bytes());
             }
             let mut out = [0_u8; STRATUM_WIRE_CHARS];
@@ -237,9 +234,8 @@ pub fn decode_strata<S: AsRef<str>>(
         if length != STRATUM_WIRE_BYTES {
             return Err(AlgebraicError::InvalidSketchLength);
         }
-        for (coordinate, chunk) in stratum.iter_mut().zip(bytes.chunks_exact(8)) {
-            *coordinate =
-                u64::from_le_bytes(chunk.try_into().expect("chunks_exact(8) yields 8 bytes"));
+        for (coordinate, chunk) in stratum.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *coordinate = u64::from_le_bytes(*chunk);
         }
     }
     Ok(strata)

@@ -1745,7 +1745,7 @@ mod tests {
         else {
             panic!("differing state should select GF(2^256) bucket sketches");
         };
-        assert!(!requests.is_empty());
+        assert_ne!(requests.len(), 0);
     }
 
     #[test]
@@ -2626,7 +2626,7 @@ mod tests {
             requests.iter().all(|request| !request.overflow),
             "phase-1 failure must split, not retry the overflow: {requests:?}"
         );
-        assert!(exchange.ladder_failed().is_empty());
+        assert_eq!(exchange.ladder_failed(), []);
     }
 
     #[test]
@@ -2656,7 +2656,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(action, ClientAction::BucketSketches { .. }));
-        assert!(exchange.ladder_failed().is_empty());
+        assert_eq!(exchange.ladder_failed(), []);
     }
 
     #[test]
@@ -2842,7 +2842,7 @@ mod tests {
             failed_buckets: vec![],
         };
         exchange.check_split_consistency(&first_requests, &first_summaries, &mut batch);
-        assert!(exchange.ladder_failed().is_empty());
+        assert_eq!(exchange.ladder_failed(), []);
         assert_eq!(exchange.parents.len(), 1);
 
         // The first depth-2 node was split again. Its stale summary is
@@ -3024,7 +3024,7 @@ mod tests {
             summary(2, 0x8),
         );
         assert_eq!(exchange.ladder_failed(), &[(0, 0)]);
-        assert!(exchange.classified().is_empty());
+        assert_eq!(exchange.classified(), []);
         assert_eq!(
             action,
             ClientAction::ResolveRoots {

@@ -536,7 +536,9 @@ pub fn decode_bucket_sketches(
         let bytes = payload.take(request.capacity, 8)?;
 
         let coordinates = bytes
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|coordinate| {
                 let mut value = [0; 8];
                 value.copy_from_slice(coordinate);
@@ -1081,10 +1083,10 @@ mod tests {
         let requests = [BucketRequest::new(1, 0, 4), BucketRequest::new(2, 2, 4)];
         let failed = BucketDecodeBatch::all_failed(&requests);
         assert_eq!(failed.failed_buckets, [(1, 0), (2, 2)]);
-        assert!(failed.successful_buckets.is_empty());
+        assert_eq!(failed.successful_buckets.len(), 0);
         let (a, b) = (0x1000_0000_0000_0000_u64, 0x8000_0000_0000_0001_u64);
         let batch = BucketDecodeBatch::from_roots(&requests, &[a, b]);
-        assert!(batch.failed_buckets.is_empty());
+        assert_eq!(batch.failed_buckets, [] as [(u8, u64); 0]);
         assert_eq!(batch.successful_buckets[0].roots, [a]);
         assert_eq!(batch.successful_buckets[1].roots, [b]);
         assert_eq!(batch.successful_buckets[1].prefix, 2);
@@ -1394,7 +1396,7 @@ mod tests {
         let requests = [BucketRequest::new(1, 0, 8), BucketRequest::new(1, 1, 4)];
         let batch =
             decode_gf256_bucket_sketches(&encoded, &requests, 100_000_000, &decoder).unwrap();
-        assert!(batch.failed_buckets.is_empty());
+        assert_eq!(batch.failed_buckets, [] as [(u8, u64); 0]);
         assert_eq!(batch.successful_buckets.len(), 2);
         assert_eq!(batch.successful_buckets[0].digests, left);
         assert_eq!(batch.successful_buckets[1].digests, right);
@@ -1431,7 +1433,7 @@ mod tests {
             decode_gf256_bucket_sketches(&encoded, &[BucketRequest::new(0, 0, 4)], 0, &decoder)
                 .unwrap();
         assert_eq!(batch.successful_buckets.len(), 1);
-        assert!(batch.successful_buckets[0].digests.is_empty());
+        assert_eq!(batch.successful_buckets[0].digests, [] as [[u8; 32]; 0]);
     }
 
     #[test]
@@ -1440,9 +1442,9 @@ mod tests {
         let encoded = Gf256Sketch::new(4).unwrap().to_bytes();
         let batch =
             decode_gf256_with_summary(&encoded, NodeSummary::default(), 0, &decoder).unwrap();
-        assert!(batch.failed_buckets.is_empty());
+        assert_eq!(batch.failed_buckets, [] as [(u8, u64); 0]);
         assert_eq!(batch.successful_buckets.len(), 1);
-        assert!(batch.successful_buckets[0].digests.is_empty());
+        assert_eq!(batch.successful_buckets[0].digests, [] as [[u8; 32]; 0]);
     }
 
     #[test]
@@ -1464,8 +1466,8 @@ mod tests {
 
         let (verified_batch, verified) =
             crate::verify_gf256_batch(batch, &request, &summaries, &summaries, |_| false).unwrap();
-        assert!(verified.is_empty());
-        assert!(verified_batch.successful_buckets.is_empty());
+        assert_eq!(verified.len(), 0);
+        assert_eq!(verified_batch.successful_buckets.len(), 0);
         assert_eq!(verified_batch.failed_buckets, vec![(0, 0)]);
     }
 
@@ -1479,7 +1481,7 @@ mod tests {
         let (encoded, _) = gf256_payload(4, &[1]);
 
         let batch = decode_gf256_with_summary(&encoded, summary, 0, &decoder).unwrap();
-        assert!(batch.failed_buckets.is_empty());
+        assert_eq!(batch.failed_buckets, [] as [(u8, u64); 0]);
         assert_eq!(batch.successful_buckets.len(), 1);
         assert_eq!(batch.successful_buckets[0].digests.len(), 1);
     }

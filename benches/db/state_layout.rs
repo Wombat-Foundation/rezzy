@@ -187,6 +187,17 @@ fn make_fixture(n: usize, seed: u64) -> Fixture {
     Fixture { entries }
 }
 
+/// Indices of every fixture entry belonging to `domain`.
+fn domain_members(fixture: &Fixture, domain: &str) -> Vec<usize> {
+    fixture
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.domain == domain)
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
 fn make_mutations(fixture: &Fixture, shape: Shape, count: usize, seed: u64) -> Vec<Mutation> {
     let mut rng = Xorshift128::new(seed);
     let mut out = Vec::with_capacity(count);
@@ -206,13 +217,7 @@ fn make_mutations(fixture: &Fixture, shape: Shape, count: usize, seed: u64) -> V
         }
         Shape::Clustered => {
             let domain = "matrix.org";
-            let members: Vec<usize> = fixture
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.domain == domain)
-                .map(|(idx, _)| idx)
-                .collect();
+            let members = domain_members(fixture, domain);
             assert!(!members.is_empty(), "fixture must contain {domain} members");
             for step in 0..count {
                 let idx = members[(rng.next_u64() as usize) % members.len()];
@@ -226,13 +231,7 @@ fn make_mutations(fixture: &Fixture, shape: Shape, count: usize, seed: u64) -> V
         }
         Shape::Adjacent => {
             let domain = "matrix.org";
-            let mut members: Vec<usize> = fixture
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| entry.domain == domain)
-                .map(|(idx, _)| idx)
-                .collect();
+            let mut members = domain_members(fixture, domain);
             members.sort_by(|left, right| {
                 fixture.entries[*left]
                     .localpart
@@ -868,6 +867,140 @@ fn mutation_key(order: Order, mutation: &Mutation) -> BKey {
     }
 }
 
+/// Applies `mutations` to a cloned B+tree, optionally committing after each
+/// insert, and returns the store plus how long the loop took.
+fn run_btree(
+    store_base: &PageStore,
+    tree_base: &BTree,
+    mutations: &[Mutation],
+    order: Order,
+    commit_each: bool,
+) -> (PageStore, BTree, std::time::Duration) {
+    let mut store = store_base.clone();
+    store.reset_write_counter();
+    let mut tree = tree_base.clone();
+    let start = Instant::now();
+    for mutation in mutations {
+        tree.insert(
+            &mut store,
+            mutation_key(order, mutation),
+            mutation.value.clone(),
+        );
+        if commit_each {
+            tree.commit(&mut store);
+        }
+    }
+    if !commit_each {
+        tree.commit(&mut store);
+    }
+    (store, tree, start.elapsed())
+}
+
+/// Applies `mutations` to a cloned domain-first B+tree plus bounded overlay.
+fn run_overlay(
+    store_base: &PageStore,
+    tree_base: &BTree,
+    mutations: &[Mutation],
+) -> (PageStore, Overlay, std::time::Duration) {
+    let mut store = store_base.clone();
+    store.reset_write_counter();
+    let mut overlay = Overlay::new(tree_base.clone(), OVERLAY_THRESHOLD);
+    let start = Instant::now();
+    for mutation in mutations {
+        overlay.insert(
+            &mut store,
+            mutation_key(Order::DomainFirst, mutation),
+            mutation.value.clone(),
+        );
+    }
+    (store, overlay, start.elapsed())
+}
+
+/// Applies `mutations` to a cloned HAMT overlay in `mode` (default when
+/// `None`).
+fn run_hamt_overlay(
+    hamt_base: &Arc<HamtNode<Key, Value>>,
+    mutations: &[Mutation],
+    mode: Option<OverlayMode>,
+) -> (HamtOverlay, std::time::Duration) {
+    let mut overlay = match mode {
+        Some(mode) => HamtOverlay::with_mode(Arc::clone(hamt_base), OVERLAY_THRESHOLD, mode),
+        None => HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD),
+    };
+    let start = Instant::now();
+    for mutation in mutations {
+        overlay.insert(mutation.canonical.clone(), mutation.value.clone());
+    }
+    (overlay, start.elapsed())
+}
+
+/// Timed results for the B+tree overlay and the two HAMT overlay modes.
+struct OverlaySuite {
+    store: PageStore,
+    overlay: Overlay,
+    overlay_elapsed: std::time::Duration,
+    overlay_bytes: u64,
+    hamt: HamtOverlay,
+    hamt_elapsed: std::time::Duration,
+    hamt_self: HamtOverlay,
+    hamt_self_elapsed: std::time::Duration,
+}
+
+fn run_overlay_suite(
+    hamt_base: &Arc<HamtNode<Key, Value>>,
+    store_base: &PageStore,
+    tree_base: &BTree,
+    mutations: &[Mutation],
+    snapshot_meta: u64,
+) -> OverlaySuite {
+    let (store, overlay, overlay_elapsed) = run_overlay(store_base, tree_base, mutations);
+    let overlay_bytes = store.bytes_written + overlay.row_bytes + snapshot_meta;
+    let (hamt, hamt_elapsed) = run_hamt_overlay(hamt_base, mutations, None);
+    let (hamt_self, hamt_self_elapsed) =
+        run_hamt_overlay(hamt_base, mutations, Some(OverlayMode::SelfContained));
+    OverlaySuite {
+        store,
+        overlay,
+        overlay_elapsed,
+        overlay_bytes,
+        hamt,
+        hamt_elapsed,
+        hamt_self,
+        hamt_self_elapsed,
+    }
+}
+
+/// One persisted-batch mutation run, returning the bytes it created.
+fn run_persist(hamt_base: &Arc<HamtNode<Key, Value>>, mutations: &[Mutation], merge: bool) -> u64 {
+    let entries = mutations
+        .iter()
+        .map(|mutation| (mutation.canonical.clone(), Some(mutation.value.clone())));
+    let mut resolver = unreachable_resolver();
+    let (root, _displaced, created) = if merge {
+        hamt::persist_mutations_batch(hamt_base, STRUCTURAL_KEY, entries, &mut resolver)
+    } else {
+        hamt::persist_mutations(hamt_base, STRUCTURAL_KEY, entries, &mut resolver)
+    }
+    .expect("HAMT batch");
+    black_box(root);
+    created.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+}
+
+/// One persisted single-mutation run, returning the bytes it created.
+fn run_persist_single(hamt_base: &Arc<HamtNode<Key, Value>>, mutation: &Mutation) -> u64 {
+    let mut resolver = unreachable_resolver();
+    let (root, _displaced, created) = hamt::persist_mutation(
+        hamt_base,
+        STRUCTURAL_KEY,
+        mutation.canonical.clone(),
+        Some(mutation.value.clone()),
+        &mut resolver,
+    )
+    .expect("single mutation");
+    black_box(root);
+    created.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+}
+
 /// Builds a packed tree bottom-up. A real snapshot load bulk-loads pages
 /// instead of paying a split on every insert, so this is both faster and a
 /// fairer page-occupancy baseline than the incremental path.
@@ -970,6 +1103,29 @@ fn hamt_records(root: &Arc<HamtNode<Key, Value>>) -> HashMap<StructuralHash, Vec
         .collect()
 }
 
+/// Boxed loader so the reader type stays nameable.
+type CountingLoader<'a> = Box<dyn FnMut(&StructuralHash) -> Result<Option<Vec<u8>>, ()> + 'a>;
+type CountingReader<'a> = PersistedHamtReader<'a, Key, Value, (), CountingLoader<'a>>;
+
+/// Opens a reader that counts page fetches and bytes via the two cells.
+fn counting_reader<'a>(
+    records: &'a HashMap<StructuralHash, Vec<u8>>,
+    pages: &'a Cell<u64>,
+    bytes: &'a Cell<u64>,
+) -> CountingReader<'a> {
+    PersistedHamtReader::new(
+        STRUCTURAL_KEY,
+        Box::new(move |hash| {
+            pages.set(pages.get() + 1);
+            let record = records.get(hash).cloned();
+            if let Some(record) = &record {
+                bytes.set(bytes.get() + record.len() as u64);
+            }
+            Ok(record)
+        }),
+    )
+}
+
 fn hamt_cold_lookup(
     records: &HashMap<StructuralHash, Vec<u8>>,
     root: &StructuralHash,
@@ -977,15 +1133,7 @@ fn hamt_cold_lookup(
 ) -> (Option<Value>, ReadStats) {
     let pages = Cell::new(0u64);
     let bytes = Cell::new(0u64);
-    let mut reader: PersistedHamtReader<'_, Key, Value, (), _> =
-        PersistedHamtReader::new(STRUCTURAL_KEY, |hash| {
-            pages.set(pages.get() + 1);
-            let record = records.get(hash).cloned();
-            if let Some(record) = &record {
-                bytes.set(bytes.get() + record.len() as u64);
-            }
-            Ok::<_, ()>(record)
-        });
+    let mut reader = counting_reader(records, &pages, &bytes);
     let value = reader.get(*root, key).expect("cold HAMT read");
     (
         value,
@@ -999,15 +1147,7 @@ fn hamt_cold_lookup(
 fn hamt_full_scan(records: &HashMap<StructuralHash, Vec<u8>>, root: &StructuralHash) -> ReadStats {
     let pages = Cell::new(0u64);
     let bytes = Cell::new(0u64);
-    let mut reader: PersistedHamtReader<'_, Key, Value, (), _> =
-        PersistedHamtReader::new(STRUCTURAL_KEY, |hash| {
-            pages.set(pages.get() + 1);
-            let record = records.get(hash).cloned();
-            if let Some(record) = &record {
-                bytes.set(bytes.get() + record.len() as u64);
-            }
-            Ok::<_, ()>(record)
-        });
+    let mut reader = counting_reader(records, &pages, &bytes);
     reader
         .for_each_entry(*root, |_key, _value| {})
         .expect("cold HAMT scan");
@@ -1015,6 +1155,21 @@ fn hamt_full_scan(records: &HashMap<StructuralHash, Vec<u8>>, root: &StructuralH
         pages: pages.get(),
         bytes: bytes.get(),
     }
+}
+
+fn report_persist(
+    label: &str,
+    elapsed: std::time::Duration,
+    bytes: u64,
+    delta: usize,
+    reps: usize,
+) {
+    let ops = reps * delta;
+    println!(
+        "    {label:<10} delta={delta:<3} {:>10.1} ns/op {:>8.1} B/op",
+        elapsed.as_nanos() as f64 / ops as f64,
+        bytes as f64 / ops as f64,
+    );
 }
 
 fn report_write(label: &str, bytes: u64, rows: usize, elapsed_ns: u128) {
@@ -1067,67 +1222,40 @@ fn bench_stream(
     let hamt_elapsed = hamt_start.elapsed();
 
     // --- plain CoW B+tree: commit after every event ---
-    let mut store_nat = store_nat_base.clone();
-    store_nat.reset_write_counter();
-    let mut tree_nat = tree_nat_base.clone();
-    let nat_start = Instant::now();
-    for mutation in &mutations {
-        tree_nat.insert(
-            &mut store_nat,
-            mutation_key(Order::Natural, mutation),
-            mutation.value.clone(),
-        );
-        tree_nat.commit(&mut store_nat);
-    }
-    let nat_elapsed = nat_start.elapsed();
+    let (store_nat, tree_nat, nat_elapsed) = run_btree(
+        store_nat_base,
+        tree_nat_base,
+        &mutations,
+        Order::Natural,
+        true,
+    );
 
-    let mut store_dom = store_dom_base.clone();
-    store_dom.reset_write_counter();
-    let mut tree_dom = tree_dom_base.clone();
-    let dom_start = Instant::now();
-    for mutation in &mutations {
-        tree_dom.insert(
-            &mut store_dom,
-            mutation_key(Order::DomainFirst, mutation),
-            mutation.value.clone(),
-        );
-        tree_dom.commit(&mut store_dom);
-    }
-    let dom_elapsed = dom_start.elapsed();
+    let (store_dom, tree_dom, dom_elapsed) = run_btree(
+        store_dom_base,
+        tree_dom_base,
+        &mutations,
+        Order::DomainFirst,
+        true,
+    );
 
     // --- B+tree + bounded overlay: one delta row per event ---
-    let mut store_overlay = store_dom_base.clone();
-    store_overlay.reset_write_counter();
-    let mut overlay = Overlay::new(tree_dom_base.clone(), OVERLAY_THRESHOLD);
-    let overlay_start = Instant::now();
-    for mutation in &mutations {
-        overlay.insert(
-            &mut store_overlay,
-            mutation_key(Order::DomainFirst, mutation),
-            mutation.value.clone(),
-        );
-    }
-    let overlay_elapsed = overlay_start.elapsed();
     let snapshot_meta = steps as u64 * SNAPSHOT_META_BYTES;
-    let overlay_bytes = store_overlay.bytes_written + overlay.row_bytes + snapshot_meta;
-
-    let mut hamt_overlay = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
-    let hamt_overlay_start = Instant::now();
-    for mutation in &mutations {
-        hamt_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
-    }
-    let hamt_overlay_elapsed = hamt_overlay_start.elapsed();
-
-    let mut hamt_self = HamtOverlay::with_mode(
-        Arc::clone(hamt_base),
-        OVERLAY_THRESHOLD,
-        OverlayMode::SelfContained,
+    let OverlaySuite {
+        store: store_overlay,
+        overlay,
+        overlay_elapsed,
+        overlay_bytes,
+        hamt: hamt_overlay,
+        hamt_elapsed: hamt_overlay_elapsed,
+        hamt_self,
+        hamt_self_elapsed,
+    } = run_overlay_suite(
+        hamt_base,
+        store_dom_base,
+        tree_dom_base,
+        &mutations,
+        snapshot_meta,
     );
-    let hamt_self_start = Instant::now();
-    for mutation in &mutations {
-        hamt_self.insert(mutation.canonical.clone(), mutation.value.clone());
-    }
-    let hamt_self_elapsed = hamt_self_start.elapsed();
 
     let mut hamt_fork = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
     let hamt_fork_start = Instant::now();
@@ -1366,66 +1494,39 @@ fn bench_batch(
     }
     let hamt_elapsed = hamt_start.elapsed();
 
-    let mut store_nat = store_nat_base.clone();
-    store_nat.reset_write_counter();
-    let mut tree_nat = tree_nat_base.clone();
-    let nat_start = Instant::now();
-    for mutation in &mutations {
-        tree_nat.insert(
-            &mut store_nat,
-            mutation_key(Order::Natural, mutation),
-            mutation.value.clone(),
-        );
-    }
-    tree_nat.commit(&mut store_nat);
-    let nat_elapsed = nat_start.elapsed();
-
-    let mut store_dom = store_dom_base.clone();
-    store_dom.reset_write_counter();
-    let mut tree_dom = tree_dom_base.clone();
-    let dom_start = Instant::now();
-    for mutation in &mutations {
-        tree_dom.insert(
-            &mut store_dom,
-            mutation_key(Order::DomainFirst, mutation),
-            mutation.value.clone(),
-        );
-    }
-    tree_dom.commit(&mut store_dom);
-    let dom_elapsed = dom_start.elapsed();
-
-    let mut store_overlay = store_dom_base.clone();
-    store_overlay.reset_write_counter();
-    let mut overlay = Overlay::new(tree_dom_base.clone(), OVERLAY_THRESHOLD);
-    let overlay_start = Instant::now();
-    for mutation in &mutations {
-        overlay.insert(
-            &mut store_overlay,
-            mutation_key(Order::DomainFirst, mutation),
-            mutation.value.clone(),
-        );
-    }
-    let overlay_elapsed = overlay_start.elapsed();
-    let snapshot_meta = SNAPSHOT_META_BYTES;
-    let overlay_bytes = store_overlay.bytes_written + overlay.row_bytes + snapshot_meta;
-
-    let mut hamt_overlay = HamtOverlay::new(Arc::clone(hamt_base), OVERLAY_THRESHOLD);
-    let hamt_overlay_start = Instant::now();
-    for mutation in &mutations {
-        hamt_overlay.insert(mutation.canonical.clone(), mutation.value.clone());
-    }
-    let hamt_overlay_elapsed = hamt_overlay_start.elapsed();
-
-    let mut hamt_self = HamtOverlay::with_mode(
-        Arc::clone(hamt_base),
-        OVERLAY_THRESHOLD,
-        OverlayMode::SelfContained,
+    let (store_nat, _tree_nat, nat_elapsed) = run_btree(
+        store_nat_base,
+        tree_nat_base,
+        &mutations,
+        Order::Natural,
+        false,
     );
-    let hamt_self_start = Instant::now();
-    for mutation in &mutations {
-        hamt_self.insert(mutation.canonical.clone(), mutation.value.clone());
-    }
-    let hamt_self_elapsed = hamt_self_start.elapsed();
+
+    let (store_dom, _tree_dom, dom_elapsed) = run_btree(
+        store_dom_base,
+        tree_dom_base,
+        &mutations,
+        Order::DomainFirst,
+        false,
+    );
+
+    let snapshot_meta = SNAPSHOT_META_BYTES;
+    let OverlaySuite {
+        store: _,
+        overlay: _,
+        overlay_elapsed,
+        overlay_bytes,
+        hamt: hamt_overlay,
+        hamt_elapsed: hamt_overlay_elapsed,
+        hamt_self,
+        hamt_self_elapsed,
+    } = run_overlay_suite(
+        hamt_base,
+        store_dom_base,
+        tree_dom_base,
+        &mutations,
+        snapshot_meta,
+    );
 
     println!("  batch delta={delta}, shape={shape:?}: write cost (publish once):");
     report_write("hamt", hamt_bytes, delta, hamt_elapsed.as_nanos());
@@ -1544,81 +1645,18 @@ fn bench_persist_modes(fixture: &Fixture, hamt_base: &Arc<HamtNode<Key, Value>>)
         println!("  persist CPU (warmed, {label} batches; duplicates folded):");
         for delta in [1usize, 10, 50, 100] {
             let mutations = make_mutations(fixture, shape, delta, 0xFEED ^ delta as u64);
-            for _ in 0..2 {
-                let mut resolver = unreachable_resolver();
-                let _ = hamt::persist_mutations(
-                    hamt_base,
-                    STRUCTURAL_KEY,
-                    mutations
-                        .iter()
-                        .map(|mutation| (mutation.canonical.clone(), Some(mutation.value.clone()))),
-                    &mut resolver,
-                )
-                .expect("warmup batch");
+            for merge in [false, true] {
+                for _ in 0..2 {
+                    black_box(run_persist(hamt_base, &mutations, merge));
+                }
+                let start = Instant::now();
+                let mut bytes = 0u64;
+                for _ in 0..REPS {
+                    bytes += run_persist(hamt_base, &mutations, merge);
+                }
+                let label = if merge { "merge" } else { "sequential" };
+                report_persist(label, start.elapsed(), bytes, delta, REPS);
             }
-            let start = Instant::now();
-            let mut bytes = 0u64;
-            for _ in 0..REPS {
-                let mut resolver = unreachable_resolver();
-                let (root, _displaced, created) = hamt::persist_mutations(
-                    hamt_base,
-                    STRUCTURAL_KEY,
-                    mutations
-                        .iter()
-                        .map(|mutation| (mutation.canonical.clone(), Some(mutation.value.clone()))),
-                    &mut resolver,
-                )
-                .expect("batch");
-                bytes += created
-                    .iter()
-                    .map(|(_, bytes)| bytes.len() as u64)
-                    .sum::<u64>();
-                black_box(root);
-            }
-            let elapsed = start.elapsed();
-            println!(
-                "    sequential delta={delta:<3} {:>10.1} ns/op {:>8.1} B/op",
-                elapsed.as_nanos() as f64 / (REPS * delta) as f64,
-                bytes as f64 / (REPS * delta) as f64,
-            );
-
-            for _ in 0..2 {
-                let mut resolver = unreachable_resolver();
-                let _ = hamt::persist_mutations_batch(
-                    hamt_base,
-                    STRUCTURAL_KEY,
-                    mutations
-                        .iter()
-                        .map(|mutation| (mutation.canonical.clone(), Some(mutation.value.clone()))),
-                    &mut resolver,
-                )
-                .expect("warmup batch merge");
-            }
-            let start = Instant::now();
-            let mut bytes = 0u64;
-            for _ in 0..REPS {
-                let mut resolver = unreachable_resolver();
-                let (root, _displaced, created) = hamt::persist_mutations_batch(
-                    hamt_base,
-                    STRUCTURAL_KEY,
-                    mutations
-                        .iter()
-                        .map(|mutation| (mutation.canonical.clone(), Some(mutation.value.clone()))),
-                    &mut resolver,
-                )
-                .expect("batch merge");
-                bytes += created
-                    .iter()
-                    .map(|(_, bytes)| bytes.len() as u64)
-                    .sum::<u64>();
-                black_box(root);
-            }
-            let elapsed = start.elapsed();
-            println!(
-                "    merge      delta={delta:<3} {:>10.1} ns/op {:>8.1} B/op",
-                elapsed.as_nanos() as f64 / (REPS * delta) as f64,
-                bytes as f64 / (REPS * delta) as f64,
-            );
         }
     }
 
@@ -1627,20 +1665,7 @@ fn bench_persist_modes(fixture: &Fixture, hamt_base: &Arc<HamtNode<Key, Value>>)
     let start = Instant::now();
     let mut bytes = 0u64;
     for _ in 0..single_reps {
-        let mut resolver = unreachable_resolver();
-        let (root, _displaced, created) = hamt::persist_mutation(
-            hamt_base,
-            STRUCTURAL_KEY,
-            mutation.canonical.clone(),
-            Some(mutation.value.clone()),
-            &mut resolver,
-        )
-        .expect("single mutation");
-        bytes += created
-            .iter()
-            .map(|(_, bytes)| bytes.len() as u64)
-            .sum::<u64>();
-        black_box(root);
+        bytes += run_persist_single(hamt_base, mutation);
     }
     let elapsed = start.elapsed();
     println!(

@@ -139,6 +139,7 @@ impl Gf256Sketch {
     }
 
     /// Odd-power syndrome coordinates.
+    #[must_use = "the coordinates are a borrowed view of the sketch"]
     pub fn coordinates(&self) -> &[Gf256] {
         &self.coordinates
     }
@@ -318,7 +319,7 @@ impl Gf256Sketch {
         if bytes.len() != expected {
             return Err(crate::algebraic::AlgebraicError::InvalidSketchLength);
         }
-        for (coordinate, chunk) in sketch.coordinates.iter_mut().zip(bytes.chunks_exact(32)) {
+        for (coordinate, chunk) in sketch.coordinates.iter_mut().zip(bytes.as_chunks::<32>().0) {
             *coordinate = Gf256::from_le_bytes(chunk)
                 .ok_or(crate::algebraic::AlgebraicError::InvalidSketchLength)?;
         }
@@ -596,7 +597,7 @@ impl BinaryField for Gf256 {
 
     fn to_le_bytes(self) -> Self::Bytes {
         let mut bytes = [0; 32];
-        for (limb, chunk) in self.0.into_iter().zip(bytes.chunks_exact_mut(8)) {
+        for (limb, chunk) in self.0.into_iter().zip(bytes.as_chunks_mut::<8>().0) {
             chunk.copy_from_slice(&limb.to_le_bytes());
         }
         bytes
@@ -607,8 +608,8 @@ impl BinaryField for Gf256 {
             return None;
         }
         let mut limbs = [0; 4];
-        for (limb, chunk) in limbs.iter_mut().zip(bytes.chunks_exact(8)) {
-            *limb = u64::from_le_bytes(chunk.try_into().ok()?);
+        for (limb, chunk) in limbs.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *limb = u64::from_le_bytes(*chunk);
         }
         Some(Self(limbs))
     }

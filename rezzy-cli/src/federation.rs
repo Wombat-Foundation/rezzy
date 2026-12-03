@@ -770,7 +770,7 @@ const PKCS8_ED25519_PREFIX: [u8; 16] = [
 /// ASCII (which becomes the key ID), a `0xff` separator, then a PKCS#8 v2
 /// Ed25519 private key whose seed follows the fixed 16-byte header.
 fn parse_conduwuit_keypair(hex: &str) -> Result<SigningKeySpec, String> {
-    if hex.len() % 2 != 0 {
+    if !hex.len().is_multiple_of(2) {
         return Err("odd number of hex digits in conduwuit keypair".to_owned());
     }
     let bytes = hex
@@ -1440,8 +1440,7 @@ fn write_outcomes_file(
         Ok(existing) => {
             for line in existing.lines().filter(|l| !l.trim().is_empty()) {
                 let other = JsonValue::parse(line)
-                    .ok()
-                    .is_some_and(|v| v.get("server").and_then(JsonValue::as_str) != Some(server));
+                    .is_ok_and(|v| v.get("server").and_then(JsonValue::as_str) != Some(server));
                 if other {
                     text.push_str(line);
                     text.push('\n');

@@ -217,7 +217,7 @@ impl FixedWindowElementHash {
     /// Returns all digest bytes as the GF(2^256) polynomial-basis element.
     pub fn sketch_element(self) -> crate::gf256::Gf256 {
         let mut limbs = [0_u64; 4];
-        for (limb, chunk) in limbs.iter_mut().zip(self.digest.chunks_exact(8)) {
+        for (limb, chunk) in limbs.iter_mut().zip(self.digest.as_chunks::<8>().0) {
             let mut bytes = [0_u8; 8];
             bytes.copy_from_slice(chunk);
             *limb = u64::from_le_bytes(bytes);
@@ -241,7 +241,9 @@ impl ElementHash {
         wide.copy_from_slice(&digest[16..]);
         let mut short = [0; 8];
         let h64 = digest
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .take(4)
             .map(|chunk| {
                 short.copy_from_slice(chunk);
@@ -822,7 +824,9 @@ impl SyndromeSketch {
             return Err(AlgebraicError::InvalidSketchLength);
         }
         let coordinates = bytes
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|chunk| {
                 let mut value = [0; 8];
                 value.copy_from_slice(chunk);

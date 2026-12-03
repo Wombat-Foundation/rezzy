@@ -324,7 +324,7 @@ pub unsafe extern "C" fn rezzy_recon_gf256_sketch(
                 return ERR;
             }
         };
-        for element in bytes.chunks_exact(32) {
+        for element in bytes.as_chunks::<32>().0 {
             let Some(value) = Gf256::from_le_bytes(element) else {
                 hand_over(b"invalid 32-byte digest element".to_vec(), out, out_len);
                 return ERR;
@@ -2059,7 +2059,7 @@ fn hex_decode_limited(text: &str, max_len: usize) -> Result<Vec<u8>, String> {
         return Err(String::from("hex string must have an even length"));
     }
     let mut bytes = Vec::with_capacity(text.len() / 2);
-    for chunk in text.as_bytes().chunks_exact(2) {
+    for chunk in text.as_bytes().as_chunks::<2>().0 {
         let pair = std::str::from_utf8(chunk).map_err(|_| String::from("hex is not UTF-8"))?;
         let byte =
             u8::from_str_radix(pair, 16).map_err(|_| std::format!("invalid hex byte `{pair}`"))?;
@@ -2937,7 +2937,7 @@ mod tests {
             .and_then(JsonValue::as_array)
             .unwrap()
             .clone();
-        assert!(!nodes.is_empty());
+        assert_ne!(nodes, [] as [rezzy::JsonValue; 0]);
         assert_eq!(
             persisted.get("node_count").and_then(JsonValue::as_u64),
             Some(nodes.len() as u64)

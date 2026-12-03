@@ -269,7 +269,7 @@ impl Bitmap {
                 Store::Dense(words) => {
                     out.push(1);
                     out.extend_from_slice(&chunk.len.to_le_bytes());
-                    for word in words.iter() {
+                    for word in &*words {
                         out.extend_from_slice(&word.to_le_bytes());
                     }
                 }
@@ -358,7 +358,7 @@ impl Bitmap {
                     }
                     let raw = take(&mut input, len.saturating_mul(2))?;
                     let mut previous_value = None;
-                    for pair in raw.chunks_exact(2) {
+                    for pair in raw.as_chunks::<2>().0 {
                         let item = u16::from_le_bytes([pair[0], pair[1]]);
                         if previous_value.is_some_and(|previous| item <= previous) {
                             return Err(BitmapDecodeError::NonCanonical);
@@ -375,7 +375,9 @@ impl Bitmap {
                     }
                     let raw = take(&mut input, WORDS * 8)?;
                     let cardinality: u32 = raw
-                        .chunks_exact(8)
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
                         .map(|word| {
                             u64::from_le_bytes([
                                 word[0], word[1], word[2], word[3], word[4], word[5], word[6],
@@ -568,7 +570,9 @@ fn decode_chunk(
                     .ok_or(BitmapDecodeError::Truncated)?,
             )?;
             let values: Vec<u16> = raw
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .collect();
             if !values.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -582,7 +586,7 @@ fn decode_chunk(
             }
             let raw = take(input, WORDS * 8)?;
             let mut words = empty_words();
-            for (word, bytes) in words.iter_mut().zip(raw.chunks_exact(8)) {
+            for (word, bytes) in words.iter_mut().zip(raw.as_chunks::<8>().0) {
                 *word = u64::from_le_bytes([
                     bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                 ]);
@@ -1028,8 +1032,8 @@ pub(super) mod tests {
     fn dense_set_ops_match_linear_oracle() {
         // Dense inputs span two chunks and overlap without paying the cost of
         // BTreeSet operations on tens of thousands of values.
-        let in_a = |v: u32| v < 50_000 && v % 2 == 0;
-        let in_b = |v: u32| (25_000..75_000).contains(&v) && v % 3 != 0;
+        let in_a = |v: u32| v < 50_000 && v.is_multiple_of(2);
+        let in_b = |v: u32| (25_000..75_000).contains(&v) && !v.is_multiple_of(3);
         let a: Bitmap = (0..50_000).filter(|&v| in_a(v)).collect();
         let b: Bitmap = (25_000..75_000).filter(|&v| in_b(v)).collect();
         assert!(a.chunks.iter().all(|c| matches!(c.store, Store::Dense(_))));
@@ -1210,7 +1214,7 @@ pub(super) mod tests {
             let victims: Vec<u32> = set
                 .iter()
                 .copied()
-                .filter(|_| rng.next() % 3 != 0)
+                .filter(|_| !rng.next().is_multiple_of(3))
                 .chain([0, 7, u32::MAX])
                 .collect();
             for v in victims {
@@ -1458,7 +1462,7 @@ pub(super) mod tests {
             // Cluster insertions and removals so runs form, coalesce and split.
             let base = (rng.next() % 64).checked_mul(1000).expect("base fits");
             let value = u32::try_from(base + rng.next() % 900).expect("value fits u32");
-            if rng.next() % 3 == 0 {
+            if rng.next().is_multiple_of(3) {
                 assert_eq!(bitmap.remove(value), set.remove(&value), "remove {value}");
             } else {
                 assert_eq!(bitmap.insert(value), set.insert(value), "insert {value}");

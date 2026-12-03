@@ -1253,7 +1253,7 @@ mod tests {
         }
         assert_matches(&bulk, &model);
         assert_matches(&incremental, &model);
-        assert!(bulk == incremental);
+        assert_eq!(bulk, incremental);
     }
 
     #[test]
@@ -1340,11 +1340,11 @@ mod tests {
     fn equality_uses_structure_not_identity() {
         let a: PersistentOrdMap<u64, u64> = (0..1000).map(|i| (i, i)).collect();
         let mut b = a.clone();
-        assert!(a == b);
+        assert_eq!(a, b);
         b.insert(500, 0);
-        assert!(a != b);
+        assert_ne!(a, b);
         b.insert(500, 500);
-        assert!(a == b);
+        assert_eq!(a, b);
         assert!(!a.ptr_eq(&b));
     }
 }

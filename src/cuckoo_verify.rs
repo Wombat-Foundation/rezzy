@@ -204,7 +204,12 @@ fn verify_edges(edges: &[u64], keys: SipHashKeys) -> Result<(), VerifyError> {
     let mut xor0 = 0_u64;
     let mut xor1 = 0_u64;
 
-    for (uv_pair, edge) in uvs.chunks_exact_mut(2).zip(edges.iter().copied()) {
+    for (uv_pair, edge) in uvs
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(edges.iter().copied())
+    {
         let u = sipnode(keys, edge, 0);
         let v = sipnode(keys, edge, 1);
         uv_pair[0] = u;
@@ -315,8 +320,8 @@ fn base64url_no_pad(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
     let mut out = String::new();
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
         out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
@@ -324,7 +329,7 @@ fn base64url_no_pad(bytes: &[u8]) -> String {
         out.push(ALPHABET[(n & 0x3f) as usize] as char);
     }
 
-    match chunks.remainder() {
+    match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
             out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
@@ -352,12 +357,12 @@ struct SipHashKeys {
 
 impl SipHashKeys {
     fn from_keybuf(keybuf: &[u8; 32]) -> Self {
-        let mut chunks = keybuf.chunks_exact(size_of::<u64>());
+        let mut words = keybuf.as_chunks::<{ size_of::<u64>() }>().0.iter();
         Self {
-            k0: next_u64_le(&mut chunks),
-            k1: next_u64_le(&mut chunks),
-            k2: next_u64_le(&mut chunks),
-            k3: next_u64_le(&mut chunks),
+            k0: next_u64_le(&mut words),
+            k1: next_u64_le(&mut words),
+            k2: next_u64_le(&mut words),
+            k3: next_u64_le(&mut words),
         }
     }
 
@@ -424,13 +429,11 @@ fn sipnode(keys: SipHashKeys, edge: u64, uorv: u64) -> u64 {
     keys.siphash24(edge.wrapping_mul(2).wrapping_add(uorv)) & NODE_MASK
 }
 
-fn next_u64_le(chunks: &mut core::slice::ChunksExact<'_, u8>) -> u64 {
-    let bytes = chunks
+fn next_u64_le(words: &mut core::slice::Iter<'_, [u8; 8]>) -> u64 {
+    let bytes = words
         .next()
         .expect("32-byte key contains four 64-bit words");
-    let mut word = [0_u8; size_of::<u64>()];
-    word.copy_from_slice(bytes);
-    u64::from_le_bytes(word)
+    u64::from_le_bytes(*bytes)
 }
 
 #[cfg(test)]
@@ -541,13 +544,13 @@ mod tests {
     #[test]
     fn verify_cycle_uvs_rejects_non_matching_branch_dead_end_and_short_cycle() {
         let mut non_matching = [0_u64; 2 * PROOF_SIZE];
-        for (n, pair) in non_matching.chunks_exact_mut(2).enumerate() {
+        for (n, pair) in non_matching.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             pair[0] = n as u64;
             pair[1] = n as u64;
         }
         let mut xor0 = 0_u64;
         let mut xor1 = 0_u64;
-        for pair in non_matching.chunks_exact(2) {
+        for pair in non_matching.as_chunks::<2>().0 {
             xor0 ^= pair[0];
             xor1 ^= pair[1];
         }
@@ -567,7 +570,7 @@ mod tests {
         assert_eq!(verify_cycle_uvs(&branch), Err(VerifyError::Branch));
 
         let mut dead_end = [0_u64; 2 * PROOF_SIZE];
-        for (n, pair) in dead_end.chunks_exact_mut(2).enumerate() {
+        for (n, pair) in dead_end.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             pair[0] = n as u64;
             pair[1] = n as u64;
         }
@@ -724,7 +727,7 @@ mod tests {
             0xcf2e_fe7e_2f4d_bc16,
         ];
         let mut seed = [0_u8; 32];
-        for (chunk, key) in seed.chunks_exact_mut(8).zip(keys) {
+        for (chunk, key) in seed.as_chunks_mut::<8>().0.iter_mut().zip(keys) {
             chunk.copy_from_slice(&key.to_le_bytes());
         }
         let solution: [u64; PROOF_SIZE] = [
