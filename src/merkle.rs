@@ -2496,12 +2496,20 @@ pub mod causal {
         let (chains, inserted_keys) =
             build_union_chains(&ordered, &ids, &maximal, &union_keys, &target)?;
         let members = build_union_members(&ordered, &ids, &maximal, &inserted_keys)?;
+        let maximal_ids: BTreeSet<Hash> = maximal.iter().map(|index| ids[*index]).collect();
         let predecessors = ordered
             .iter()
-            .map(|(id, set)| UnionPredecessor {
-                id: *id,
-                root: Some(set.root()),
-                count: Some(set.count()),
+            .map(|(id, set)| {
+                let (root, count) = if maximal_ids.contains(id) {
+                    (Some(set.root()), Some(set.count()))
+                } else {
+                    (None, None)
+                };
+                UnionPredecessor {
+                    id: *id,
+                    root,
+                    count,
+                }
             })
             .collect();
         Ok(UnionWitness {
@@ -2720,23 +2728,15 @@ pub mod causal {
             let Some(authenticated) = trusted.get(&predecessor.id) else {
                 return Err(UnionWitnessError::UnknownPredecessor);
             };
-            if authenticated
-                .root
-                .zip(predecessor.root)
-                .is_some_and(|(left, right)| left != right)
-                || authenticated
-                    .count
-                    .zip(predecessor.count)
-                    .is_some_and(|(left, right)| left != right)
+            if predecessor.root.is_some() != predecessor.count.is_some()
+                || predecessor.root != authenticated.root
+                || predecessor.count != authenticated.count
             {
                 return Err(UnionWitnessError::PredecessorMismatch);
             }
         }
         if commitments.len() != trusted.len() {
             return Err(UnionWitnessError::MissingPredecessor);
-        }
-        if witness.covers.len() > commitments.len() {
-            return Err(UnionWitnessError::TooLarge);
         }
         for authenticated in trusted.values() {
             if authenticated.root.is_some() != authenticated.count.is_some() {
@@ -2758,20 +2758,20 @@ pub mod causal {
             return Err(UnionWitnessError::TooLarge);
         }
         if witness.members.len() > total_steps {
-            return Err(UnionWitnessError::TooLarge);
+            return Err(UnionWitnessError::MemberClaimMismatch);
         }
         let mut total_member_keys = 0_usize;
         let mut member_keys = BTreeSet::new();
         for batch in &witness.members {
             let query_count = batch.proof.queries.len();
             if query_count == 0 || query_count > MAX_MULTIPROOF_QUERIES {
-                return Err(UnionWitnessError::TooLarge);
+                return Err(UnionWitnessError::MemberClaimMismatch);
             }
             total_member_keys = total_member_keys
                 .checked_add(query_count)
                 .ok_or(UnionWitnessError::TooLarge)?;
             if total_member_keys > total_steps {
-                return Err(UnionWitnessError::TooLarge);
+                return Err(UnionWitnessError::MemberClaimMismatch);
             }
             for query in &batch.proof.queries {
                 if !member_keys.insert(query.key) {
@@ -4668,6 +4668,28 @@ pub mod causal {
                 verify_union_witness(&duplicate_key, &trusted, expected.root(), expected.count())
                     .unwrap_err(),
                 UnionWitnessError::DuplicateMemberProof
+            );
+
+            let mut empty_batch = witness.clone();
+            empty_batch.members[0].proof.queries.clear();
+            assert_eq!(
+                verify_union_witness(&empty_batch, &trusted, expected.root(), expected.count())
+                    .unwrap_err(),
+                UnionWitnessError::MemberClaimMismatch
+            );
+
+            let mut omitted_commitment = witness.clone();
+            omitted_commitment.predecessors[0].root = None;
+            omitted_commitment.predecessors[0].count = None;
+            assert_eq!(
+                verify_union_witness(
+                    &omitted_commitment,
+                    &trusted,
+                    expected.root(),
+                    expected.count()
+                )
+                .unwrap_err(),
+                UnionWitnessError::PredecessorMismatch
             );
         }
 

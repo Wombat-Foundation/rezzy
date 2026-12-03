@@ -34,6 +34,12 @@ pub enum DepthError<Id> {
     MissingPrev(Id),
     /// The claimed depth differs from `1 + max(prev depth)`.
     Mismatch { expected: u64, actual: u64 },
+    /// A claimed or parent depth is outside `1..=2^53 - 1`.
+    InvalidDepth { actual: u64 },
+    /// An `m.room.create` event carries `prev_events`.
+    CreateWithPrevEvents,
+    /// A non-create event has no `prev_events`.
+    EmptyPrevEvents,
     /// `1 + max(prev depth)` exceeds `2^53 - 1`, the largest canonical JSON
     /// integer. The event is rejected; depth is never clamped.
     Overflow,
@@ -46,6 +52,11 @@ impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
             Self::Mismatch { expected, actual } => {
                 write!(f, "depth {actual} != 1 + max(prev depth) = {expected}")
             }
+            Self::InvalidDepth { actual } => {
+                write!(f, "depth {actual} is outside 1..=2^53 - 1")
+            }
+            Self::CreateWithPrevEvents => f.write_str("m.room.create has prev_events"),
+            Self::EmptyPrevEvents => f.write_str("non-create event has no prev_events"),
             Self::Overflow => f.write_str("depth exceeds 2^53 - 1"),
         }
     }
@@ -65,6 +76,9 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
     let mut max = 0_u64;
     for id in prev_events {
         let d = prev_depth(id).ok_or_else(|| DepthError::MissingPrev(id.clone()))?;
+        if d == 0 || d > MAX_SAFE_JSON_INTEGER {
+            return Err(DepthError::InvalidDepth { actual: d });
+        }
         max = max.max(d);
     }
     match max.checked_add(1) {
@@ -83,10 +97,30 @@ pub fn expected_depth<'a, Id: 'a + Clone>(
 /// See [`DepthError`].
 pub fn check_depth<E: DagNode>(
     event: &E,
+    is_create: bool,
     prev_depth: impl FnMut(&E::Id) -> Option<u64>,
 ) -> Result<(), DepthError<E::Id>> {
-    let expected = expected_depth(event.prev_events(), prev_depth)?;
     let actual = event.depth();
+    if actual == 0 || actual > MAX_SAFE_JSON_INTEGER {
+        return Err(DepthError::InvalidDepth { actual });
+    }
+    if is_create {
+        if !event.prev_events().is_empty() {
+            return Err(DepthError::CreateWithPrevEvents);
+        }
+        return if actual == 1 {
+            Ok(())
+        } else {
+            Err(DepthError::Mismatch {
+                expected: 1,
+                actual,
+            })
+        };
+    }
+    if event.prev_events().is_empty() {
+        return Err(DepthError::EmptyPrevEvents);
+    }
+    let expected = expected_depth(event.prev_events(), prev_depth)?;
     if actual == expected {
         Ok(())
     } else {
@@ -113,7 +147,9 @@ where
     C: EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
-    check_depth(event, |id| events.get_event(id).map(DagNode::depth))
+    check_depth(event, event.event_type() == "m.room.create", |id| {
+        events.get_event(id).map(DagNode::depth)
+    })
 }
 
 #[cfg(test)]
@@ -158,7 +194,10 @@ mod tests {
         assert_eq!(exp(&["a"], &m), Ok(MAX_SAFE_JSON_INTEGER));
         assert_eq!(exp(&["b"], &m), Err(DepthError::Overflow));
         let m = depths(&[("c", u64::MAX)]);
-        assert_eq!(exp(&["c"], &m), Err(DepthError::Overflow));
+        assert_eq!(
+            exp(&["c"], &m),
+            Err(DepthError::InvalidDepth { actual: u64::MAX })
+        );
     }
 
     struct Ev {
@@ -184,6 +223,44 @@ mod tests {
     }
 
     #[test]
+    fn create_and_empty_prev_events_are_gated() {
+        let empty = alloc::vec::Vec::new();
+        let create = Ev {
+            id: "c",
+            depth: 1,
+            prev: empty.clone(),
+        };
+        assert_eq!(check_depth(&create, true, |_| None), Ok(()));
+        let zero = Ev {
+            id: "c",
+            depth: 0,
+            prev: empty.clone(),
+        };
+        assert_eq!(
+            check_depth(&zero, true, |_| None),
+            Err(DepthError::InvalidDepth { actual: 0 })
+        );
+        let create_with_prev = Ev {
+            id: "c",
+            depth: 1,
+            prev: alloc::vec!["p"],
+        };
+        assert_eq!(
+            check_depth(&create_with_prev, true, |_| Some(1)),
+            Err(DepthError::CreateWithPrevEvents)
+        );
+        let non_create_empty = Ev {
+            id: "e",
+            depth: 1,
+            prev: empty,
+        };
+        assert_eq!(
+            check_depth(&non_create_empty, false, |_| None),
+            Err(DepthError::EmptyPrevEvents)
+        );
+    }
+
+    #[test]
     fn check_depth_accepts_and_rejects() {
         let m = depths(&[("a", 4), ("b", 7)]);
         let ok = Ev {
@@ -191,7 +268,7 @@ mod tests {
             depth: 8,
             prev: alloc::vec!["a", "b"],
         };
-        assert_eq!(check_depth(&ok, |id| m.get(id).copied()), Ok(()));
+        assert_eq!(check_depth(&ok, false, |id| m.get(id).copied()), Ok(()));
         for depth in [7, 9, 1] {
             let bad = Ev {
                 id: "e",
@@ -199,7 +276,7 @@ mod tests {
                 prev: alloc::vec!["a", "b"],
             };
             assert_eq!(
-                check_depth(&bad, |id| m.get(id).copied()),
+                check_depth(&bad, false, |id| m.get(id).copied()),
                 Err(DepthError::Mismatch {
                     expected: 8,
                     actual: depth
