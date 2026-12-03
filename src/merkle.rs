@@ -2492,7 +2492,7 @@ pub mod causal {
             return Err(UnionWitnessError::TooLarge);
         }
         let covers = build_union_covers(&ordered, &ids, &covered, &maximal)?;
-        let union_keys = collect_union_keys(&ordered, &ids);
+        let union_keys = target.keys();
         let (chains, inserted_keys) =
             build_union_chains(&ordered, &ids, &maximal, &union_keys, &target)?;
         let members = build_union_members(&ordered, &ids, &maximal, &inserted_keys)?;
@@ -2584,16 +2584,6 @@ pub mod causal {
             });
         }
         Ok(covers)
-    }
-
-    fn collect_union_keys(ordered: &[(Hash, CausalSet)], ids: &[Hash]) -> Vec<Hash> {
-        let mut union_keys = ids.to_vec();
-        for (_, set) in ordered {
-            union_keys.extend(set.keys());
-        }
-        union_keys.sort_unstable();
-        union_keys.dedup();
-        union_keys
     }
 
     fn build_union_chains(
