@@ -1111,15 +1111,15 @@ pub mod causal {
 
         /// Returns every committed key in ascending byte order.
         ///
-        /// Runs in `O(n log n)` for the sort plus `O(n)` traversal and
-        /// allocates one entry per key.
+        /// Runs in `O(n)` traversal and allocates one entry per key. A
+        /// left-to-right walk of the MSB-first Patricia trie already emits
+        /// keys in ascending byte order.
         #[must_use]
         pub fn keys(&self) -> Vec<Hash> {
             let mut keys = Vec::with_capacity(usize::try_from(self.count()).unwrap_or(0));
             if let Some(root) = self.root.as_deref() {
                 collect_keys(root, &mut keys);
             }
-            keys.sort_unstable();
             keys
         }
 
@@ -2329,11 +2329,16 @@ pub mod causal {
     }
 
     /// The authenticated commitment of one predecessor set.
+    ///
+    /// `id` is present for every predecessor. `root` and `count` may be omitted
+    /// for a covered predecessor; maximal predecessors require both.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct UnionPredecessor {
         pub id: Hash,
-        pub root: Hash,
-        pub count: u64,
+        /// Authenticated root, required only for a maximal predecessor.
+        pub root: Option<Hash>,
+        /// Authenticated count, required only for a maximal predecessor.
+        pub count: Option<u64>,
     }
 
     /// Inclusion proof that a covered predecessor is in a maximal set.
@@ -2370,8 +2375,9 @@ pub mod causal {
     /// The witness proves `root(E) = root(K)` for
     /// `K = ⋃ (C(P) ∪ {P})` without a joint partial-trie merge. Each maximal
     /// predecessor has one insertion chain; covered predecessors and inserted
-    /// keys are proved against maximal roots. The form is not canonical: any
-    /// valid witness yields the same root.
+    /// keys are proved against maximal roots. This API is experimental and
+    /// non-normative; its witness design remains subject to bandwidth review.
+    /// The form is not canonical: any valid witness yields the same root.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct UnionWitness {
         pub predecessors: Vec<UnionPredecessor>,
@@ -2410,7 +2416,9 @@ pub mod causal {
         MissingMemberProof,
         MemberClaimMismatch,
         MemberNotInserted,
-        MemberIsMaximal,
+        MemberAgainstNotMaximal,
+        DuplicateMemberBatch,
+        DuplicateMemberProof,
         TooLarge,
         InconsistentBuild,
     }
@@ -2439,7 +2447,9 @@ pub mod causal {
                 Self::MissingMemberProof => "inserted key has no member proof",
                 Self::MemberClaimMismatch => "member proof is not an inclusion multiproof",
                 Self::MemberNotInserted => "member proof covers a key no chain inserted",
-                Self::MemberIsMaximal => "member proof covers a maximal predecessor",
+                Self::MemberAgainstNotMaximal => "member proof targets a non-maximal predecessor",
+                Self::DuplicateMemberBatch => "duplicate member proof batch",
+                Self::DuplicateMemberProof => "duplicate or unexpected member proof key",
                 Self::TooLarge => "union witness exceeds the verification bound",
                 Self::InconsistentBuild => "predecessor sets cannot form a union witness",
             };
@@ -2468,9 +2478,21 @@ pub mod causal {
         let ordered = prepare_union_predecessors(predecessors)?;
         let ids: Vec<Hash> = ordered.iter().map(|(id, _)| *id).collect();
         let (covered, maximal) = union_coverage(&ordered, &ids)?;
+        let parent_sets: Vec<CausalSet> = ordered.iter().map(|(_, set)| set.clone()).collect();
+        let target = CausalSet::from_predecessors(&parent_sets, &ids);
+        let total_steps = maximal
+            .iter()
+            .try_fold(0_usize, |total, index| {
+                let delta =
+                    usize::try_from(target.count().checked_sub(ordered[*index].1.count())?).ok()?;
+                total.checked_add(delta)
+            })
+            .ok_or(UnionWitnessError::TooLarge)?;
+        if total_steps > MAX_UNION_WITNESS_STEPS {
+            return Err(UnionWitnessError::TooLarge);
+        }
         let covers = build_union_covers(&ordered, &ids, &covered, &maximal)?;
         let union_keys = collect_union_keys(&ordered, &ids);
-        let target = CausalSet::from_keys(union_keys.iter().copied());
         let (chains, inserted_keys) =
             build_union_chains(&ordered, &ids, &maximal, &union_keys, &target)?;
         let members = build_union_members(&ordered, &ids, &maximal, &inserted_keys)?;
@@ -2478,8 +2500,8 @@ pub mod causal {
             .iter()
             .map(|(id, set)| UnionPredecessor {
                 id: *id,
-                root: set.root(),
-                count: set.count(),
+                root: Some(set.root()),
+                count: Some(set.count()),
             })
             .collect();
         Ok(UnionWitness {
@@ -2634,20 +2656,24 @@ pub mod causal {
             let index = ids
                 .binary_search(&against)
                 .map_err(|_| UnionWitnessError::InconsistentBuild)?;
-            let proof = ordered[index]
-                .1
-                .multiproof_for_keys(&keys)
-                .map_err(|_| UnionWitnessError::InconsistentBuild)?;
-            members.push(UnionMemberBatch { against, proof });
+            for chunk in keys.chunks(MAX_MULTIPROOF_QUERIES) {
+                let proof = ordered[index]
+                    .1
+                    .multiproof_for_keys(chunk)
+                    .map_err(|_| UnionWitnessError::InconsistentBuild)?;
+                members.push(UnionMemberBatch { against, proof });
+            }
         }
         Ok(members)
     }
 
     /// Verifies a union transition witness against trusted predecessor roots.
     ///
-    /// The caller MUST supply the authenticated predecessor commitments. The
-    /// witness proves the union root and count without a joint witness tree.
-    /// Every predecessor must have exactly one role: covered with a proof, or
+    /// The caller supplies the complete predecessor ID list. Authenticated
+    /// roots and counts are required only for maximal predecessors; covered
+    /// predecessors are established by inclusion proofs against those roots.
+    /// The witness proves the union root and count without a joint witness
+    /// tree. Every predecessor has exactly one role: covered with a proof, or
     /// maximal with a chain.
     ///
     /// # Errors
@@ -2661,7 +2687,7 @@ pub mod causal {
         trusted_predecessors: &[UnionPredecessor],
         expected_root: Hash,
         expected_count: u64,
-    ) -> Result<bool, UnionWitnessError> {
+    ) -> Result<(), UnionWitnessError> {
         let commitments = verify_union_predecessors(witness, trusted_predecessors)?;
         verify_union_step_cap(witness)?;
         let covered = verify_union_covers(witness, &commitments)?;
@@ -2670,7 +2696,7 @@ pub mod causal {
         let chains = index_union_chains(witness, &maximal)?;
         let inserted = verify_union_chains(&chains, &commitments, expected_root, expected_count)?;
         verify_union_members(witness, &commitments, &maximal, &inserted)?;
-        Ok(true)
+        Ok(())
     }
 
     fn verify_union_predecessors(
@@ -2694,20 +2720,68 @@ pub mod causal {
             let Some(authenticated) = trusted.get(&predecessor.id) else {
                 return Err(UnionWitnessError::UnknownPredecessor);
             };
-            if authenticated.root != predecessor.root || authenticated.count != predecessor.count {
+            if authenticated
+                .root
+                .zip(predecessor.root)
+                .is_some_and(|(left, right)| left != right)
+                || authenticated
+                    .count
+                    .zip(predecessor.count)
+                    .is_some_and(|(left, right)| left != right)
+            {
                 return Err(UnionWitnessError::PredecessorMismatch);
             }
         }
         if commitments.len() != trusted.len() {
             return Err(UnionWitnessError::MissingPredecessor);
         }
-        Ok(commitments)
+        if witness.covers.len() > commitments.len() {
+            return Err(UnionWitnessError::TooLarge);
+        }
+        for authenticated in trusted.values() {
+            if authenticated.root.is_some() != authenticated.count.is_some() {
+                return Err(UnionWitnessError::PredecessorMismatch);
+            }
+        }
+        Ok(trusted)
     }
 
     fn verify_union_step_cap(witness: &UnionWitness) -> Result<(), UnionWitnessError> {
-        let total_steps: usize = witness.chains.iter().map(|chain| chain.inserts.len()).sum();
+        let total_steps = witness
+            .chains
+            .iter()
+            .try_fold(0_usize, |total, chain| {
+                total.checked_add(chain.inserts.len())
+            })
+            .ok_or(UnionWitnessError::TooLarge)?;
         if total_steps > MAX_UNION_WITNESS_STEPS {
             return Err(UnionWitnessError::TooLarge);
+        }
+        if witness.members.len() > total_steps {
+            return Err(UnionWitnessError::TooLarge);
+        }
+        let mut total_member_keys = 0_usize;
+        let mut member_targets = BTreeSet::new();
+        let mut member_keys = BTreeSet::new();
+        for batch in &witness.members {
+            let query_count = batch.proof.queries.len();
+            if query_count == 0 || query_count > MAX_MULTIPROOF_QUERIES {
+                return Err(UnionWitnessError::TooLarge);
+            }
+            total_member_keys = total_member_keys
+                .checked_add(query_count)
+                .ok_or(UnionWitnessError::TooLarge)?;
+            if total_member_keys > total_steps {
+                return Err(UnionWitnessError::TooLarge);
+            }
+            if !member_targets.insert(batch.against) {
+                return Err(UnionWitnessError::DuplicateMemberBatch);
+            }
+            for query in &batch.proof.queries {
+                if !member_keys.insert(query.key) {
+                    return Err(UnionWitnessError::DuplicateMemberProof);
+                }
+            }
         }
         Ok(())
     }
@@ -2730,8 +2804,10 @@ pub mod causal {
             if !covered.insert(cover.covered) {
                 return Err(UnionWitnessError::DuplicateCover);
             }
-            if !verify_causal_inclusion(&cover.covered, &cover.proof, against.root, against.count)
-                .unwrap_or(false)
+            let (Some(root), Some(count)) = (against.root, against.count) else {
+                return Err(UnionWitnessError::PredecessorMismatch);
+            };
+            if !verify_causal_inclusion(&cover.covered, &cover.proof, root, count).unwrap_or(false)
             {
                 return Err(UnionWitnessError::CoverClaimMismatch);
             }
@@ -2800,27 +2876,21 @@ pub mod causal {
             let predecessor = commitments
                 .get(id)
                 .ok_or(UnionWitnessError::UnknownPredecessor)?;
+            let (Some(predecessor_root), Some(predecessor_count)) =
+                (predecessor.root, predecessor.count)
+            else {
+                return Err(UnionWitnessError::PredecessorMismatch);
+            };
             let expected_steps = expected_count
-                .checked_sub(predecessor.count)
+                .checked_sub(predecessor_count)
                 .ok_or(UnionWitnessError::ChainStepCount)?;
             if usize::try_from(expected_steps).ok() != Some(chain.inserts.len()) {
                 return Err(UnionWitnessError::ChainStepCount);
             }
 
-            let mut root = predecessor.root;
-            let mut count = predecessor.count;
+            let mut root = predecessor_root;
+            let mut count = predecessor_count;
             for insert in &chain.inserts {
-                if !verify_proof(
-                    &insert.key,
-                    CausalQueryKind::NonInclusion,
-                    &insert.proof,
-                    root,
-                    count,
-                )
-                .unwrap_or(false)
-                {
-                    return Err(UnionWitnessError::ChainNonInclusion);
-                }
                 let (next_root, next_count) = apply_insert(&insert.key, &insert.proof, root, count)
                     .map_err(|_| UnionWitnessError::ChainNonInclusion)?;
                 root = next_root;
@@ -2849,9 +2919,16 @@ pub mod causal {
             .filter(|key| !maximal.contains(key))
             .collect();
         let mut proved = BTreeSet::new();
+        let mut batch_targets = BTreeSet::new();
         for batch in &witness.members {
+            if !commitments.contains_key(&batch.against) {
+                return Err(UnionWitnessError::UnknownPredecessor);
+            }
             if !maximal.contains(&batch.against) {
-                return Err(UnionWitnessError::MemberIsMaximal);
+                return Err(UnionWitnessError::MemberAgainstNotMaximal);
+            }
+            if !batch_targets.insert(batch.against) {
+                return Err(UnionWitnessError::DuplicateMemberBatch);
             }
             let predecessor = commitments
                 .get(&batch.against)
@@ -2862,19 +2939,27 @@ pub mod causal {
                 }
             }
             let keys: Vec<Hash> = batch.proof.queries.iter().map(|query| query.key).collect();
-            if !verify_multiproof_for_keys(&batch.proof, &keys, predecessor.root, predecessor.count)
-                .unwrap_or(false)
-            {
+            if keys.is_empty() || keys.len() > MAX_MULTIPROOF_QUERIES {
+                return Err(UnionWitnessError::MemberClaimMismatch);
+            }
+            for key in &keys {
+                if !required.contains(key) {
+                    return Err(UnionWitnessError::MemberNotInserted);
+                }
+                if !proved.insert(*key) {
+                    return Err(UnionWitnessError::DuplicateMemberProof);
+                }
+            }
+            let (Some(root), Some(count)) = (predecessor.root, predecessor.count) else {
+                return Err(UnionWitnessError::PredecessorMismatch);
+            };
+            if !verify_multiproof_for_keys(&batch.proof, &keys, root, count).unwrap_or(false) {
                 return Err(UnionWitnessError::MemberClaimMismatch);
             }
             for key in keys {
                 if !inserted.contains(&key) {
                     return Err(UnionWitnessError::MemberNotInserted);
                 }
-                if maximal.contains(&key) {
-                    return Err(UnionWitnessError::MemberIsMaximal);
-                }
-                proved.insert(key);
             }
         }
         if !required.is_subset(&proved) {
@@ -4459,21 +4544,53 @@ pub mod causal {
             let single = build_union_witness(&[(p, build(&[a, b]))]).unwrap();
             let trusted: Vec<UnionPredecessor> = single.predecessors.clone();
             let expected = build(&[a, b]).insert(p);
-            assert!(
-                verify_union_witness(&single, &trusted, expected.root(), expected.count()).unwrap()
-            );
+            verify_union_witness(&single, &trusted, expected.root(), expected.count()).unwrap();
             assert_eq!(single.chains.len(), 1);
             assert_eq!(single.chains[0].inserts.len(), 1);
 
             // State-DAG: S is covered by P, and C(S) ⊆ C(P).
             let covered = build_union_witness(&[(p, build(&[a, s])), (s, build(&[a]))]).unwrap();
-            let trusted: Vec<UnionPredecessor> = covered.predecessors.clone();
+            let trusted: Vec<UnionPredecessor> = covered
+                .predecessors
+                .iter()
+                .map(|predecessor| UnionPredecessor {
+                    id: predecessor.id,
+                    root: if predecessor.id == p {
+                        predecessor.root
+                    } else {
+                        None
+                    },
+                    count: if predecessor.id == p {
+                        predecessor.count
+                    } else {
+                        None
+                    },
+                })
+                .collect();
             let expected = build(&[a, s]).insert(p);
             assert_eq!(covered.chains.len(), 1);
             assert_eq!(covered.covers.len(), 1);
-            assert!(
-                verify_union_witness(&covered, &trusted, expected.root(), expected.count())
-                    .unwrap()
+            verify_union_witness(&covered, &trusted, expected.root(), expected.count()).unwrap();
+            let mut member_against_covered = covered.clone();
+            member_against_covered.members.push(UnionMemberBatch {
+                against: s,
+                proof: CausalMultiproof {
+                    queries: vec![MultiproofQuery {
+                        key: a,
+                        kind: CausalQueryKind::Inclusion,
+                    }],
+                    root: MultiproofNode::Leaf { key: a },
+                },
+            });
+            assert_eq!(
+                verify_union_witness(
+                    &member_against_covered,
+                    &trusted,
+                    expected.root(),
+                    expected.count()
+                )
+                .unwrap_err(),
+                UnionWitnessError::MemberAgainstNotMaximal
             );
 
             // Two-sided fork: both parents are maximal, and each chain inserts
@@ -4489,9 +4606,7 @@ pub mod causal {
                 .inserts
                 .iter()
                 .any(|insert| insert.key == p || insert.key == q)));
-            assert!(
-                verify_union_witness(&fork, &trusted, expected.root(), expected.count()).unwrap()
-            );
+            verify_union_witness(&fork, &trusted, expected.root(), expected.count()).unwrap();
             assert_eq!(
                 verify_union_witness(&fork, &trusted, [0_u8; 32], expected.count()).unwrap_err(),
                 UnionWitnessError::ChainRootMismatch
@@ -4513,9 +4628,7 @@ pub mod causal {
                 .insert(q)
                 .insert(key(0xE4));
             assert_eq!(triple.chains.len(), 3);
-            assert!(
-                verify_union_witness(&triple, &trusted, expected.root(), expected.count()).unwrap()
-            );
+            verify_union_witness(&triple, &trusted, expected.root(), expected.count()).unwrap();
         }
 
         #[test]
@@ -4557,11 +4670,35 @@ pub mod causal {
             );
 
             let mut wrong_trusted = trusted.clone();
-            wrong_trusted[0].count = wrong_trusted[0].count.saturating_add(1);
+            wrong_trusted[0].count = wrong_trusted[0].count.map(|count| count.saturating_add(1));
             assert_eq!(
                 verify_union_witness(&witness, &wrong_trusted, expected.root(), expected.count())
                     .unwrap_err(),
                 UnionWitnessError::PredecessorMismatch
+            );
+
+            let mut duplicate_batch = witness.clone();
+            duplicate_batch
+                .members
+                .push(duplicate_batch.members[0].clone());
+            assert_eq!(
+                verify_union_witness(
+                    &duplicate_batch,
+                    &trusted,
+                    expected.root(),
+                    expected.count()
+                )
+                .unwrap_err(),
+                UnionWitnessError::DuplicateMemberBatch
+            );
+
+            let mut duplicate_key = witness.clone();
+            let duplicate_query = duplicate_key.members[0].proof.queries[0];
+            duplicate_key.members[0].proof.queries.push(duplicate_query);
+            assert_eq!(
+                verify_union_witness(&duplicate_key, &trusted, expected.root(), expected.count())
+                    .unwrap_err(),
+                UnionWitnessError::DuplicateMemberProof
             );
         }
 
@@ -4570,8 +4707,8 @@ pub mod causal {
             let id = key(0xE1);
             let predecessor = UnionPredecessor {
                 id,
-                root: EMPTY_HASH,
-                count: 0,
+                root: Some(EMPTY_HASH),
+                count: Some(0),
             };
             let witness = UnionWitness {
                 predecessors: vec![predecessor],
@@ -4600,7 +4737,7 @@ pub mod causal {
         fn single_key_proof_multiproof_codec_is_a_bijection() {
             let member = [0_u8; 32];
             let mut neighbour = member;
-            neighbour[31] = 0x01;
+            neighbour[31] = 0x02;
             let mut bit255_sibling = member;
             bit255_sibling[31] = 0x01;
             let mut diverging = [0_u8; 32];
