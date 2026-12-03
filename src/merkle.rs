@@ -1636,12 +1636,12 @@ pub mod causal {
     /// Verifies a multiproof and binds it to the caller's expected queries.
     ///
     /// Adds an `O(q log q)` sort of the expected queries to
-    /// [`verify_multiproof`]'s cost.
+    /// `verify_multiproof`'s cost.
     ///
     /// # Errors
     ///
     /// Returns [`MultiproofError::QueryMismatch`] when the proof carries a
-    /// different query set, plus every error from [`verify_multiproof`].
+    /// different query set, plus every error from `verify_multiproof`.
     pub fn verify_multiproof_queries(
         proof: &CausalMultiproof,
         expected: &[MultiproofQuery],
@@ -1671,12 +1671,12 @@ pub mod causal {
     /// presence in advance; only the sorted keys must match.
     ///
     /// Adds an `O(q log q)` sort of the expected keys to
-    /// [`verify_multiproof`]'s cost.
+    /// `verify_multiproof`'s cost.
     ///
     /// # Errors
     ///
     /// Returns [`MultiproofError::QueryMismatch`] when the key list differs,
-    /// plus every error from [`verify_multiproof`].
+    /// plus every error from `verify_multiproof`.
     pub fn verify_multiproof_for_keys(
         proof: &CausalMultiproof,
         keys: &[Hash],
