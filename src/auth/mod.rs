@@ -172,6 +172,12 @@ impl<Id: fmt::Display> fmt::Display for AuthError<Id> {
                     "event {event_id} cites rejected auth event {auth_event_id}"
                 )
             }
+            AuthError::MissingPrevEvent(id) => {
+                write!(f, "missing prev event for depth check: {id}")
+            }
+            AuthError::DepthInconsistency { expected, actual } => {
+                write!(f, "depth {actual} does not equal expected {expected}")
+            }
         }
     }
 }
@@ -506,6 +512,84 @@ pub fn validate_forward_extremity<
     }
 
     ForwardExtremityResult::Valid
+}
+
+/// Validates a forward extremity and enforces MSC4511C's wire-depth rule.
+///
+/// Like [`validate_forward_extremity`], but first calls [`check_event_depth`]
+/// against `parents`. This is the acceptance entry point for servers that hold
+/// every `prev_events` event locally. A missing parent is a hard rejection;
+/// a receiver without the parent history must fetch it and retry rather than
+/// guess the depth.
+pub fn validate_forward_extremity_with_parents<
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+>(
+    event: &E,
+    auth_events_state: &impl StateProvider<Id, C, E>,
+    current_room_state: &impl StateProvider<Id, C, E>,
+    parents: &impl EventProvider<Id, C, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<Id>>,
+) -> ForwardExtremityResult<Id> {
+    if let Err(e) = check_event_depth(event, parents) {
+        return ForwardExtremityResult::Rejected(e);
+    }
+    validate_forward_extremity(
+        event,
+        auth_events_state,
+        current_room_state,
+        version,
+        verifier,
+    )
+}
+
+/// Checks MSC4511C's wire-depth rule against already-validated parents.
+///
+/// `depth` MUST be `1 + max(parent depths)`, and an `m.room.create` event
+/// MUST use depth 0. The caller MUST provide every `prev_events` entry;
+/// a missing parent is [`AuthError::MissingPrevEvent`]. This is an `O(number
+/// of prev_events)` check with no proof or trie work, and it requires the
+/// parents to be present locally.
+///
+/// # Errors
+///
+/// Returns [`AuthError::DepthInconsistency`] when the claimed depth differs,
+/// or [`AuthError::MissingPrevEvent`] when a parent is absent.
+pub fn check_event_depth<Id, C, E>(
+    event: &E,
+    events: &(impl EventProvider<Id, C, E> + ?Sized),
+) -> Result<(), AuthError<Id>>
+where
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+{
+    if event.event_type() == "m.room.create" {
+        let actual = event.depth();
+        if actual != 0 {
+            return Err(AuthError::DepthInconsistency {
+                expected: 0,
+                actual,
+            });
+        }
+        return Ok(());
+    }
+
+    let mut max_parent = None;
+    for parent_id in event.prev_events() {
+        let parent = events
+            .get_event(parent_id)
+            .ok_or_else(|| AuthError::MissingPrevEvent(parent_id.clone()))?;
+        max_parent = Some(max_parent.map_or(parent.depth(), |max: u64| max.max(parent.depth())));
+    }
+    let expected = max_parent.map_or(1, |max| max.saturating_add(1));
+    let actual = event.depth();
+    if actual != expected {
+        return Err(AuthError::DepthInconsistency { expected, actual });
+    }
+    Ok(())
 }
 
 /// Check whether `event` is authorized given the room state at its `prev_events`.

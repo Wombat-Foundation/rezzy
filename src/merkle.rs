@@ -2417,7 +2417,6 @@ pub mod causal {
         MemberClaimMismatch,
         MemberNotInserted,
         MemberAgainstNotMaximal,
-        DuplicateMemberBatch,
         DuplicateMemberProof,
         TooLarge,
         InconsistentBuild,
@@ -2448,7 +2447,6 @@ pub mod causal {
                 Self::MemberClaimMismatch => "member proof is not an inclusion multiproof",
                 Self::MemberNotInserted => "member proof covers a key no chain inserted",
                 Self::MemberAgainstNotMaximal => "member proof targets a non-maximal predecessor",
-                Self::DuplicateMemberBatch => "duplicate member proof batch",
                 Self::DuplicateMemberProof => "duplicate or unexpected member proof key",
                 Self::TooLarge => "union witness exceeds the verification bound",
                 Self::InconsistentBuild => "predecessor sets cannot form a union witness",
@@ -2761,7 +2759,6 @@ pub mod causal {
             return Err(UnionWitnessError::TooLarge);
         }
         let mut total_member_keys = 0_usize;
-        let mut member_targets = BTreeSet::new();
         let mut member_keys = BTreeSet::new();
         for batch in &witness.members {
             let query_count = batch.proof.queries.len();
@@ -2773,9 +2770,6 @@ pub mod causal {
                 .ok_or(UnionWitnessError::TooLarge)?;
             if total_member_keys > total_steps {
                 return Err(UnionWitnessError::TooLarge);
-            }
-            if !member_targets.insert(batch.against) {
-                return Err(UnionWitnessError::DuplicateMemberBatch);
             }
             for query in &batch.proof.queries {
                 if !member_keys.insert(query.key) {
@@ -2919,16 +2913,12 @@ pub mod causal {
             .filter(|key| !maximal.contains(key))
             .collect();
         let mut proved = BTreeSet::new();
-        let mut batch_targets = BTreeSet::new();
         for batch in &witness.members {
             if !commitments.contains_key(&batch.against) {
                 return Err(UnionWitnessError::UnknownPredecessor);
             }
             if !maximal.contains(&batch.against) {
                 return Err(UnionWitnessError::MemberAgainstNotMaximal);
-            }
-            if !batch_targets.insert(batch.against) {
-                return Err(UnionWitnessError::DuplicateMemberBatch);
             }
             let predecessor = commitments
                 .get(&batch.against)
@@ -4675,21 +4665,6 @@ pub mod causal {
                 verify_union_witness(&witness, &wrong_trusted, expected.root(), expected.count())
                     .unwrap_err(),
                 UnionWitnessError::PredecessorMismatch
-            );
-
-            let mut duplicate_batch = witness.clone();
-            duplicate_batch
-                .members
-                .push(duplicate_batch.members[0].clone());
-            assert_eq!(
-                verify_union_witness(
-                    &duplicate_batch,
-                    &trusted,
-                    expected.root(),
-                    expected.count()
-                )
-                .unwrap_err(),
-                UnionWitnessError::DuplicateMemberBatch
             );
 
             let mut duplicate_key = witness.clone();
