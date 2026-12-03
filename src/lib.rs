@@ -88,6 +88,7 @@ pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;
 pub mod state;
+pub mod unstable;
 pub mod warnings;
 
 pub use basespec::event_types::EventType;

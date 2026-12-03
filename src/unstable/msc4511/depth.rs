@@ -12,20 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! MSC4511C depth rule: `depth == 1 + max(prev depth)`.
 //!
 //! Current Matrix room versions do not check an event's `depth` against its
-//! `prev_events`, so [`check_auth`](super::check_auth) does not call this. A
-//! room version that adopts MSC4511C MUST reject an event that fails it. The
-//! check is a single hop: parents must already have passed it, so by
-//! induction every accepted depth equals the longest path back to
-//! `m.room.create`.
+//! `prev_events`, and base auth does not call this. A room version that adopts
+//! MSC4511C MUST reject an event that fails it. The check is a single hop:
+//! parents must already have passed it, so by induction every accepted depth
+//! equals the longest path back to `m.room.create`, which has depth 1.
 
 use core::fmt;
 
 use crate::basespec::event_types::MAX_SAFE_JSON_INTEGER;
-use crate::basespec::rezzy_types::DagNode;
+use crate::basespec::rezzy_types::{DagNode, EventContent, EventId, EventLike, EventProvider};
 
 /// Why an event failed the MSC4511C depth rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +92,28 @@ pub fn check_depth<E: DagNode>(
     } else {
         Err(DepthError::Mismatch { expected, actual })
     }
+}
+
+/// Checks the depth rule against an [`EventProvider`] of validated parents.
+///
+/// This is the homeserver-facing wrapper around [`check_depth`]. A parent that
+/// is absent from the provider yields [`DepthError::MissingPrev`], which means
+/// defer and fetch, not reject. A parent whose depth is `u64::MAX` yields
+/// [`DepthError::Overflow`] and the event is rejected.
+///
+/// # Errors
+///
+/// See [`DepthError`].
+pub fn check_event_depth<Id, C, E>(
+    event: &E,
+    events: &impl EventProvider<Id, C, E>,
+) -> Result<(), DepthError<Id>>
+where
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+{
+    check_depth(event, |id| events.get_event(id).map(DagNode::depth))
 }
 
 #[cfg(test)]
