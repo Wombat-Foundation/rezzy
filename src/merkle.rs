@@ -4132,6 +4132,210 @@ pub mod causal {
         Ok((hash, count))
     }
 
+    /// Applies every non-inclusion query of a verified multiproof as one batch
+    /// insertion.
+    ///
+    /// Returns the root and count of the set committed by `parent_root` and
+    /// `parent_count` with all of the proof's non-inclusion keys inserted.
+    /// Inclusion queries are authenticated but not inserted. Each node of the
+    /// pruned tree is rehashed once, so shared upper levels are paid for once
+    /// per batch, not once per key as with repeated [`apply_insert`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MultiproofError`] when the proof is malformed, has no
+    /// non-inclusion query, or does not authenticate `parent_root` and
+    /// `parent_count` (`QueryMismatch`).
+    pub fn apply_batch_insert(
+        proof: &CausalMultiproof,
+        parent_root: Hash,
+        parent_count: u64,
+    ) -> Result<(Hash, u64), MultiproofError> {
+        if !verify_multiproof(proof, parent_root, parent_count)? {
+            return Err(MultiproofError::QueryMismatch);
+        }
+        let keys: Vec<Hash> = proof
+            .queries
+            .iter()
+            .filter(|query| query.kind == CausalQueryKind::NonInclusion)
+            .map(|query| query.key)
+            .collect();
+        if keys.is_empty() {
+            return Err(MultiproofError::NoQueries);
+        }
+        batch_insert_node(&proof.root, &keys)
+    }
+
+    /// A member of a subtree being rebuilt: a new or existing leaf, or an
+    /// existing subtree kept opaque. `prefix` is valid above `depth`.
+    #[derive(Clone, Copy)]
+    enum BatchItem {
+        Key(Hash),
+        Opaque {
+            prefix: [u8; 32],
+            hash: Hash,
+            count: u64,
+        },
+    }
+
+    impl BatchItem {
+        fn bits(&self) -> &[u8; 32] {
+            match self {
+                Self::Key(key) => key,
+                Self::Opaque { prefix, .. } => prefix,
+            }
+        }
+    }
+
+    fn batch_insert_node(
+        node: &MultiproofNode,
+        keys: &[Hash],
+    ) -> Result<(Hash, u64), MultiproofError> {
+        match node {
+            MultiproofNode::Witness { hash, count } => {
+                if keys.is_empty() {
+                    Ok((*hash, *count))
+                } else {
+                    Err(MultiproofError::ClaimMismatch)
+                }
+            }
+            MultiproofNode::Empty => {
+                if keys.is_empty() {
+                    return Ok((EMPTY_HASH, 0));
+                }
+                let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
+                build_batch_subtree(&mut items)
+            }
+            MultiproofNode::Leaf { key } => {
+                if keys.contains(key) {
+                    return Err(MultiproofError::ClaimMismatch);
+                }
+                let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
+                items.push(BatchItem::Key(*key));
+                build_batch_subtree(&mut items)
+            }
+            MultiproofNode::DivergedBranch {
+                depth,
+                prefix,
+                left_hash,
+                left_count,
+                right_hash,
+                right_count,
+            } => {
+                let count = left_count
+                    .checked_add(*right_count)
+                    .ok_or(MultiproofError::CountOverflow)?;
+                let hash = branch_hash(
+                    usize::from(*depth),
+                    *prefix,
+                    *left_hash,
+                    *left_count,
+                    *right_hash,
+                    *right_count,
+                );
+                if keys.is_empty() {
+                    return Ok((hash, count));
+                }
+                let mut items: Vec<BatchItem> = keys.iter().copied().map(BatchItem::Key).collect();
+                items.push(BatchItem::Opaque {
+                    prefix: *prefix,
+                    hash,
+                    count,
+                });
+                build_batch_subtree(&mut items)
+            }
+            MultiproofNode::InternalBranch { depth, left, right } => {
+                let depth = usize::from(*depth);
+                let representative = multiproof_representative(left)
+                    .or_else(|| multiproof_representative(right))
+                    .ok_or(MultiproofError::NonMinimal)?;
+                let prefix = mask_prefix(&representative, depth);
+                // Queries routed here may diverge from this branch above its
+                // split bit; they are inserted around the rebuilt branch.
+                let (inside, outside): (Vec<Hash>, Vec<Hash>) = keys
+                    .iter()
+                    .partition(|key| mask_prefix(key, depth) == prefix);
+                let split = inside.partition_point(|key| key_bit(key, depth) == 0);
+                let (left_keys, right_keys) = inside.split_at(split);
+                let (left_hash, left_count) = batch_insert_node(left, left_keys)?;
+                let (right_hash, right_count) = batch_insert_node(right, right_keys)?;
+                let count = left_count
+                    .checked_add(right_count)
+                    .ok_or(MultiproofError::CountOverflow)?;
+                let hash = branch_hash(
+                    depth,
+                    prefix,
+                    left_hash,
+                    left_count,
+                    right_hash,
+                    right_count,
+                );
+                if outside.is_empty() {
+                    return Ok((hash, count));
+                }
+                let mut items: Vec<BatchItem> = outside.into_iter().map(BatchItem::Key).collect();
+                items.push(BatchItem::Opaque {
+                    prefix,
+                    hash,
+                    count,
+                });
+                build_batch_subtree(&mut items)
+            }
+        }
+    }
+
+    /// Any key-like bit string under a pruned node, for its branch prefix.
+    fn multiproof_representative(node: &MultiproofNode) -> Option<Hash> {
+        match node {
+            MultiproofNode::Leaf { key } => Some(*key),
+            MultiproofNode::DivergedBranch { prefix, .. } => Some(*prefix),
+            MultiproofNode::InternalBranch { left, right, .. } => {
+                multiproof_representative(left).or_else(|| multiproof_representative(right))
+            }
+            MultiproofNode::Empty | MultiproofNode::Witness { .. } => None,
+        }
+    }
+
+    /// Builds the canonical subtree over distinct leaves plus at most one
+    /// opaque subtree that every leaf diverges from above its split depth.
+    fn build_batch_subtree(items: &mut [BatchItem]) -> Result<(Hash, u64), MultiproofError> {
+        match items {
+            [] => Ok((EMPTY_HASH, 0)),
+            [BatchItem::Key(key)] => Ok((hash_parts(&[CAUSAL_LEAF_DST, key]), 1)),
+            [BatchItem::Opaque { hash, count, .. }] => Ok((*hash, *count)),
+            _ => {
+                let first = *items[0].bits();
+                let depth = items[1..]
+                    .iter()
+                    .map(|item| first_differing_bit(&first, item.bits()))
+                    .min()
+                    .unwrap_or(CAUSAL_DEPTH);
+                if depth >= CAUSAL_DEPTH {
+                    return Err(MultiproofError::DuplicateQuery);
+                }
+                items.sort_by_key(|item| key_bit(item.bits(), depth));
+                let split = items.partition_point(|item| key_bit(item.bits(), depth) == 0);
+                let (left, right) = items.split_at_mut(split);
+                let (left_hash, left_count) = build_batch_subtree(left)?;
+                let (right_hash, right_count) = build_batch_subtree(right)?;
+                let count = left_count
+                    .checked_add(right_count)
+                    .ok_or(MultiproofError::CountOverflow)?;
+                Ok((
+                    branch_hash(
+                        depth,
+                        mask_prefix(&first, depth),
+                        left_hash,
+                        left_count,
+                        right_hash,
+                        right_count,
+                    ),
+                    count,
+                ))
+            }
+        }
+    }
+
     /// Replaces a non-inclusion terminal with the branch that adds `key`.
     fn inserted_terminal(key: &Hash, terminal: ProofTerminal) -> Result<(Hash, u64), ProofError> {
         let new_leaf_hash = hash_parts(&[CAUSAL_LEAF_DST, key]);
@@ -4291,6 +4495,65 @@ pub mod causal {
         use super::*;
         use crate::merkle::merkle_keys::keys;
         use alloc::{vec, vec::Vec};
+
+        #[test]
+        fn apply_batch_insert_matches_set_insert() {
+            for (seed, base_len, new_len) in [
+                (1, 0, 1),
+                (2, 0, 7),
+                (3, 1, 1),
+                (4, 1, 5),
+                (5, 2, 3),
+                (6, 37, 1),
+                (7, 37, 20),
+                (8, 500, 64),
+                (9, 4096, 300),
+            ] {
+                let all = keys(seed, base_len + new_len);
+                let (old, new) = all.split_at(base_len);
+                let base = CausalSet::from_keys(old.iter().copied());
+                let mut expected = base.clone();
+                expected.extend(new.iter().copied());
+
+                // Mix in inclusion queries for some existing keys: they must be
+                // authenticated but not inserted.
+                let mut queries: Vec<MultiproofQuery> = new
+                    .iter()
+                    .map(|&key| MultiproofQuery {
+                        key,
+                        kind: CausalQueryKind::NonInclusion,
+                    })
+                    .collect();
+                queries.extend(old.iter().take(3).map(|&key| MultiproofQuery {
+                    key,
+                    kind: CausalQueryKind::Inclusion,
+                }));
+                let proof = base.multiproof(&queries).unwrap();
+                let (root, count) = apply_batch_insert(&proof, base.root(), base.count()).unwrap();
+                assert_eq!(
+                    (root, count),
+                    (expected.root(), expected.count()),
+                    "seed {seed}"
+                );
+            }
+        }
+
+        #[test]
+        fn apply_batch_insert_rejects_wrong_parent() {
+            let base = CausalSet::from_keys(keys(11, 10));
+            let other = CausalSet::from_keys(keys(12, 10));
+            let new = keys(13, 4);
+            let proof = base.multiproof_for_keys(&new).unwrap();
+            assert_eq!(
+                apply_batch_insert(&proof, other.root(), other.count()),
+                Err(MultiproofError::QueryMismatch)
+            );
+            let included = base.multiproof_for_keys(&base.keys()[..2]).unwrap();
+            assert_eq!(
+                apply_batch_insert(&included, base.root(), base.count()),
+                Err(MultiproofError::NoQueries)
+            );
+        }
 
         fn key(byte: u8) -> Hash {
             [byte; 32]
