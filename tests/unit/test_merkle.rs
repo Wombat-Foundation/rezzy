@@ -175,8 +175,38 @@ fn structural_bundle_rebuilds_event_root_and_requires_create_proof_at_base() {
     let long_root = structural_bundle_event_root(&long_path);
     assert!(!merkle::verify_structural_bundle(&long_path, long_root, true).unwrap());
 
+    // A forged seven-leaf tree with `state_key` at leaf 4 and an extra
+    // field between it and `type`: both paths verify against its root and
+    // have the canonical lengths, but `state_key` has sides [R, R, L].
+    let forged_fields = vec![
+        Field::new("a", json!(0)),
+        Field::new("b", json!(0)),
+        Field::new("c", json!(0)),
+        Field::new("d", json!(0)),
+        Field::new("state_key", json!("")),
+        Field::new("t", json!(0)),
+        Field::new("type", json!("m.room.create")),
+    ];
+    let (forged_type, forged_root) = merkle::leaf_path(&forged_fields, "type").unwrap();
+    let (forged_state_key, _) = merkle::leaf_path(&forged_fields, "state_key").unwrap();
+    assert_eq!(forged_type.len(), 2);
+    assert_eq!(forged_state_key.len(), 3);
+    assert!(merkle::verify_leaf_path(
+        merkle::component_hash("state_key", &json!("")).unwrap(),
+        &forged_state_key,
+        forged_root,
+    ));
     let mut flipped_side = merkle::StructuralBundle { ..bundle.clone() };
-    flipped_side.create_header_proof.as_mut().unwrap().state_key[1].side = Side::Left;
+    let proof = flipped_side.create_header_proof.as_mut().unwrap();
+    proof.event_type = forged_type;
+    proof.state_key = forged_state_key;
+    proof.event_header_root = forged_root;
+    flipped_side.body_root = merkle::body_root(
+        proof.auth_events_hash,
+        proof.event_header_root,
+        proof.content_hash,
+        proof.other_signed_fields_hash,
+    );
     let flipped_root = structural_bundle_event_root(&flipped_side);
     assert!(!merkle::verify_structural_bundle(&flipped_side, flipped_root, true).unwrap());
 }
