@@ -212,7 +212,7 @@ fn build_valid_cases() -> Vec<Case> {
 
     cases.push(valid_case(
         "nested-diverged-branch",
-        vec![zero, diverging, shallow],
+        vec![zero, bit255, shallow],
         vec![query(nested_query, CausalQueryKind::NonInclusion)],
     ));
 
@@ -715,58 +715,79 @@ fn build_cases() -> Vec<Case> {
     cases
 }
 
+fn check_valid(name: &str, proof: &[u8], queries: &[MultiproofQuery], root: Hash, count: u64) {
+    let decoded = CausalMultiproof::decode(proof).unwrap();
+    assert_eq!(decoded.queries, queries, "{name} queries");
+    assert!(
+        verify_case(&decoded, queries, root, count).unwrap(),
+        "{name} did not verify"
+    );
+    assert!(!verify_case(&decoded, queries, [0_u8; 32], count).unwrap());
+    if count < u64::MAX {
+        assert!(!verify_case(&decoded, queries, root, count.saturating_add(1)).unwrap());
+    }
+    if let [query] = queries {
+        let single = CausalProof::decode(proof, &query.key, query.kind).unwrap();
+        assert!(verify_proof(&query.key, query.kind, &single, root, count).unwrap());
+    }
+}
+
+fn check_invalid(
+    name: &str,
+    proof: &[u8],
+    queries: &[MultiproofQuery],
+    root: Hash,
+    count: u64,
+    expected: &str,
+) {
+    let actual = match CausalMultiproof::decode(proof) {
+        Err(error) => format!("{error:?}"),
+        Ok(decoded) => match verify_case(&decoded, queries, root, count) {
+            Err(error) => format!("{error:?}"),
+            Ok(verdict) => panic!("{name} unexpectedly returned {verdict:?}"),
+        },
+    };
+    assert_eq!(actual, expected, "{name}");
+}
+
+fn check_apply_insert(
+    name: &str,
+    proof: &[u8],
+    query: MultiproofQuery,
+    (key, parent_root, parent_count): (Hash, Hash, u64),
+    expected: Result<(Hash, u64), &str>,
+) {
+    let actual = match CausalProof::decode(proof, &query.key, query.kind) {
+        Ok(proof) => apply_insert(&key, &proof, parent_root, parent_count)
+            .map_err(|error| format!("{error:?}")),
+        Err(error) => Err(format!("{error:?}")),
+    };
+    match expected {
+        Ok(expected) => assert_eq!(actual.unwrap(), expected, "{name}"),
+        Err(expected) => assert_eq!(actual.unwrap_err(), expected, "{name}"),
+    }
+}
+
 fn run_case(case: &Case) {
     match case.expect {
-        Expect::Valid => {
-            let decoded = CausalMultiproof::decode(&case.proof).unwrap();
-            assert_eq!(decoded.queries, case.queries, "{} queries", case.name);
-            assert!(
-                verify_case(&decoded, &case.queries, case.root, case.count).unwrap(),
-                "{} did not verify",
-                case.name
-            );
-            assert!(!verify_case(&decoded, &case.queries, [0_u8; 32], case.count).unwrap());
-            if case.count < u64::MAX {
-                assert!(!verify_case(
-                    &decoded,
-                    &case.queries,
-                    case.root,
-                    case.count.saturating_add(1)
-                )
-                .unwrap());
-            }
-
-            if case.queries.len() == 1 {
-                let query = case.queries[0];
-                let proof = CausalProof::decode(&case.proof, &query.key, query.kind).unwrap();
-                assert!(
-                    verify_proof(&query.key, query.kind, &proof, case.root, case.count).unwrap()
-                );
-            }
-        }
-        Expect::Invalid(expected) => {
-            let actual = match CausalMultiproof::decode(&case.proof) {
-                Err(error) => format!("{error:?}"),
-                Ok(decoded) => match verify_case(&decoded, &case.queries, case.root, case.count) {
-                    Err(error) => format!("{error:?}"),
-                    Ok(verdict) => panic!("{} unexpectedly returned {verdict:?}", case.name),
-                },
-            };
-            assert_eq!(actual, expected, "{}", case.name);
-        }
+        Expect::Valid => check_valid(case.name, &case.proof, &case.queries, case.root, case.count),
+        Expect::Invalid(expected) => check_invalid(
+            case.name,
+            &case.proof,
+            &case.queries,
+            case.root,
+            case.count,
+            expected,
+        ),
     }
-
     if let Some(insert) = &case.apply_insert {
-        let query = case.queries[0];
-        let actual = match CausalProof::decode(&case.proof, &query.key, query.kind) {
-            Ok(proof) => apply_insert(&insert.key, &proof, insert.parent_root, insert.parent_count)
-                .map_err(|error| format!("{error:?}")),
-            Err(error) => Err(format!("{error:?}")),
-        };
-        match &insert.expected {
-            Ok(expected) => assert_eq!(actual.unwrap(), *expected, "{}", case.name),
-            Err(expected) => assert_eq!(actual.unwrap_err(), *expected, "{}", case.name),
-        }
+        check_apply_insert(
+            case.name,
+            &case.proof,
+            case.queries[0],
+            (insert.key, insert.parent_root, insert.parent_count),
+            insert.expected,
+        );
     }
 }
 
@@ -887,12 +908,11 @@ fn causal_multiproof_vectors_match_the_fixture() {
         )
     });
     assert_eq!(committed, generated, "regenerate with {UPDATE_ENV}=1");
-}
 
-#[test]
-fn causal_multiproof_fixture_round_trips() {
-    let text = fs::read_to_string(vector_path()).unwrap();
-    let parsed = JsonValue::parse(&text).unwrap();
+    // Replay the committed file through the JSON reader, as other
+    // implementations consume it. Runs after any regeneration above, in the
+    // same test, so it never reads a stale or partially written fixture.
+    let parsed = JsonValue::parse(&committed).unwrap();
     let JsonValue::Object(object) = parsed else {
         panic!("fixture is not an object");
     };
@@ -963,61 +983,29 @@ fn run_json_case(value: &JsonValue) {
         .collect();
 
     if let Some(expected) = expect.strip_prefix("invalid:") {
-        let actual = match CausalMultiproof::decode(&proof_bytes) {
-            Err(error) => format!("{error:?}"),
-            Ok(decoded) => match verify_case(&decoded, &queries, root, count) {
-                Err(error) => format!("{error:?}"),
-                Ok(verdict) => panic!("{name} unexpectedly returned {verdict:?}"),
-            },
-        };
-        assert_eq!(actual, expected, "{name}");
+        check_invalid(name, &proof_bytes, &queries, root, count, expected);
     } else {
         assert_eq!(expect, "valid", "{name}");
-        let decoded = CausalMultiproof::decode(&proof_bytes).unwrap();
-        assert_eq!(decoded.queries, queries, "{name}");
-        assert!(
-            verify_case(&decoded, &queries, root, count).unwrap(),
-            "{name}"
-        );
-        assert!(!verify_case(&decoded, &queries, [0_u8; 32], count).unwrap());
-        if count < u64::MAX {
-            assert!(!verify_case(&decoded, &queries, root, count.saturating_add(1)).unwrap());
-        }
-        if queries.len() == 1 {
-            let query = queries[0];
-            let proof = CausalProof::decode(&proof_bytes, &query.key, query.kind).unwrap();
-            assert!(verify_proof(&query.key, query.kind, &proof, root, count).unwrap());
-        }
+        check_valid(name, &proof_bytes, &queries, root, count);
     }
 
     let Some(apply) = value.get("apply_insert") else {
         return;
     };
-    let query = queries[0];
-    let actual = match CausalProof::decode(&proof_bytes, &query.key, query.kind) {
-        Ok(proof) => apply_insert(
-            &json_hash(apply, "key_hex"),
-            &proof,
-            json_hash(apply, "parent_root_hex"),
-            json_u64(apply, "parent_count"),
-        )
-        .map_err(|error| format!("{error:?}")),
-        Err(error) => Err(format!("{error:?}")),
+    let insert = (
+        json_hash(apply, "key_hex"),
+        json_hash(apply, "parent_root_hex"),
+        json_u64(apply, "parent_count"),
+    );
+    let expected = match apply.get("expect_error").and_then(JsonValue::as_str) {
+        Some(error) => Err(error),
+        None => Ok((
+            json_hash(apply, "expected_root_hex"),
+            json_u64(apply, "expected_count"),
+        )),
     };
-    if let Some(expected) = apply.get("expect_error").and_then(JsonValue::as_str) {
-        assert_eq!(actual.unwrap_err(), expected, "{name}");
-    } else {
-        assert_eq!(
-            actual.unwrap(),
-            (
-                json_hash(apply, "expected_root_hex"),
-                json_u64(apply, "expected_count")
-            ),
-            "{name}"
-        );
-    }
+    check_apply_insert(name, &proof_bytes, queries[0], insert, expected);
 }
-
 #[derive(Clone)]
 enum Raw {
     Empty,

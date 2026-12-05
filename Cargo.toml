@@ -178,6 +178,8 @@ signing-consensus = ["signing-core", "dep:ed25519-zebra"]
 stress = []
 hashing = []
 unstable-refcount-gc = []
+# MSC4511C helpers whose API may change without notice.
+unstable = []
 
 [dependencies]
 rezzy-json.workspace = true

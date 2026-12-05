@@ -2717,6 +2717,9 @@ pub mod causal {
         predecessors: &[(Hash, CausalSet)],
     ) -> Result<UnionWitness, UnionWitnessError> {
         let ordered = prepare_union_predecessors(predecessors)?;
+        if let [(id, set)] = ordered.as_slice() {
+            return Ok(single_predecessor_witness(*id, set));
+        }
         let ids: Vec<Hash> = ordered.iter().map(|(id, _)| *id).collect();
         let (covered, maximal) = union_coverage(&ordered, &ids)?;
         let parent_sets: Vec<CausalSet> = ordered.iter().map(|(_, set)| set.clone()).collect();
@@ -2759,6 +2762,28 @@ pub mod causal {
             chains,
             members,
         })
+    }
+
+    /// One predecessor: the union is `set ∪ {id}`, so the witness is a single
+    /// non-inclusion step for `id`, with no covers or member proofs.
+    /// `prepare_union_predecessors` has already rejected `id ∈ set`.
+    fn single_predecessor_witness(id: Hash, set: &CausalSet) -> UnionWitness {
+        UnionWitness {
+            predecessors: alloc::vec![UnionPredecessor {
+                id,
+                root: Some(set.root()),
+                count: Some(set.count()),
+            }],
+            covers: Vec::new(),
+            chains: alloc::vec![UnionChain {
+                predecessor: id,
+                inserts: alloc::vec![UnionInsert {
+                    key: id,
+                    proof: set.prove(&id),
+                }],
+            }],
+            members: Vec::new(),
+        }
     }
 
     fn prepare_union_predecessors(

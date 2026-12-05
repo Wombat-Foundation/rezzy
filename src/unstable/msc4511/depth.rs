@@ -42,6 +42,8 @@ pub enum DepthError<Id> {
     CountBound { depth: u64, count: u64 },
     /// An `m.room.create` event carries `prev_events`.
     CreateWithPrevEvents,
+    /// An `m.room.create` event's state key is absent or not empty.
+    InvalidCreateStateKey,
     /// A non-create event has no `prev_events`.
     EmptyPrevEvents,
     /// An `m.room.create` event carries `prev_state_events` in a State-DAG room.
@@ -57,6 +59,15 @@ pub enum DepthError<Id> {
     /// `1 + max(prev depth)` exceeds `2^53 - 1`, the largest canonical JSON
     /// integer. The event is rejected; depth is never clamped.
     Overflow,
+}
+
+/// Outcome of checking an event against locally available predecessors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DepthCheck<Id> {
+    /// The event satisfies the depth rule.
+    Valid,
+    /// Validation must wait until this parent is fetched and validated.
+    Deferred(Id),
 }
 
 impl<Id: fmt::Debug> core::error::Error for DepthError<Id> {}
@@ -81,6 +92,9 @@ impl<Id: fmt::Debug> fmt::Display for DepthError<Id> {
                 write!(f, "depth {depth} exceeds causal count {count} + 1")
             }
             Self::CreateWithPrevEvents => f.write_str("m.room.create has prev_events"),
+            Self::InvalidCreateStateKey => {
+                f.write_str("m.room.create state key is not the empty string")
+            }
             Self::EmptyPrevEvents => f.write_str("non-create event has no prev_events"),
             Self::CreateWithPrevStateEvents => f.write_str("m.room.create has prev_state_events"),
             Self::EmptyPrevStateEvents => {
@@ -251,32 +265,37 @@ pub fn check_depth<E: DagNode>(
 /// Checks the depth rule against an [`EventProvider`] of validated parents.
 ///
 /// This is the homeserver-facing wrapper around [`check_depth`]. A parent that
-/// is absent from the provider yields [`DepthError::MissingPrev`], which means
-/// defer and fetch, not reject. A parent whose depth is `u64::MAX` yields
-/// [`DepthError::Overflow`] and the event is rejected.
+/// is absent from the provider yields [`DepthCheck::Deferred`], which means
+/// fetch and validate the parent before deciding. A parent whose depth is outside `1..=2^53 - 1`
+/// yields [`DepthError::InvalidPrevDepth`], and a parent at `2^53 - 1` yields
+/// [`DepthError::Overflow`]; either rejects the event. An `m.room.create`
+/// event takes the create rule by type alone; a state key other than `""`
+/// yields [`DepthError::InvalidCreateStateKey`].
 ///
 /// # Errors
 ///
-/// See [`DepthError`].
+/// Returns [`DepthError`] for a rejection, or [`DepthCheck::Deferred`] when a
+/// parent is missing.
 pub fn check_event_depth<Id, C, E>(
     event: &E,
     events: &impl EventProvider<Id, C, E>,
-) -> Result<(), DepthError<Id>>
+) -> Result<DepthCheck<Id>, DepthError<Id>>
 where
     Id: EventId,
     C: EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
-    let event_type = event.event_type();
-    check_depth(
-        event,
-        is_msc4511_create(&event_type, event.state_key()),
-        |id| events.get_event(id).map(DagNode::depth),
-    )
-}
-
-fn is_msc4511_create(event_type: &str, state_key: Option<&str>) -> bool {
-    event_type == "m.room.create" && state_key == Some("")
+    let is_create = event.event_type() == "m.room.create";
+    if is_create && event.state_key() != Some("") {
+        return Err(DepthError::InvalidCreateStateKey);
+    }
+    match check_depth(event, is_create, |id| {
+        events.get_event(id).map(DagNode::depth)
+    }) {
+        Ok(()) => Ok(DepthCheck::Valid),
+        Err(DepthError::MissingPrev(id)) => Ok(DepthCheck::Deferred(id)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Checks the single-hop depth rule and the causal-count bound together.
@@ -286,13 +305,13 @@ fn is_msc4511_create(event_type: &str, state_key: Option<&str>) -> bool {
 ///
 /// # Errors
 ///
-/// Returns the [`DepthError`] from [`check_event_depth`] or
-/// [`check_depth_bound`].
+/// Returns the [`DepthError`] from [`check_depth_bound`] or a depth rejection;
+/// returns [`DepthCheck::Deferred`] when a parent is missing.
 pub fn check_event_depth_with_count<Id, C, E>(
     event: &E,
     events: &impl EventProvider<Id, C, E>,
     causal_count: u64,
-) -> Result<(), DepthError<Id>>
+) -> Result<DepthCheck<Id>, DepthError<Id>>
 where
     Id: EventId,
     C: EventContent,
@@ -513,12 +532,59 @@ mod tests {
         );
     }
 
+    fn lean(
+        id: &str,
+        event_type: &str,
+        state_key: Option<&str>,
+        depth: u64,
+        prev: &[&str],
+    ) -> crate::LeanEvent {
+        crate::LeanEvent {
+            event_id: id.into(),
+            event_type: event_type.into(),
+            state_key: state_key.map(Into::into),
+            depth,
+            prev_events: prev.iter().map(|p| (*p).into()).collect(),
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn create_requires_the_empty_state_key() {
-        assert!(is_msc4511_create("m.room.create", Some("")));
-        assert!(!is_msc4511_create("m.room.create", None));
-        assert!(!is_msc4511_create("m.room.create", Some("not-empty")));
-        assert!(!is_msc4511_create("m.room.message", Some("")));
+    fn provider_wrappers_classify_create_and_defer_missing_parents() {
+        let mut events: crate::HashMap<alloc::string::String, crate::LeanEvent> =
+            crate::HashMap::default();
+        let create = lean("c", "m.room.create", Some(""), 1, &[]);
+        assert_eq!(check_event_depth(&create, &events), Ok(DepthCheck::Valid));
+        events.insert("c".into(), create);
+
+        for key in [None, Some("x")] {
+            let bad = lean("b", "m.room.create", key, 1, &[]);
+            assert_eq!(
+                check_event_depth(&bad, &events),
+                Err(DepthError::InvalidCreateStateKey)
+            );
+        }
+        let not_create = lean("n", "m.room.message", Some(""), 1, &[]);
+        assert_eq!(
+            check_event_depth(&not_create, &events),
+            Err(DepthError::EmptyPrevEvents)
+        );
+
+        let child = lean("e", "m.room.message", None, 2, &["c"]);
+        assert_eq!(check_event_depth(&child, &events), Ok(DepthCheck::Valid));
+        assert_eq!(
+            check_event_depth_with_count(&child, &events, 1),
+            Ok(DepthCheck::Valid)
+        );
+        assert_eq!(
+            check_event_depth_with_count(&child, &events, 0),
+            Err(DepthError::CountBound { depth: 2, count: 0 })
+        );
+        let orphan = lean("o", "m.room.message", None, 2, &["gone"]);
+        assert_eq!(
+            check_event_depth_with_count(&orphan, &events, 1),
+            Ok(DepthCheck::Deferred("gone".into()))
+        );
     }
 
     #[test]
