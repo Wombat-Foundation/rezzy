@@ -16,7 +16,7 @@ pub fn keys(seed: u64, count: usize) -> Vec<[u8; 32]> {
     (0..count)
         .map(|_| {
             let mut key = [0_u8; 32];
-            for chunk in key.chunks_exact_mut(8) {
+            for chunk in key.as_chunks_mut::<8>().0 {
                 state ^= state << 13;
                 state ^= state >> 7;
                 state ^= state << 17;

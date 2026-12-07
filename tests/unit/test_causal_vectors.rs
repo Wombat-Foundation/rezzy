@@ -43,7 +43,7 @@ fn hex(hash: &Hash) -> String {
 }
 
 fn unhex(text: &str) -> Vec<u8> {
-    assert!(text.len() % 2 == 0, "odd hex length");
+    assert!(text.len().is_multiple_of(2), "odd hex length");
     (0..text.len())
         .step_by(2)
         .map(|index| {
@@ -306,8 +306,6 @@ fn build_structure_cases() -> Vec<Case> {
     let zero = [0_u8; 32];
     let mut diverging = zero;
     diverging[0] = 0x40;
-    let mut shallow = zero;
-    shallow[0] = 0x80;
     let mut cases = vec![invalid_case(
         "nested-empty",
         &[(key(0xA1), 0)],
@@ -923,7 +921,7 @@ fn causal_multiproof_vectors_match_the_fixture() {
     let Some(JsonValue::Array(cases)) = object.get("cases") else {
         panic!("fixture has no cases");
     };
-    assert!(!cases.is_empty());
+    assert_ne!(cases.len(), 0);
     for case in cases {
         run_json_case(case);
     }

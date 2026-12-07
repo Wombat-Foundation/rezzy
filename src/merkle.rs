@@ -5148,7 +5148,7 @@ pub mod causal {
                 .insert(left_predecessor)
                 .insert(right_predecessor);
             assert_eq!(fork.chains.len(), 2);
-            assert!(!fork.members.is_empty());
+            assert_ne!(fork.members.len(), 0);
             assert!(fork.chains.iter().all(|chain| {
                 chain
                     .inserts
@@ -5271,7 +5271,7 @@ pub mod causal {
                 build_union_witness(&[(maximal_id, left.clone()), (covered_id, right.clone())])
                     .unwrap();
             let fork_expected = left.union(&right).insert(maximal_id).insert(covered_id);
-            assert!(fork.covers.is_empty());
+            assert_eq!(fork.covers.len(), 0);
             let mut missing_trusted = fork.predecessors.clone();
             let maximal_position = missing_trusted
                 .iter()
