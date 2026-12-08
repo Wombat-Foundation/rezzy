@@ -841,7 +841,11 @@ fn test_join_self_only() {
 
 #[test]
 fn test_iterative_auth_chain() {
-    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
     let mut msg = make_event(
         "$msg",
@@ -925,7 +929,11 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
     // than being rejected earlier by Rule 2 for an unrelated reason.
     let room_a = rezzy::RoomId::new("!create");
 
-    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     // create.room_id stays None -- caller never populated it for this event.
 
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
@@ -958,7 +966,11 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
 /// requirement on every event that never populates `room_id` at all.
 #[test]
 fn test_iterative_auth_chain_room_id_none_on_citing_side_is_never_checked() {
-    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     // create.room_id stays None -- caller never populated it for this event.
 
     // Not a create event -- citing *any* m.room.create in auth_events is

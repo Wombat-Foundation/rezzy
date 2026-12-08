@@ -297,52 +297,6 @@ mod state_res_version_gate_tests {
     }
 }
 
-/// Parsed representation of a Matrix room version string that preserves
-/// enough format information to answer event-format capability questions.
-///
-/// [`StateResVersion`] collapses multiple room versions into one variant
-/// (e.g. `V2` covers versions 2–11), which loses the granularity needed to
-/// distinguish v6+ strict-number rules from v2–v5 legacy behavior. This enum
-/// retains either the numeric major version or an explicit named format,
-/// providing a single authoritative capability layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
-pub(crate) enum RoomVersionFormat {
-    /// A known numeric room version: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-    /// or 12 (including the supported "12.1" variant).
-    Numeric(u32),
-    /// The MSC4242 experimental room version (`"org.matrix.msc4242.12"`),
-    /// which uses State DAGs and has its own event format.
-    Msc4242,
-    /// The MSC3389 experimental room version (`"org.matrix.msc3389.10"`):
-    /// room v10 plus relation-preserving redaction (`m.relates_to.rel_type`
-    /// and `m.relates_to.event_id` survive on every event type).
-    Msc3389,
-    /// Rezzy's experimental certified-causal-governance room version.
-    NutraCdo,
-    /// MSC00FC "Cygnus" (`"tk.nutra.cygnus.12"`): room v12 plus
-    /// self-certifying link-chain identities. Base auth and state resolution
-    /// are exactly v12 (`V2_1`); the Cygnus rules are an overlay supplied by
-    /// the caller. Rezzy's redaction table knows only the v12 keys, so Cygnus
-    /// events must be hashed and redacted by the Cygnus verifier, which also
-    /// preserves epoch content and `device_certificate`.
-    Cygnus,
-}
-
-impl RoomVersionFormat {
-    /// Parse a room version string into a [`RoomVersionFormat`].
-    ///
-    /// Only matches the room versions supported by this crate. Unrecognised
-    /// version strings return `None`.
-    ///
-    /// `tk.nutra.msc4511.12` is deliberately not recognised yet: MSC4511 is an
-    /// opt-in checkpoint overlay on v12 state resolution (V2.1), not a
-    /// distinct state-resolution variant. See `docs/unstable_room_versions.md`.
-    #[must_use]
-    fn parse(room_version: &str) -> Option<Self> {
-        crate::basespec::room_versions::lookup(room_version).map(|spec| spec.format)
-    }
-}
-
 /// Returns `true` for MSC00FC auth-event types that participate in the
 /// Cygnus overlay but are not part of the base v12 auth-event whitelist.
 #[must_use]
@@ -423,137 +377,6 @@ impl core::fmt::Display for CanonicalizationError {
 impl From<core::fmt::Error> for CanonicalizationError {
     fn from(_: core::fmt::Error) -> Self {
         Self::FmtError
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod room_version_format_tests {
-    #[test]
-    fn public_capability_wrappers_follow_the_version_boundaries() {
-        use super::{uses_v11_redaction_rules, uses_v12_create_rules};
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"] {
-            assert!(!uses_v11_redaction_rules(v), "{v}");
-            assert!(!uses_v12_create_rules(v), "{v}");
-        }
-        assert!(uses_v11_redaction_rules("11"));
-        assert!(!uses_v12_create_rules("11"));
-        for v in ["12", "12.1", "tk.nutra.cygnus.12"] {
-            assert!(uses_v11_redaction_rules(v), "{v}");
-            assert!(uses_v12_create_rules(v), "{v}");
-        }
-        assert!(!uses_v11_redaction_rules("not-a-version"));
-        assert!(!uses_v12_create_rules(""));
-    }
-
-    use super::{uses_v11_redaction_rules, uses_v12_create_rules, RoomVersionFormat};
-
-    #[test]
-    fn parse_all_known_versions() {
-        let cases: &[(&str, RoomVersionFormat)] = &[
-            ("1", RoomVersionFormat::Numeric(1)),
-            ("2", RoomVersionFormat::Numeric(2)),
-            ("3", RoomVersionFormat::Numeric(3)),
-            ("4", RoomVersionFormat::Numeric(4)),
-            ("5", RoomVersionFormat::Numeric(5)),
-            ("6", RoomVersionFormat::Numeric(6)),
-            ("7", RoomVersionFormat::Numeric(7)),
-            ("8", RoomVersionFormat::Numeric(8)),
-            ("9", RoomVersionFormat::Numeric(9)),
-            ("10", RoomVersionFormat::Numeric(10)),
-            ("11", RoomVersionFormat::Numeric(11)),
-            ("12", RoomVersionFormat::Numeric(12)),
-            ("12.1", RoomVersionFormat::Numeric(12)),
-            ("org.matrix.msc4242.12", RoomVersionFormat::Msc4242),
-            ("org.matrix.msc3389.10", RoomVersionFormat::Msc3389),
-            ("org.matrix.msc4014", RoomVersionFormat::Numeric(10)),
-            ("tk.nutra.cygnus.12", RoomVersionFormat::Cygnus),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                RoomVersionFormat::parse(input),
-                Some(*expected),
-                "parse({input:?}) should be Some({expected:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn cygnus_room_version_resolves_with_v2_1() {
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.12"),
-            Some(super::StateResVersion::V2_1)
-        );
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.2"),
-            None
-        );
-        // The pre-rename identifier is not an alias.
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.1"),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_unrecognised_returns_none() {
-        assert_eq!(RoomVersionFormat::parse(""), None);
-        assert_eq!(RoomVersionFormat::parse("not-a-version"), None);
-        assert_eq!(
-            RoomVersionFormat::parse("12.2"),
-            None,
-            "unknown minor version"
-        );
-        assert_eq!(
-            RoomVersionFormat::parse("6.anything"),
-            None,
-            "unknown minor version"
-        );
-        assert_eq!(
-            RoomVersionFormat::parse("999"),
-            None,
-            "out-of-range version"
-        );
-    }
-
-    #[test]
-    fn strict_numbers_parity() {
-        let strict = |id: &str| {
-            crate::basespec::room_versions::lookup(id)
-                .expect(id)
-                .rules
-                .strict_canonical_numbers
-        };
-        // Pre-v6: no strict numbers.
-        assert!(!strict("1"));
-        assert!(!strict("5"));
-        // v6+: strict numbers.
-        assert!(strict("6"));
-        assert!(strict("11"));
-        assert!(strict("12"));
-        // MSC4242: strict numbers.
-        assert!(strict("org.matrix.msc4242.12"));
-    }
-
-    #[test]
-    fn v11_redaction_rules_parity() {
-        // Pre-v11: no v11 redaction rules.
-        assert!(!uses_v11_redaction_rules("10"));
-        // v11+: v11 redaction rules.
-        assert!(uses_v11_redaction_rules("11"));
-        assert!(uses_v11_redaction_rules("12"));
-        // MSC4242: v11 redaction rules.
-        assert!(uses_v11_redaction_rules("org.matrix.msc4242.12"));
-    }
-
-    #[test]
-    fn v12_create_rules_parity() {
-        // Pre-v12: no v12 create rules.
-        assert!(!uses_v12_create_rules("11"));
-        // v12+: v12 create rules.
-        assert!(uses_v12_create_rules("12"));
-        // MSC4242: v12 create rules.
-        assert!(uses_v12_create_rules("org.matrix.msc4242.12"));
     }
 }
 
@@ -909,15 +732,11 @@ fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
 #[must_use]
 pub(crate) fn hash_base64_engine(room_version: &str) -> base64::engine::GeneralPurpose {
     use base64::engine::{general_purpose::NO_PAD, GeneralPurpose};
-    let is_v3 = room_version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major == 3);
-    let alphabet = if is_v3 {
-        &base64::alphabet::STANDARD
-    } else {
-        &base64::alphabet::URL_SAFE
+    let alphabet = match crate::basespec::room_versions::lookup(room_version)
+        .map(|spec| spec.rules.hash_alphabet)
+    {
+        Some(crate::basespec::room_versions::HashAlphabet::Standard) => &base64::alphabet::STANDARD,
+        _ => &base64::alphabet::URL_SAFE,
     };
     GeneralPurpose::new(alphabet, NO_PAD)
 }
@@ -954,7 +773,7 @@ pub fn redact_json(value: &Value, room_version: &str) -> Value {
 
 /// Returns whether `room_version` is a recognised room version.
 fn is_supported_room_version(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some()
+    crate::basespec::room_versions::lookup(room_version).is_some()
 }
 
 /// Computes the Matrix **reference hash** of a PDU `Value` — the event ID for
@@ -990,16 +809,13 @@ pub fn reference_hash(
     Ok(hash)
 }
 
-/// Classifies versions with a numeric major component at most 2 as using
-/// opaque, server-assigned event IDs. This does not validate the version;
-/// an unparsable major component returns `false`.
+/// Returns `true` for registered room versions whose event IDs are opaque,
+/// server-assigned strings (v1 and v2). Unregistered versions return `false`.
 #[must_use]
 pub fn has_opaque_event_ids(room_version: &str) -> bool {
-    room_version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major <= 2)
+    crate::basespec::room_versions::lookup(room_version).is_some_and(|spec| {
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque
+    })
 }
 
 /// Computes the reference-hash digest after validating the room version.
@@ -1017,7 +833,10 @@ fn reference_hash_digest(
 
     // The Cygnus verifier owns the redaction whitelist for reference hashes;
     // applying the base v11 table here would omit Cygnus epoch fields.
-    if RoomVersionFormat::parse(room_version) == Some(RoomVersionFormat::Cygnus) {
+    if crate::basespec::room_versions::lookup(room_version).is_some_and(|spec| {
+        spec.required_overlays
+            .contains(crate::basespec::room_versions::Overlays::CYGNUS_IDENTITY)
+    }) {
         return Err(alloc::format!(
             "no base reference hash for room version {room_version}: Cygnus events must be hashed by the Cygnus verifier, which preserves epoch content and device_certificate"
         ));
@@ -1510,8 +1329,10 @@ pub fn ingest_events(
     room_version: &str,
     room_id: Option<&str>,
 ) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
-    let derives_event_ids = crate::basespec::room_versions::lookup(room_version)
-        .is_some_and(|spec| spec.rules.reference_hash_event_ids);
+    let derives_event_ids =
+        crate::basespec::room_versions::lookup(room_version).is_some_and(|spec| {
+            spec.rules.event_ids == crate::basespec::room_versions::EventIds::ReferenceHash
+        });
     let shared_room_id = room_id.map(RoomId::new);
     let mut events: Vec<LeanEvent<String, Value, String>> = Vec::with_capacity(pdus.len());
     for pdu in pdus {
@@ -3104,7 +2925,7 @@ fn room_version_is_v11_or_later(room_version: &str) -> bool {
 
 /// Returns `true` if the room version requires strict canonical JSON numbers.
 ///
-/// Delegates to `RoomVersionFormat::requires_strict_canonical_numbers` for
+/// Delegates to `Rules::strict_canonical_numbers` for
 /// the authoritative capability check, falling back to `false` for
 /// unparsable version strings.
 /// Returns `true` when events in `room_version` must use Matrix canonical JSON
@@ -3130,15 +2951,13 @@ fn room_version_is_v6_or_later(room_version: &str) -> bool {
 /// wire-level identifier, not just the broader state-resolution capability
 /// bucket.
 fn is_msc4242_room_version(room_version: &str) -> bool {
-    matches!(
-        RoomVersionFormat::parse(room_version),
-        Some(RoomVersionFormat::Msc4242)
-    )
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.id == "org.matrix.msc4242.12")
 }
 
 /// Returns `true` if the room version uses v12 create-event rules.
 ///
-/// Delegates to [`RoomVersionFormat::uses_v12_create_rules`] for the
+/// Delegates to `Rules::create_rules_v12` for the
 /// authoritative capability check, falling back to `false` for unparsable
 /// version strings.
 fn room_version_is_v12_or_later(room_version: &str) -> bool {
@@ -4623,7 +4442,7 @@ mod canonical_parity_tests {
     }
 
     /// MSC4242 room version (`"org.matrix.msc4242.12"`) maps to
-    /// [`RoomVersionFormat::Msc4242`], so `room_version_is_v6_or_later`
+    /// the MSC4242 wire id, so `room_version_is_v6_or_later`
     /// enables strict canonical-number validation. A fractional number in an
     /// MSC4242 event must produce an `Err` from `compute_content_hash`, while
     /// valid integers must succeed.

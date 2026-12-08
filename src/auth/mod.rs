@@ -2344,8 +2344,8 @@ fn auth_types_for_event_core<'a>(
     // only: an unregistered label is not a licence to fall back to the
     // caller's resolver choice.
     let declared = crate::basespec::room_versions::lookup(room_version);
-    let create_citation_forbidden = declared
-        .is_some_and(|spec| spec.rules.create_citation_forbidden);
+    let create_citation_forbidden =
+        declared.is_some_and(|spec| spec.rules.create_citation_forbidden);
     if !create_citation_forbidden {
         auth_types.push((M_ROOM_CREATE, ""));
     }

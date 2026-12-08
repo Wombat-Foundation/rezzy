@@ -14,7 +14,7 @@
 //! experimental formats stay physically separate. [`lookup`] is the one entry
 //! point and falls back to that module.
 
-use super::rezzy_types::{RoomVersionFormat, StateResVersion};
+use super::rezzy_types::StateResVersion;
 
 /// Stability tier of a room version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,24 @@ pub enum Stability {
     Stable,
     /// Experimental, non-spec, or rezzy-internal.
     Experimental,
+}
+
+/// How event IDs are produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventIds {
+    /// Server-assigned opaque strings (`$localpart:domain`); room versions 1–2.
+    Opaque,
+    /// Reference hash of the redacted PDU, computed by the receiver.
+    ReferenceHash,
+}
+
+/// The base64 alphabet used for hash encodings (both unpadded).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HashAlphabet {
+    /// Standard alphabet; room version 3 only.
+    Standard,
+    /// URL-safe alphabet; room versions 4 and later.
+    UrlSafe,
 }
 
 /// Which redaction table a room version uses.
@@ -107,12 +125,14 @@ pub struct MissingOverlays(pub Overlays);
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rules {
+    /// How event IDs are produced.
+    pub event_ids: EventIds,
+    /// Base64 alphabet for reference hashes and content hashes.
+    pub hash_alphabet: HashAlphabet,
     /// Strict canonical JSON numbers (v6+).
     pub strict_canonical_numbers: bool,
     /// Redaction table in force.
     pub redaction: RedactionProfile,
-    /// Event IDs are reference hashes rather than PDU-supplied (v3+).
-    pub reference_hash_event_ids: bool,
     /// A v11+ PDU must carry a top-level `room_id`.
     pub create_room_id_required: bool,
     /// v12+ create-event rules (create redaction, auth-event set).
@@ -140,8 +160,6 @@ pub struct Rules {
 pub struct RoomVersionSpec {
     /// Wire version string.
     pub id: &'static str,
-    /// Event-format capabilities that are not rule booleans.
-    pub(crate) format: RoomVersionFormat,
     /// Stability tier.
     pub stability: Stability,
     /// Resolver algorithm.
@@ -181,9 +199,10 @@ impl RoomVersionSpec {
 }
 
 const NO_V12: Rules = Rules {
+    event_ids: EventIds::Opaque,
+    hash_alphabet: HashAlphabet::UrlSafe,
     strict_canonical_numbers: false,
     redaction: RedactionProfile::V1,
-    reference_hash_event_ids: false,
     create_room_id_required: false,
     create_rules_v12: false,
     create_citation_forbidden: false,
@@ -197,16 +216,22 @@ const NO_V12: Rules = Rules {
 };
 
 const RULES_V1: Rules = NO_V12;
+const RULES_V2: Rules = NO_V12;
+const RULES_V3: Rules = Rules {
+    event_ids: EventIds::ReferenceHash,
+    hash_alphabet: HashAlphabet::Standard,
+    ..RULES_V2
+};
 
-const RULES_V2: Rules = Rules {
-    reference_hash_event_ids: true,
-    ..RULES_V1
+const RULES_V4: Rules = Rules {
+    hash_alphabet: HashAlphabet::UrlSafe,
+    ..RULES_V3
 };
 
 const RULES_V6: Rules = Rules {
     strict_canonical_numbers: true,
     redaction: RedactionProfile::V6,
-    ..RULES_V2
+    ..RULES_V4
 };
 
 const RULES_V8: Rules = Rules {
@@ -245,13 +270,6 @@ pub const fn rules_v12() -> Rules {
     }
 }
 
-/// Rules for the v12 create-event family, without changing resolver or
-/// overlay axes.
-#[must_use]
-pub const fn rules_v12_family() -> Rules {
-    rules_v12()
-}
-
 /// Rules for the MSC3389 format: v10 base with its own redaction profile.
 #[must_use]
 pub const fn rules_msc3389() -> Rules {
@@ -265,14 +283,12 @@ const V12: Rules = rules_v12();
 
 const fn spec(
     id: &'static str,
-    format: RoomVersionFormat,
     resolver: StateResVersion,
     rules: Rules,
     required_overlays: Overlays,
 ) -> RoomVersionSpec {
     RoomVersionSpec {
         id,
-        format,
         stability: Stability::Stable,
         resolver,
         rules,
@@ -280,105 +296,28 @@ const fn spec(
     }
 }
 
-const fn numeric(n: u32) -> RoomVersionFormat {
-    RoomVersionFormat::Numeric(n)
-}
-
 // `spec` is `const`, so these rows are compiled into the binary without any
 // runtime allocation. Experimental rows are appended by
 // `crate::unstable::room_versions`.
 static STABLE: &[RoomVersionSpec] = &[
-    spec(
-        "1",
-        numeric(1),
-        StateResVersion::V1,
-        RULES_V1,
-        Overlays::NONE,
-    ),
-    spec(
-        "2",
-        numeric(2),
-        StateResVersion::V2,
-        RULES_V2,
-        Overlays::NONE,
-    ),
-    spec(
-        "3",
-        numeric(3),
-        StateResVersion::V2,
-        RULES_V2,
-        Overlays::NONE,
-    ),
-    spec(
-        "4",
-        numeric(4),
-        StateResVersion::V2,
-        RULES_V2,
-        Overlays::NONE,
-    ),
-    spec(
-        "5",
-        numeric(5),
-        StateResVersion::V2,
-        RULES_V2,
-        Overlays::NONE,
-    ),
-    spec(
-        "6",
-        numeric(6),
-        StateResVersion::V2,
-        RULES_V6,
-        Overlays::NONE,
-    ),
-    spec(
-        "7",
-        numeric(7),
-        StateResVersion::V2,
-        RULES_V6,
-        Overlays::NONE,
-    ),
-    spec(
-        "8",
-        numeric(8),
-        StateResVersion::V2,
-        RULES_V8,
-        Overlays::NONE,
-    ),
-    spec(
-        "9",
-        numeric(9),
-        StateResVersion::V2,
-        RULES_V9,
-        Overlays::NONE,
-    ),
-    spec(
-        "10",
-        numeric(10),
-        StateResVersion::V2,
-        RULES_V10,
-        Overlays::NONE,
-    ),
+    spec("1", StateResVersion::V1, RULES_V1, Overlays::NONE),
+    spec("2", StateResVersion::V2, RULES_V2, Overlays::NONE),
+    spec("3", StateResVersion::V2, RULES_V3, Overlays::NONE),
+    spec("4", StateResVersion::V2, RULES_V4, Overlays::NONE),
+    spec("5", StateResVersion::V2, RULES_V4, Overlays::NONE),
+    spec("6", StateResVersion::V2, RULES_V6, Overlays::NONE),
+    spec("7", StateResVersion::V2, RULES_V6, Overlays::NONE),
+    spec("8", StateResVersion::V2, RULES_V8, Overlays::NONE),
+    spec("9", StateResVersion::V2, RULES_V9, Overlays::NONE),
+    spec("10", StateResVersion::V2, RULES_V10, Overlays::NONE),
     spec(
         "org.matrix.msc4014",
-        numeric(10),
         StateResVersion::V2,
         RULES_V10,
         Overlays::NONE,
     ),
-    spec(
-        "11",
-        numeric(11),
-        StateResVersion::V2,
-        RULES_V11,
-        Overlays::NONE,
-    ),
-    spec(
-        "12",
-        numeric(12),
-        StateResVersion::V2_1,
-        V12,
-        Overlays::NONE,
-    ),
+    spec("11", StateResVersion::V2, RULES_V11, Overlays::NONE),
+    spec("12", StateResVersion::V2_1, V12, Overlays::NONE),
 ];
 
 /// Looks up a wire room-version string.
@@ -520,7 +459,8 @@ mod tests {
             );
             assert_eq!(spec.rules.redaction, row.redaction, "{}", row.id);
             assert_eq!(
-                spec.rules.reference_hash_event_ids, row.ref_hash,
+                spec.rules.event_ids == EventIds::ReferenceHash,
+                row.ref_hash,
                 "{}",
                 row.id
             );
@@ -571,6 +511,6 @@ mod tests {
         assert!(!rules.strict_canonical_numbers);
         assert!(!rules.create_rules_v12);
         assert!(!rules.creator_infinite_power);
-        assert!(!rules.reference_hash_event_ids);
+        assert_eq!(rules.event_ids, EventIds::Opaque);
     }
 }
