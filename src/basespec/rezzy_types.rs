@@ -98,11 +98,22 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 /// | [`V1`](Self::V1) | 1 | Depth-based topological sort, all `m.room.member` events are power events. |
 /// | [`V2`](Self::V2) | 2–11 | Reverse topological power ordering via Kahn's algorithm, mainline sort. |
 /// | [`V2_1`](Self::V2_1) | 12+ ([MSC4297]) | Empty initial state for iterative auth checks; full conflicted set widened to include the conflicted state subgraph. |
-/// | [`V2_1_1`](Self::V2_1_1) | — (rezzy-internal) | Ban evasion fix: resolved-state screening pass + power-phase local-auth gating, beyond what V2.1/MSC4297 itself specifies. |
-/// | [`V2_2`](Self::V2_2) | — (rezzy-internal) | Reserved for State DAGs ([MSC4242]). |
+/// | [`V2_1_1`](Self::V2_1_1) | — (unstable, rezzy-internal) | Experimental ban-evasion variant: resolved-state screening pass + power-phase local-auth gating, beyond what V2.1/MSC4297 itself specifies. |
+/// | [`V2_2`](Self::V2_2) | — (unstable) | Experimental State DAGs ([MSC4242]) implementation. |
+/// | [`V3`](Self::V3) | `tk.nutra.cdo.12` (unstable) | Experimental Rezzy-specific causal governance. |
 ///
 /// [MSC4297]: https://github.com/matrix-org/matrix-spec-proposals/pull/4297
 /// [MSC4242]: https://github.com/matrix-org/matrix-spec-proposals/pull/4242
+///
+/// ## Stability
+///
+/// Only [`V1`](Self::V1), [`V2`](Self::V2) and [`V2_1`](Self::V2_1) are
+/// stable. [`V2_1_1`](Self::V2_1_1), [`V2_2`](Self::V2_2) and
+/// [`V3`](Self::V3) are experimental and are not part of any accepted Matrix
+/// specification. Behavior that can live in its own module is under
+/// [`crate::unstable`]; remaining version-specific branches are tracked in
+/// `docs/tech_debt.md`. See `docs/unstable_room_versions.md` for the status
+/// table and review policy.
 ///
 /// ## Redaction preserved keys
 ///
@@ -128,11 +139,11 @@ pub enum StateResVersion {
     V2,
     /// State Resolution V2.1 — [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
     V2_1,
-    /// State Resolution V2.1.1 — experimental algo (restricts power-phase supplementation).
+    /// Unstable experimental State Resolution V2.1.1 variant (restricts power-phase supplementation).
     V2_1_1,
-    /// State Resolution V2.2 — reserved for State DAGs ([MSC4242](https://github.com/matrix-org/matrix-spec-proposals/pull/4242)).
+    /// Unstable experimental State Resolution V2.2 for State DAGs ([MSC4242](https://github.com/matrix-org/matrix-spec-proposals/pull/4242)).
     V2_2,
-    /// Rezzy V3 — certified causal governance for `tk.nutra.cdo.12`.
+    /// Unstable experimental Rezzy V3 — certified causal governance for `tk.nutra.cdo.12`.
     V3,
 }
 
@@ -332,6 +343,10 @@ impl RoomVersionFormat {
     ///
     /// Only matches the room versions supported by this crate. Unrecognised
     /// version strings return `None`.
+    ///
+    /// `tk.nutra.msc4511.12` is deliberately not recognised yet: MSC4511 is an
+    /// opt-in checkpoint overlay on v12 state resolution (V2.1), not a
+    /// distinct state-resolution variant. See `docs/unstable_room_versions.md`.
     #[must_use]
     fn parse(room_version: &str) -> Option<Self> {
         match room_version {

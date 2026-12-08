@@ -3,8 +3,9 @@
 Matrix state resolution engine, in Rust. `no_std` core, synchronous by design,
 no I/O.
 
-Reference implementation of state resolution `v2`, `v2.1` and `v2.1.1`, plus
-experimental V2.2 ([MSC4242]).
+Reference implementation of state resolution `v2` and `v2.1`. The additional
+`v2.1.1`, `v2.2`, and Rezzy `v3` paths are experimental and unstable; their
+presence in this crate does not make them supported stable behavior.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/gamesguru/rezzy/rust.yml?branch=master&label=CI)](https://github.com/gamesguru/rezzy/actions/workflows/rust.yml)
 [![codecov](https://codecov.io/gh/gamesguru/rezzy/graph/badge.svg)](https://codecov.io/gh/gamesguru/rezzy)
@@ -27,11 +28,30 @@ experimental V2.2 ([MSC4242]).
 |          7–10           |        V2        | Knocking, restricted joins                |
 |           11            |        V2        | Redaction rules update                    |
 |         **12**          |     **V2.1**     | [MSC4297] — conflicted subgraph expansion |
-| _org.matrix.msc4242_ \* |      _V2.2_      | Experimental — State DAGs ([MSC4242])     |
+|        _12.1_ \*        |     _V2.1.1_     | Experimental resolver variant             |
+| _org.matrix.msc4242_ \* |      _V2.2_      | Unstable — State DAGs ([MSC4242])         |
+| _tk.nutra.cygnus.12_ \* | _V2.1_ + overlay | Unstable MSC00FC overlay (experimental)   |
+| _tk.nutra.msc4511.12_ \* | _V2.1_ + checkpoint | Unstable MSC4511C target profile      |
+|  _tk.nutra.cdo.12_ \*   |       _V3_       | Unstable Rezzy-specific experimental path |
 
 <!-- markdownlint-enable MD013 -->
 
 > \* Experimental or legacy; not actively supported.
+
+`V2.1.1`, `V2.2`, the Cygnus overlay, and `V3` are unstable development paths.
+In particular, `V2.1.1` is not the stable MSC4297 `V2.1` algorithm, `V2.2`
+implements a proposed State DAG design, Cygnus is an experimental identity
+overlay, and `V3` is specific to the experimental `tk.nutra.cdo.12` room
+version. Do not treat these algorithms, room-version admission, or their auth
+behavior as supported stable interfaces.
+
+Unstable code is separated by **source location**, not by Cargo features: the V3
+resolver and the retired CDO filter live under `src/unstable/cdo/` and are
+reached as `rezzy::unstable::cdo::…`. `V2.1.1`, `V2.2` and the Cygnus overlay
+are not fully separated yet and still have inline branches in shared modules;
+that migration is tracked in `docs/tech_debt.md`. See
+[`docs/unstable_room_versions.md`](docs/unstable_room_versions.md) for the
+status table and review policy.
 
 ## Input and trust contract
 
