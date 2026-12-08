@@ -915,7 +915,10 @@ mod tests {
             event_type: M_ROOM_CREATE.into(),
             state_key: Some(String::new()),
             sender: "@creator:example.com".into(),
-            content: crate::json!({ "creator": "@creator:example.com" }),
+            content: crate::json!({
+                "creator": "@creator:example.com",
+                "room_version": "tk.nutra.cdo.12",
+            }),
             ..Default::default()
         }
     }

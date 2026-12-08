@@ -293,17 +293,36 @@ where
     }
 }
 
-/// Get the numeric room version from the create event in state.
+/// Rule capabilities for the room's declared version.
 ///
-/// Returns 1 if the `room_version` field is absent (room V1 didn't have it).
+/// Falls back to the historical v1 default when `m.room.create` or its
+/// `room_version` field is absent, matching `room_version_str_or_v1`.
+fn declared_rules<Id, C, E, S>(
+    state: &S,
+) -> Result<&'static crate::basespec::room_versions::Rules, AuthError<Id>>
+where
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+    S: StateProvider<Id, C, E>,
+{
+    let id = room_version_str_or_v1(state)?;
+    crate::basespec::room_versions::lookup(id)
+        .map(|spec| &spec.rules)
+        .ok_or_else(|| {
+            AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            )
+        })
+}
+
+/// Rule capabilities for the declared version, requiring a create event.
 ///
-/// # Errors
-///
-/// Returns [`AuthError::MissingCreate`] when the `m.room.create` event is not
-/// present. Join/knock partial-state handling uses the literal-version helper
-/// below, so it can retain its protocol-defined v1 fallback without weakening
-/// power-level authorization.
-fn get_room_version_num<Id, C, E, S>(state: &S) -> Result<u32, AuthError<Id>>
+/// This preserves the previous `get_room_version_num` contract for call sites
+/// where a missing create is a hard error (power-level and membership rules).
+fn declared_rules_require_create<Id, C, E, S>(
+    state: &S,
+) -> Result<&'static crate::basespec::room_versions::Rules, AuthError<Id>>
 where
     Id: EventId,
     C: EventContent,
@@ -313,37 +332,22 @@ where
     let Some(create) = state.get_event(M_ROOM_CREATE, "") else {
         return Err(AuthError::MissingCreate);
     };
-    let Some(v) = create.content().get_room_version() else {
-        return Ok(1);
+    let Some(id) = create.content().get_room_version() else {
+        if create.content().has_malformed_room_version() {
+            return Err(AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            ));
+        }
+        // A create event without `room_version` is the historical v1 default.
+        return Ok(crate::basespec::room_versions::v1_default_rules());
     };
-    if StateResVersion::from_room_version(v).is_none() {
-        return Err(AuthError::InvalidSyntax(
-            "m.room.create content.room_version is not a recognised room version".into(),
-        ));
-    }
-    if let Ok(num) = v.parse::<u32>() {
-        return Ok(num);
-    }
-    if StateResVersion::from_room_version(v).is_some_and(|r| r.is_v2_1_plus()) {
-        return Ok(12);
-    }
-    // A create event without `room_version` is the historical v1 default.
-    Ok(1)
-}
-
-/// Returns whether the room's explicit version supports a feature introduced
-/// in `minimum_version`.
-fn room_version_at_least<Id, C, E, S>(
-    state: &S,
-    minimum_version: u32,
-) -> Result<bool, AuthError<Id>>
-where
-    Id: EventId,
-    C: EventContent,
-    E: EventLike<Id = Id, Content = C>,
-    S: StateProvider<Id, C, E>,
-{
-    Ok(get_room_version_num(state)? >= minimum_version)
+    crate::basespec::room_versions::lookup(id)
+        .map(|spec| &spec.rules)
+        .ok_or_else(|| {
+            AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            )
+        })
 }
 
 /// Returns a present, supported create-event room version, or `None` for the
@@ -706,12 +710,11 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
             M_ROOM_JOIN_RULES,
             M_ROOM_THIRD_PARTY_INVITE,
         ];
-        let cygnus_overlay = crate::basespec::rezzy_types::uses_principal_identifiers(
-            room_version_str_or_v1(state)?,
-        );
+        let declared = declared_rules(state)?;
+        let cygnus_overlay = declared.principal_identifiers;
 
         // Rule 2.4 (V1–V11): auth_events must contain m.room.create
-        if !version.is_v2_1_plus() {
+        if !declared.create_citation_forbidden {
             let Some(create_ev) = state.get_event(M_ROOM_CREATE, "") else {
                 return Err(AuthError::InvalidSyntax(
                     "missing m.room.create in room state (cannot validate auth_events for v1-v11)"
@@ -747,7 +750,7 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
 
             let auth_type = auth_ev.event_type();
 
-            if version.is_v2_1_plus() && auth_type == M_ROOM_CREATE {
+            if declared.create_citation_forbidden && auth_type == M_ROOM_CREATE {
                 return Err(AuthError::InvalidSyntax(
                     "referencing m.room.create in auth_events is forbidden in room v12+".into(),
                 ));
@@ -907,16 +910,11 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
     if event_type == M_ROOM_POWER_LEVELS {
         let new_content = event.content();
 
-        let is_v12_plus = matches!(
-            version,
-            StateResVersion::V2_1
-                | StateResVersion::V2_1_1
-                | StateResVersion::V2_2
-                | StateResVersion::V3
-        );
+        let rules = declared_rules_require_create(state)?;
+        let is_v12_plus = rules.rule_10_4;
 
         // Rules 10.1–10.3 were added in room version 10.
-        let is_room_v10_plus = get_room_version_num(state)? >= 10;
+        let is_room_v10_plus = rules.pl_rules_v10;
 
         if is_room_v10_plus {
             // Rule 10.1 (V10+): Scalar PL properties must be integers.
@@ -1863,8 +1861,9 @@ fn check_join_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content 
         .and_then(EventLike::get_join_rule)
         .unwrap_or(RULE_INVITE); // Default to invite
 
-    let supports_restricted = room_version_at_least(state, 8)?;
-    let supports_knock_restricted = room_version_at_least(state, 10)?;
+    let rules = declared_rules_require_create(state)?;
+    let supports_restricted = rules.restricted_join;
+    let supports_knock_restricted = rules.knock_restricted;
 
     let is_creator = state
         .get_event(M_ROOM_CREATE, "")
@@ -1973,7 +1972,7 @@ fn check_knock_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content
         .and_then(EventLike::get_join_rule)
         .unwrap_or(RULE_INVITE);
 
-    let supports_knock_restricted = room_version_at_least(state, 10)?;
+    let supports_knock_restricted = declared_rules_require_create(state)?.knock_restricted;
     if join_rule != RULE_KNOCK && !(join_rule == RULE_KNOCK_RESTRICTED && supports_knock_restricted)
     {
         return Err(not_member(event.sender(), event.event_id()));
@@ -2332,7 +2331,7 @@ fn auth_types_for_event_core<'a>(
     membership: Option<&str>,
     third_party_invite_token: Option<&'a str>,
     join_authorised_via_users_server: Option<&'a str>,
-    version: StateResVersion,
+    _version: StateResVersion,
     room_version: &str,
 ) -> Vec<(&'static str, &'a str)> {
     let mut auth_types = Vec::new();
@@ -2341,8 +2340,13 @@ fn auth_types_for_event_core<'a>(
         return auth_types;
     }
 
-    // V2.1+ omits m.room.create from auth events (spec change)
-    if !version.is_v2_1_plus() {
+    // v12+ omits m.room.create from auth events. Follow the declared version
+    // only: an unregistered label is not a licence to fall back to the
+    // caller's resolver choice.
+    let declared = crate::basespec::room_versions::lookup(room_version);
+    let create_citation_forbidden = declared
+        .is_some_and(|spec| spec.rules.create_citation_forbidden);
+    if !create_citation_forbidden {
         auth_types.push((M_ROOM_CREATE, ""));
     }
     auth_types.push((M_ROOM_MEMBER, sender));
@@ -2372,15 +2376,7 @@ fn auth_types_for_event_core<'a>(
         // `StateResVersion::V2` covers v2–11 and cannot express "v8+", so a
         // pre-v8 join that (maliciously or erroneously) carries the field must
         // not be made to require an authorising member the v2–7 rules don't.
-        if membership == Some(MEM_JOIN)
-            && (room_version
-                .split('.')
-                .next()
-                .and_then(|m| m.parse::<u32>().ok())
-                .is_some_and(|major| major >= 8)
-                || StateResVersion::from_room_version(room_version)
-                    .is_some_and(|v| v.is_v2_1_plus()))
-        {
+        if membership == Some(MEM_JOIN) && declared.is_some_and(|spec| spec.rules.restricted_join) {
             if let Some(authorising_user) = join_authorised_via_users_server {
                 auth_types.push((M_ROOM_MEMBER, authorising_user));
             }

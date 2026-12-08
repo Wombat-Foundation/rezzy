@@ -18,3 +18,4 @@
 
 pub mod cdo;
 pub mod msc4511;
+pub mod room_versions;

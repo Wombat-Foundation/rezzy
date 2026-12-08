@@ -841,7 +841,7 @@ fn test_join_self_only() {
 
 #[test]
 fn test_iterative_auth_chain() {
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
     let mut msg = make_event(
         "$msg",
@@ -925,7 +925,7 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
     // than being rejected earlier by Rule 2 for an unrelated reason.
     let room_a = rezzy::RoomId::new("!create");
 
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
     // create.room_id stays None -- caller never populated it for this event.
 
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
@@ -958,7 +958,7 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
 /// requirement on every event that never populates `room_id` at all.
 #[test]
 fn test_iterative_auth_chain_room_id_none_on_citing_side_is_never_checked() {
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create("$create", "@alice:example.com", json!({"room_version": "12"}));
     // create.room_id stays None -- caller never populated it for this event.
 
     // Not a create event -- citing *any* m.room.create in auth_events is
@@ -1724,15 +1724,23 @@ fn test_msc4289_v2_creator_gets_pl_100_not_max() {
         .is_err(),
         "V2 creator (PL 100) should NOT be able to ban (requires PL 150)"
     );
+    // The creator's implicit infinite power follows the declared room version,
+    // not the resolver the caller picks.
+    insert_create(
+        &mut state,
+        "$create",
+        "@creator:example.com",
+        json!({"room_version": "12"}),
+    );
     assert!(
         check_auth(
             &ban_event,
             &state,
-            rezzy::basespec::rezzy_types::StateResVersion::V2_1,
+            rezzy::basespec::rezzy_types::StateResVersion::V2,
             None
         )
         .is_ok(),
-        "V2.1 creator (MAX_POWER_LEVEL) should be able to ban (requires PL 150)"
+        "a v12 creator (MAX_POWER_LEVEL) should be able to ban (requires PL 150)"
     );
 }
 
@@ -1771,16 +1779,25 @@ fn test_msc4289_v2_additional_creators_ignored() {
         "V2 should ignore additional_creators — user should have PL 0 and fail kick"
     );
 
-    // Same kick should SUCCEED in V2.1
+    // Same kick should SUCCEED once the room declares v12.
+    insert_create(
+        &mut state,
+        "$create",
+        "@creator:example.com",
+        json!({
+            "room_version": "12",
+            "additional_creators": ["@additional:example.com"]
+        }),
+    );
     assert!(
         check_auth(
             &kick_event,
             &state,
-            rezzy::basespec::rezzy_types::StateResVersion::V2_1,
+            rezzy::basespec::rezzy_types::StateResVersion::V2,
             None
         )
         .is_ok(),
-        "V2.1 should honor additional_creators — user should have MAX_POWER_LEVEL"
+        "a v12 room should honor additional_creators — user should have MAX_POWER_LEVEL"
     );
 }
 
@@ -1885,7 +1902,7 @@ fn test_auth_types_for_event() {
         None,
         &json!({}),
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(!types.contains(&("m.room.create".to_string(), String::new())));
 
@@ -1903,7 +1920,7 @@ fn test_auth_types_for_event() {
         Some("@bob:x.com"),
         &content,
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(types.contains(&("m.room.member".to_string(), "@bob:x.com".to_string())));
     assert!(types.contains(&("m.room.join_rules".to_string(), String::new())));
@@ -1929,7 +1946,7 @@ fn test_auth_types_for_event() {
         Some("@bob:x.com"),
         &invite_content,
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(types.contains(&(
         "m.room.third_party_invite".to_string(),
@@ -3994,7 +4011,7 @@ fn test_rule_2_2_absent_from_state_not_required() {
 #[test]
 fn test_rule_2_2_invalid_auth_event_type_and_v12_create() {
     let mut state = RoomState::new();
-    let create_ev = make_create("$c", "@admin:example.com", json!({}));
+    let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "11"}));
     insert_event(&mut state, M_ROOM_CREATE, "", create_ev.clone());
 
     let msg_as_auth = make_event(
@@ -4024,7 +4041,14 @@ fn test_rule_2_2_invalid_auth_event_type_and_v12_create() {
         "Unexpected event type in auth_events must be rejected, got {res:?}"
     );
 
-    // In V12+ (V2_1), referencing m.room.create in auth_events is forbidden
+    // In V12+, referencing m.room.create in auth_events is forbidden.
+    // Declare the room version so the rule follows the room, not the resolver.
+    insert_event(
+        &mut state,
+        M_ROOM_CREATE,
+        "",
+        make_create("$c", "@admin:example.com", json!({"room_version": "12"})),
+    );
     let mut msg_v12 = make_event(
         "$msg2",
         "m.room.name",

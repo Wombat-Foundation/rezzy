@@ -40,6 +40,12 @@ fn create_for(sender: &str) -> LeanEvent {
     }
 }
 
+fn create_for_v12(sender: &str) -> LeanEvent {
+    let mut create = create_for(sender);
+    create.content = rezzy::json!({ "room_version": "12" });
+    create
+}
+
 fn join_rules_for(
     event_id: &str,
     sender: &str,
@@ -676,7 +682,7 @@ fn test_kahn_tiebreak_mods_banning_each_other() {
 
 #[test]
 fn test_v2_1_1_cve_demotion_evasion() {
-    let create_ev = create_for("@alice:example.com");
+    let create_ev = create_for_v12("@alice:example.com");
 
     // Alice makes Eve an Admin (PL 100)
     let pl_promo = power_levels(
@@ -823,7 +829,7 @@ fn bob_ban_concurrent_change_fixture(
     HashMap<String, LeanEvent>,
     LeanEvent,
 ) {
-    let create_ev = create_for("@alice:example.com");
+    let create_ev = create_for_v12("@alice:example.com");
     let pl_ev = power_levels(
         "$pl",
         "@alice:example.com",

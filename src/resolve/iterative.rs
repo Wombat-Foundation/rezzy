@@ -1833,7 +1833,7 @@ mod tests {
                 "m.room.create",
                 "",
                 A,
-                crate::json!({"creator": "@alice:example.com"}),
+                crate::json!({"creator": "@alice:example.com", "room_version": "12"}),
                 &[],
                 1,
             ),

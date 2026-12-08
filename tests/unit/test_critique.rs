@@ -276,7 +276,7 @@ fn assert_benign_join_pair(jsonl_filename: &str) -> (ResolvedStateMap, EventMap)
 fn test_dueling_admins_backdated_kick(version: StateResVersion) {
     let events = utils::parse_jsonl_events(
         r#"
-        {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@creator:example.com","origin_server_ts":0,"content":{"creator":"@creator:example.com","room_version":"10"}}
+        {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@creator:example.com","origin_server_ts":0,"content":{"creator":"@creator:example.com","room_version":"12"}}
         {"event_id":"$creator_join","type":"m.room.member","state_key":"@creator:example.com","sender":"@creator:example.com","origin_server_ts":1,"content":{"membership":"join"},"auth_events":["$create"]}
         {"event_id":"$a_join","type":"m.room.member","state_key":"@a:example.com","sender":"@a:example.com","origin_server_ts":2,"content":{"membership":"join"},"auth_events":["$create"]}
         {"event_id":"$b_join","type":"m.room.member","state_key":"@b:example.com","sender":"@b:example.com","origin_server_ts":3,"content":{"membership":"join"},"auth_events":["$create"]}

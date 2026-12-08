@@ -24,17 +24,17 @@ use crate::basespec::rezzy_types::{EventContent, EventLike, StateResVersion};
 pub fn get_sender_power_level<Id, C: EventContent, E: EventLike<Id = Id, Content = C>>(
     sender: &str,
     state: &impl StateProvider<Id, C, E>,
-    version: StateResVersion,
+    _version: StateResVersion,
 ) -> i64 {
-    // V12+ (MSC4289): creators have spec-mandated infinite power level,
-    // immutable and not representable in the PL event.
-    if matches!(
-        version,
-        StateResVersion::V2_1
-            | StateResVersion::V2_1_1
-            | StateResVersion::V2_2
-            | StateResVersion::V3
-    ) {
+    // v12+ (MSC4289): creators have spec-mandated infinite power level,
+    // immutable and not representable in the PL event. Keyed on the version
+    // the create event declares, not the caller's resolver choice.
+    let declared_v12_plus = state
+        .get_event(M_ROOM_CREATE, "")
+        .and_then(|create| create.content().get_room_version())
+        .and_then(crate::basespec::room_versions::lookup)
+        .is_some_and(|spec| spec.rules.creator_infinite_power);
+    if declared_v12_plus {
         if let Some(create_event) = state.get_event(M_ROOM_CREATE, "") {
             let is_creator =
                 create_event.sender() == sender || create_event.has_additional_creator(sender);

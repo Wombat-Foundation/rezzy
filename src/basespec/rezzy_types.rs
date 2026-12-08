@@ -184,28 +184,18 @@ impl From<&StateResVersion> for crate::json::Value {
 }
 
 impl StateResVersion {
-    /// Map a Matrix room version string (e.g. `"10"`, `"12"`) to the corresponding
-    /// state resolution algorithm version.
+    /// Maps a Matrix room version string (e.g. `"10"`, `"12"`) to the
+    /// corresponding state resolution algorithm version.
+    ///
+    /// This is the resolver axis of
+    /// [`crate::basespec::room_versions::RoomVersionSpec`]; the room's auth and
+    /// redaction rules live on [`RoomVersionSpec::rules`](crate::basespec::room_versions::RoomVersionSpec::rules)
+    /// and must be asked for separately.
     ///
     /// Returns `None` for unrecognized room versions.
-    ///
-    /// Delegates to the crate-internal `RoomVersionFormat::parse` as the
-    /// single source of truth for which room versions are supported.
     #[must_use]
     pub fn from_room_version(ver: &str) -> Option<Self> {
-        let format = RoomVersionFormat::parse(ver)?;
-        Some(match format {
-            RoomVersionFormat::Numeric(1) => Self::V1,
-            RoomVersionFormat::Numeric(2..=11) | RoomVersionFormat::Msc3389 => Self::V2,
-            RoomVersionFormat::Numeric(12) if ver == "12.1" => Self::V2_1_1,
-            RoomVersionFormat::Numeric(12) | RoomVersionFormat::Cygnus => Self::V2_1,
-            RoomVersionFormat::Msc4242 => Self::V2_2,
-            RoomVersionFormat::NutraCdo => Self::V3,
-            // Numeric(12) is the only other numeric variant; covered above.
-            RoomVersionFormat::Numeric(_) => {
-                unreachable!("RoomVersionFormat::parse returned unexpected variant")
-            }
-        })
+        crate::basespec::room_versions::lookup(ver).map(|spec| spec.resolver)
     }
 
     /// Returns `true` for V2.1 and above (MSC4297+).
@@ -316,7 +306,7 @@ mod state_res_version_gate_tests {
 /// retains either the numeric major version or an explicit named format,
 /// providing a single authoritative capability layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
-enum RoomVersionFormat {
+pub(crate) enum RoomVersionFormat {
     /// A known numeric room version: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
     /// or 12 (including the supported "12.1" variant).
     Numeric(u32),
@@ -349,76 +339,7 @@ impl RoomVersionFormat {
     /// distinct state-resolution variant. See `docs/unstable_room_versions.md`.
     #[must_use]
     fn parse(room_version: &str) -> Option<Self> {
-        match room_version {
-            "1" => Some(Self::Numeric(1)),
-            "2" => Some(Self::Numeric(2)),
-            "3" => Some(Self::Numeric(3)),
-            "4" => Some(Self::Numeric(4)),
-            "5" => Some(Self::Numeric(5)),
-            "6" => Some(Self::Numeric(6)),
-            "7" => Some(Self::Numeric(7)),
-            "8" => Some(Self::Numeric(8)),
-            "9" => Some(Self::Numeric(9)),
-            // MSC4014 (pseudonymous IDs) changes the identity fields
-            // (`sender`, `state_key`) but not the hashing, redaction,
-            // canonical JSON or state resolution rules, which are room v10's.
-            // Aliased on purpose: revisit if the MSC adds its own rules.
-            "10" | "org.matrix.msc4014" => Some(Self::Numeric(10)),
-            "11" => Some(Self::Numeric(11)),
-            "12" | "12.1" => Some(Self::Numeric(12)),
-            "org.matrix.msc4242.12" => Some(Self::Msc4242),
-            "org.matrix.msc3389.10" => Some(Self::Msc3389),
-            "tk.nutra.cdo.12" => Some(Self::NutraCdo),
-            "tk.nutra.cygnus.12" => Some(Self::Cygnus),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` for room versions that enforce strict Matrix Canonical
-    /// JSON number rules: no fractional values, no exponent
-    /// notation, and values within ±(2^53 − 1).
-    ///
-    /// Strict numbers apply to numeric versions 6+, MSC4242, and `NutraCdo`
-    /// (a v12-derived format — see `redaction_preserved_keys`).
-    #[must_use]
-    const fn requires_strict_canonical_numbers(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 6)
-            || matches!(
-                self,
-                Self::Msc4242 | Self::Msc3389 | Self::NutraCdo | Self::Cygnus
-            )
-    }
-
-    /// Returns `true` for room versions that use v11 redaction rules (v11+),
-    /// including v12 which inherits them verbatim, MSC4242, and `NutraCdo` (a
-    /// v12-derived format — see `redaction_preserved_keys`).
-    #[must_use]
-    const fn uses_v11_redaction_rules(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 11)
-            || matches!(self, Self::Msc4242 | Self::NutraCdo | Self::Cygnus)
-    }
-
-    /// Returns `true` for room versions that identify users by opaque
-    /// principal identifiers rather than MXIDs.
-    #[must_use]
-    const fn uses_principal_identifiers(self) -> bool {
-        matches!(self, Self::Cygnus)
-    }
-
-    /// Returns `true` for room versions that use v12 create-event rules (v12+,
-    /// where `m.room.create` drops `room_id` from the redacted form), MSC4242,
-    /// and `NutraCdo` (a v12-derived format).
-    #[must_use]
-    const fn uses_v12_create_rules(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 12)
-            || matches!(self, Self::Msc4242 | Self::NutraCdo | Self::Cygnus)
-    }
-
-    /// Returns `true` when event IDs are reference hashes computed by the
-    /// receiving server rather than an `event_id` field supplied by the PDU.
-    #[must_use]
-    const fn uses_reference_hash_event_ids(self) -> bool {
-        !matches!(self, Self::Numeric(1 | 2))
+        crate::basespec::room_versions::lookup(room_version).map(|spec| spec.format)
     }
 }
 
@@ -437,8 +358,8 @@ pub fn is_cygnus_auth_event_type(event_type: &str) -> bool {
 /// `@<base64url>` principals, so MXID syntax checks do not apply.
 #[must_use]
 pub fn uses_principal_identifiers(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::uses_principal_identifiers)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.principal_identifiers)
 }
 
 /// Returns `true` if `id` is an opaque principal identifier: `@` followed by a
@@ -459,7 +380,8 @@ pub fn is_valid_principal_identifier(id: &str) -> bool {
 /// `false` for older and unrecognised versions.
 #[must_use]
 pub fn uses_v11_redaction_rules(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v11_redaction_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.redaction.is_v11_plus())
 }
 
 /// Returns `true` for room versions that apply the v12 create-event rules (v12
@@ -467,7 +389,8 @@ pub fn uses_v11_redaction_rules(room_version: &str) -> bool {
 /// unrecognised versions.
 #[must_use]
 pub fn uses_v12_create_rules(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v12_create_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.create_rules_v12)
 }
 
 /// Error type for canonical JSON number validation failures.
@@ -523,7 +446,7 @@ mod room_version_format_tests {
         assert!(!uses_v12_create_rules(""));
     }
 
-    use super::RoomVersionFormat;
+    use super::{uses_v11_redaction_rules, uses_v12_create_rules, RoomVersionFormat};
 
     #[test]
     fn parse_all_known_versions() {
@@ -595,36 +518,42 @@ mod room_version_format_tests {
 
     #[test]
     fn strict_numbers_parity() {
+        let strict = |id: &str| {
+            crate::basespec::room_versions::lookup(id)
+                .expect(id)
+                .rules
+                .strict_canonical_numbers
+        };
         // Pre-v6: no strict numbers.
-        assert!(!RoomVersionFormat::Numeric(1).requires_strict_canonical_numbers());
-        assert!(!RoomVersionFormat::Numeric(5).requires_strict_canonical_numbers());
+        assert!(!strict("1"));
+        assert!(!strict("5"));
         // v6+: strict numbers.
-        assert!(RoomVersionFormat::Numeric(6).requires_strict_canonical_numbers());
-        assert!(RoomVersionFormat::Numeric(11).requires_strict_canonical_numbers());
-        assert!(RoomVersionFormat::Numeric(12).requires_strict_canonical_numbers());
+        assert!(strict("6"));
+        assert!(strict("11"));
+        assert!(strict("12"));
         // MSC4242: strict numbers.
-        assert!(RoomVersionFormat::Msc4242.requires_strict_canonical_numbers());
+        assert!(strict("org.matrix.msc4242.12"));
     }
 
     #[test]
     fn v11_redaction_rules_parity() {
         // Pre-v11: no v11 redaction rules.
-        assert!(!RoomVersionFormat::Numeric(10).uses_v11_redaction_rules());
+        assert!(!uses_v11_redaction_rules("10"));
         // v11+: v11 redaction rules.
-        assert!(RoomVersionFormat::Numeric(11).uses_v11_redaction_rules());
-        assert!(RoomVersionFormat::Numeric(12).uses_v11_redaction_rules());
+        assert!(uses_v11_redaction_rules("11"));
+        assert!(uses_v11_redaction_rules("12"));
         // MSC4242: v11 redaction rules.
-        assert!(RoomVersionFormat::Msc4242.uses_v11_redaction_rules());
+        assert!(uses_v11_redaction_rules("org.matrix.msc4242.12"));
     }
 
     #[test]
     fn v12_create_rules_parity() {
         // Pre-v12: no v12 create rules.
-        assert!(!RoomVersionFormat::Numeric(11).uses_v12_create_rules());
+        assert!(!uses_v12_create_rules("11"));
         // v12+: v12 create rules.
-        assert!(RoomVersionFormat::Numeric(12).uses_v12_create_rules());
+        assert!(uses_v12_create_rules("12"));
         // MSC4242: v12 create rules.
-        assert!(RoomVersionFormat::Msc4242.uses_v12_create_rules());
+        assert!(uses_v12_create_rules("org.matrix.msc4242.12"));
     }
 }
 
@@ -689,45 +618,39 @@ pub enum RedactionRule {
 /// Unknown/malformed versions fail closed.
 #[must_use]
 pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> RedactionRule {
-    // Delegates to RoomVersionFormat::parse as the single source of truth
-    // for which room versions are supported. Failing closed (preserving
-    // nothing) is safer than guessing a permissive rule set.
-    let Some(format) = RoomVersionFormat::parse(room_version) else {
+    // The registry is the single source of truth for which room versions are
+    // supported. Failing closed (preserving nothing) is safer than guessing a
+    // permissive rule set.
+    let Some(spec) = crate::basespec::room_versions::lookup(room_version) else {
         return RedactionRule::None;
     };
-    if format == RoomVersionFormat::Msc3389 {
+    let profile = spec.rules.redaction;
+    if profile == crate::basespec::room_versions::RedactionProfile::Msc3389 {
         return msc3389_redaction_rule(event_type);
     }
-    let ver_num: u32 = match format {
-        RoomVersionFormat::Numeric(n) => n,
-        // Handled by the early return above; v10 is the nearest numeric rule set.
-        RoomVersionFormat::Msc3389 => 10,
-        // MSC4242 inherits v11's redaction rules verbatim.
-        RoomVersionFormat::Msc4242 | RoomVersionFormat::NutraCdo | RoomVersionFormat::Cygnus => 11,
-    };
     match event_type {
         crate::basespec::event_types::M_ROOM_CREATE => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::All
             } else {
                 RedactionRule::Keys(&["creator"])
             }
         }
         crate::basespec::event_types::M_ROOM_MEMBER => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&[
                     "membership",
                     "join_authorised_via_users_server",
                     "third_party_invite.signed",
                 ])
-            } else if ver_num >= 9 {
+            } else if profile.is_v9_plus() {
                 RedactionRule::Keys(&["membership", "join_authorised_via_users_server"])
             } else {
                 RedactionRule::Keys(&["membership"])
             }
         }
         crate::basespec::event_types::M_ROOM_POWER_LEVELS => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&[
                     "ban",
                     "events",
@@ -753,7 +676,7 @@ pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> Redacti
             }
         }
         crate::basespec::event_types::M_ROOM_JOIN_RULES => {
-            if ver_num >= 8 {
+            if profile.is_v8_plus() {
                 RedactionRule::Keys(&["join_rule", "allow"])
             } else {
                 RedactionRule::Keys(&["join_rule"])
@@ -763,14 +686,14 @@ pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> Redacti
             RedactionRule::Keys(&["history_visibility"])
         }
         crate::basespec::event_types::M_ROOM_ALIASES => {
-            if ver_num <= 5 {
+            if profile == crate::basespec::room_versions::RedactionProfile::V1 {
                 RedactionRule::Keys(&["aliases"])
             } else {
                 RedactionRule::None // removed starting with v6-redactions.txt
             }
         }
         crate::basespec::event_types::M_ROOM_REDACTION => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&["redacts"]) // `redacts` only moved into `content` in v11+
             } else {
                 RedactionRule::None
@@ -1587,8 +1510,8 @@ pub fn ingest_events(
     room_version: &str,
     room_id: Option<&str>,
 ) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
-    let derives_event_ids = RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::uses_reference_hash_event_ids);
+    let derives_event_ids = crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.reference_hash_event_ids);
     let shared_room_id = room_id.map(RoomId::new);
     let mut events: Vec<LeanEvent<String, Value, String>> = Vec::with_capacity(pdus.len());
     for pdu in pdus {
@@ -3175,7 +3098,8 @@ impl EventContent for Value {
 /// This is the parsed/capability-aware form of the major-version check, so it
 /// also covers non-numeric versions that map to the same redaction behavior.
 fn room_version_is_v11_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v11_redaction_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.redaction.is_v11_plus())
 }
 
 /// Returns `true` if the room version requires strict canonical JSON numbers.
@@ -3196,8 +3120,8 @@ pub fn requires_strict_canonical_numbers(room_version: &str) -> bool {
 }
 
 fn room_version_is_v6_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::requires_strict_canonical_numbers)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.strict_canonical_numbers)
 }
 
 /// Returns `true` when the room version is the MSC4242 State DAG format.
@@ -3218,7 +3142,8 @@ fn is_msc4242_room_version(room_version: &str) -> bool {
 /// authoritative capability check, falling back to `false` for unparsable
 /// version strings.
 fn room_version_is_v12_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v12_create_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.create_rules_v12)
 }
 
 /// Returns `true` if `id` is a strictly valid *current* Matrix user ID: `@`

@@ -1239,7 +1239,8 @@ fn test_omitted_demotion_head_lets_demoted_sender_authorise_against_stale_state(
     let alice = "@alice:example.com";
     let mallory = "@mallory:example.com";
 
-    let create = root_create(alice);
+    let mut create = root_create(alice);
+    create.content = json!({ "creator": alice, "room_version": "12" });
     // alice is the creator, so (V12 rule) she must not appear in the `users` map; she has
     // unlimited power regardless. She must be joined, and in the ancestry, or her power events are rejected in resolution.
     let alice_join = make_state_event(
@@ -1520,9 +1521,12 @@ fn test_merge_shape_does_not_change_resolved_state() {
     );
     pl_a.origin_server_ts = 10_012;
 
+    let mut create = root_create(alice);
+    create.content = json!({ "creator": alice, "room_version": "12" });
+
     let mut events = HashMap::new();
     for e in [
-        root_create(alice),
+        create,
         join_event("$alice_join", alice, "$create"),
         pl0,
         jr,
@@ -1697,9 +1701,12 @@ fn test_v2_2_proposed_unconflicted_shadowing_counterexample() {
     );
     pl_a.origin_server_ts = 12;
 
+    let mut create = root_create(alice);
+    create.content = json!({ "creator": alice, "room_version": "org.matrix.msc4242.12" });
+
     let mut events = HashMap::new();
     for ev in [
-        root_create(alice),
+        create,
         join_event("$alice_join", alice, "$create"),
         join_event("$bob_join", bob, "$alice_join"),
         join_event("$dave_join", dave, "$bob_join"),
