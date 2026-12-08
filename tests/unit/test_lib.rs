@@ -15,7 +15,7 @@ mod tests {
     // `apply_cdo_filter` is no longer re-exported into the flat public API
     // (see src/resolve/mod.rs) since the CDO is retired/unsound legacy code;
     // pull it in explicitly for the regression tests still exercising it.
-    use rezzy::resolve::cdo::apply_cdo_filter;
+    use rezzy::unstable::cdo::filter::apply_cdo_filter;
 
     #[cfg(not(feature = "std"))]
     use hashbrown::HashMap;
@@ -1540,10 +1540,10 @@ mod tests {
     }
 
     // Coverage: build_adjacency_structures multi-hop transitive closure
-    // (cdo.rs:212, 215). A conflicted event whose auth chain extends >=2 hops
+    // (unstable/cdo/filter.rs:212, 215). A conflicted event whose auth chain extends >=2 hops
     // into auth_context forces the `while let Some(aid) = queue.pop_front()`
     // loop to iterate and push grandparents. The chain also gives $P3 in-degree
-    // 0, exercising the Kahn source promotion (cdo.rs:244, 268).
+    // 0, exercising the Kahn source promotion (unstable/cdo/filter.rs:244, 268).
     #[test]
     fn test_cdo_multihop_auth_chain_closure() {
         use rezzy::json;
@@ -1590,7 +1590,7 @@ mod tests {
     }
 
     // Coverage: sort_cdo_events / build_adjacency_structures defensive cycle
-    // fallback (cdo.rs:277-285). A genuine prev/auth cycle leaves some ids never
+    // fallback (unstable/cdo/filter.rs:277-285). A genuine prev/auth cycle leaves some ids never
     // reaching in-degree 0; the leftover branch must append them in sorted
     // order rather than dropping them from the sweep.
     #[test]
@@ -1807,7 +1807,7 @@ mod tests {
     }
 
     // Coverage: process_direct_domination_chunks "already-dropped event" skip
-    // (cdo.rs:401). Requires a second chunk, which needs more admin actions than
+    // (unstable/cdo/filter.rs:401). Requires a second chunk, which needs more admin actions than
     // `chunk_size = WORDS_PER_CHUNK * 64 = 512`. Alice's high-priority ban drops
     // every one of Bob's 513 bans during chunk 1; chunk 2 then re-visits those
     // already-dropped events and must skip them via `continue`.
@@ -2758,7 +2758,7 @@ fn apply_cdo_split(events: &[LeanEvent], conflicted_ids: &[&str]) -> HashMap<Str
             auth_context.insert(ev.event_id.clone(), ev.clone());
         }
     }
-    rezzy::resolve::cdo::apply_cdo_filter(&conflicted, &auth_context)
+    rezzy::unstable::cdo::filter::apply_cdo_filter(&conflicted, &auth_context)
 }
 
 /// Builds the `create` + `pl` auth context and the two `A`/`B` member events
@@ -4774,7 +4774,7 @@ fn test_cdo_disconnected_child_missing_from_conflicted() {
     // apply_cdo_filter must not panic when a conflicted event cites an event
     // ("B") that exists only in the auth context, not in the conflicted set.
     // Such an event is never a direct-domination drop candidate and is kept.
-    use rezzy::cdo;
+    use rezzy::unstable::cdo::filter as cdo;
 
     let mut events_map: HashMap<String, LeanEvent> = HashMap::new();
     events_map.insert(
@@ -4833,7 +4833,7 @@ fn test_cdo_coverage_branches() {
     };
     events_map.insert(event_id.clone(), ev1);
 
-    let _filtered = rezzy::resolve::cdo::apply_cdo_filter(&events_map, &auth_context);
+    let _filtered = rezzy::unstable::cdo::filter::apply_cdo_filter(&events_map, &auth_context);
 }
 
 #[test]
@@ -4841,7 +4841,7 @@ fn test_cdo_is_ancestor() {
     let mut ctx: HashMap<String, LeanEvent> = HashMap::new();
 
     // Equal IDs -> true
-    assert!(rezzy::resolve::cdo::is_ancestor("A", "A", &ctx));
+    assert!(rezzy::unstable::cdo::filter::is_ancestor("A", "A", &ctx));
 
     // Missing child -> false
     ctx.insert(
@@ -4851,7 +4851,9 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::resolve::cdo::is_ancestor("missing", "B", &ctx));
+    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
+        "missing", "B", &ctx
+    ));
 
     // Missing ancestor -> false
     ctx.insert(
@@ -4861,7 +4863,9 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::resolve::cdo::is_ancestor("C", "missing", &ctx));
+    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
+        "C", "missing", &ctx
+    ));
 
     // Depth pruning - child depth > ancestor depth -> false
     let mut ev_child = LeanEvent {
@@ -4878,7 +4882,7 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::resolve::cdo::is_ancestor(
+    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
         "child_pruned",
         "and_shallow",
         &ctx
@@ -4907,7 +4911,7 @@ fn test_cdo_is_ancestor() {
         },
     );
 
-    assert!(rezzy::resolve::cdo::is_ancestor(
+    assert!(rezzy::unstable::cdo::filter::is_ancestor(
         "valid_child",
         "valid_and",
         &ctx
@@ -4936,7 +4940,7 @@ fn test_cdo_is_ancestor_ignores_forged_depth_relationship() {
     // $and is a genuine auth_events parent of $child, so it IS an ancestor
     // regardless of the (forged-looking) depth relationship.
     assert!(
-        rezzy::resolve::cdo::is_ancestor("$child", "$and", &ctx),
+        rezzy::unstable::cdo::filter::is_ancestor("$child", "$and", &ctx),
         "a real auth_events edge must be honored even when the depth field disagrees with it"
     );
 }
@@ -4960,12 +4964,12 @@ fn test_cdo_is_ancestor_disconnected_branch() {
     // $and has no edge into that chain from either direction, so it's
     // correctly reported unreachable.
     assert!(
-        !rezzy::resolve::cdo::is_ancestor("$child", "$and", &ctx),
+        !rezzy::unstable::cdo::filter::is_ancestor("$child", "$and", &ctx),
         "$and is on a genuinely disconnected branch"
     );
 }
 
-/// Coverage: CDO `dropped_ids.contains(*event_id)` skip (cdo.rs:349-351).
+/// Coverage: CDO `dropped_ids.contains(*event_id)` skip (unstable/cdo/filter.rs:349-351).
 /// Tests a genuine cascading-drop scenario:
 ///   - Alice (PL 100) bans Bob → admin action, should survive.
 ///   - Bob (PL 0) attempts a self-leave → restricted by Alice's ban
@@ -5019,7 +5023,7 @@ fn test_cdo_apply_filter_cascading_drops() {
 /// PL-50, citing that PL grant in its own `auth_events`.
 ///
 /// This is the same unsoundness `join_has_prior_authorization()` fixes for
-/// join-rules lockdowns (see `resolve/cdo.rs`), applied to the
+/// join-rules lockdowns (see `unstable/cdo/filter.rs`), applied to the
 /// `is_demotion()` domination path via `sender_has_pre_demotion_pl()`.
 #[test]
 fn test_cdo_demotion_does_not_dominate_pre_demotion_authorized_action() {
@@ -5974,10 +5978,10 @@ fn test_msc4289_lean_event_get_redact_and_creator() {
 #[allow(clippy::too_many_lines)]
 fn test_coverage_sweeper_for_unreachable_edges() {
     use rezzy::basespec::rezzy_types::{EventProvider, SortPriority};
-    use rezzy::resolve::cdo::is_ancestor;
     use rezzy::resolve::semilattice::resolve_semilattice_fold;
     use rezzy::state::at::StateComputationError;
     use rezzy::state::delta::{reconstruct_state_batch, CompactedCheckpoint};
+    use rezzy::unstable::cdo::filter::is_ancestor;
     use rezzy::StateResVersion;
     use std::collections::{BTreeMap, HashMap};
 
@@ -7573,7 +7577,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
 #[test]
 fn test_conflicted_keys_derived_before_cdo() {
     use rezzy::basespec::event_types::EventType;
-    use rezzy::{cdo, StateResVersion};
+    use rezzy::{unstable::cdo::filter as cdo, StateResVersion};
     use std::collections::HashMap;
 
     let events = utils::parse_jsonl_events(

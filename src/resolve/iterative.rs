@@ -97,7 +97,7 @@ where
     // sound iff IterativeAuthChecks would have rejected the event, which the
     // CDO could not establish at this (pre-auth) point.
     //
-    // The pre-filter is retired from the live path (see src/resolve/cdo.rs,
+    // The pre-filter is retired from the live path (see src/unstable/cdo/filter.rs,
     // retained as design history). Its sound replacement -- a resolved-state
     // screening pass that applies auth predicates (is the sender banned?)
     // directly instead of approximating domination -- lives in

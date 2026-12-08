@@ -3,7 +3,11 @@
 //! # Rezzy — Matrix State Resolution Engine
 //!
 //! Spec-compliant implementation of Matrix state resolution versions
-//! **V1**, **V2**, **V2.1** ([MSC4297]), **V2.1.1**, and **V2.2** ([MSC4242]).
+//! **V1**, **V2**, and **V2.1** ([MSC4297]). The **V2.1.1**, **V2.2**
+//! ([MSC4242]), and **V3** (`tk.nutra.cdo.12`) paths are experimental and
+//! unstable. Non-spec code that can live in its own module is under
+//! [`unstable`] (see `docs/unstable_room_versions.md`); its presence there is
+//! the stability contract, not a feature gate.
 //! Runs in `#![no_std]` environments with `alloc`.
 //!
 //! ## Feature Flags
@@ -88,7 +92,6 @@ pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;
 pub mod state;
-#[cfg(feature = "unstable")]
 pub mod unstable;
 pub mod warnings;
 

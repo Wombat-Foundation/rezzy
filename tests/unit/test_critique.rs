@@ -584,7 +584,7 @@ fn test_anomaly_18_unauthorized_admin_amplification() {
 /// Priya's ban was authorized against a PL grant that predates and is
 /// causally unrelated to her later demotion; the demotion must not
 /// retroactively evaporate it. See `sender_has_pre_demotion_pl` in
-/// `resolve/cdo.rs`.
+/// `unstable/cdo/filter.rs`.
 #[test]
 fn test_anomaly_19_demoted_but_still_authorized() {
     let (resolved, map) = assert_benign_convergence("19_demoted_but_still_authorized.jsonl");
