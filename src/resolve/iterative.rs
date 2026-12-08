@@ -501,36 +501,6 @@ where
 /// accepted-event mutations. Dropping these events before the mainline sort is
 /// therefore sound, and it only removes events (never reorders), so the
 /// mainline ordering of the surviving set is unchanged.
-pub(crate) fn is_sender_banned<Id, C, K>(
-    ev: &LeanEvent<Id, C, K>,
-    resolved: &SharedState<Id, K>,
-    unconflicted_state: &SharedState<Id, K>,
-    events: &impl crate::basespec::rezzy_types::EventProvider<Id, C, LeanEvent<Id, C, K>>,
-) -> bool
-where
-    Id: EventId,
-    C: EventContent,
-    K: Ord + Clone + AsRef<str>,
-    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
-{
-    use crate::auth::StateKeyDyn;
-    use crate::basespec::event_types::{MEM_BAN, M_ROOM_MEMBER};
-    let query: &dyn StateKeyDyn = &(M_ROOM_MEMBER, ev.sender.as_str());
-    // Check resolved first (authoritative); fall back to unconflicted state
-    // so that an already-agreed ban absent from the auth diff is still visible
-    // to the screening pass. For V1/V2 resolved is a clone of unconflicted,
-    // making the fallback a no-op; for V2.1+ resolved starts empty so the
-    // fallback is the only path to unconflicted membership.
-    let member_id = resolved
-        .get(query)
-        .or_else(|| unconflicted_state.get(query));
-    member_id.is_some_and(|id| {
-        events
-            .get_event(id)
-            .is_some_and(|m| m.get_membership() == Some(MEM_BAN))
-    })
-}
-
 /// The inputs shared by every `resolve_iterative_sort*` entry point.
 ///
 /// Bundling them keeps the several variants (plain, with cache, with deltas,
@@ -988,14 +958,20 @@ where
     // `has_ban_evasion_hardening` method (not a local `matches!` copy) so
     // this can't silently drift from `state::at`'s `get_event` gate again --
     // see `StateResVersion::has_ban_evasion_hardening`'s docs.
-    let mut non_power_list: Vec<&LeanEvent<Id, C, K>> = if version.has_ban_evasion_hardening() {
+    let mut non_power_list: Vec<&LeanEvent<Id, C, K>> = if crate::unstable::v2_1_1::enabled(version)
+    {
         non_power_events
             .iter()
             .filter(|(_, ev)| {
                 // is_sender_banned(ev, resolved, unconflicted_state, events)
                 // resolved takes priority; unconflicted_state is the fallback
                 // for V2.1+ where resolved starts empty.
-                !is_sender_banned(ev, &resolved, unconflicted_state, &sort_context)
+                !crate::unstable::v2_1_1::is_sender_banned(
+                    ev,
+                    &resolved,
+                    unconflicted_state,
+                    &sort_context,
+                )
             })
             .map(|(_, ev)| ev)
             .collect()
@@ -1256,9 +1232,14 @@ where
     for ev in non_power_list {
         let Some(sk) = &ev.state_key else { continue };
         let key = (EventType::from(ev.event_type.as_str()), sk.clone());
-        if version.has_ban_evasion_hardening()
+        if crate::unstable::v2_1_1::enabled(version)
             // is_sender_banned(ev, resolved, unconflicted_state, events)
-            && is_sender_banned(ev, &resolved, unconflicted_state, &sort_context)
+            && crate::unstable::v2_1_1::is_sender_banned(
+                ev,
+                &resolved,
+                unconflicted_state,
+                &sort_context,
+            )
         {
             let replaced = resolved.get(&key).cloned();
             deltas.push(ResolutionDelta {
@@ -1309,6 +1290,7 @@ mod tests {
     use super::*;
     use crate::basespec::event_types::{EventType, MEM_BAN, MEM_JOIN, M_ROOM_MEMBER};
     use crate::basespec::rezzy_types::LeanEvent;
+    use crate::unstable::v2_1_1::is_sender_banned;
     use alloc::string::{String, ToString};
     use SharedState;
 

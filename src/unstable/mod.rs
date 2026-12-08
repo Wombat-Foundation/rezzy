@@ -17,5 +17,7 @@
 //! the policy and the full room-version status table.
 
 pub mod cdo;
+pub mod msc4242;
 pub mod msc4511;
 pub mod room_versions;
+pub mod v2_1_1;

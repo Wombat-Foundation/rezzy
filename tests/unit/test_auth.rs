@@ -728,7 +728,18 @@ fn test_cygnus_create_sender_must_be_principal_identifier() {
         "@alice",
         json!({"room_version": "tk.nutra.cygnus.12"}),
     );
-    assert!(check_auth(&principal_sender, &state, version, None).is_ok());
+    assert!(matches!(
+        check_auth(&principal_sender, &state, version, None),
+        Err(rezzy::auth::AuthError::UnsupportedOverlays { .. })
+    ));
+    assert!(rezzy::auth::check_auth_with_overlays(
+        &principal_sender,
+        &state,
+        version,
+        None,
+        rezzy::basespec::room_versions::Overlays::CYGNUS_IDENTITY,
+    )
+    .is_ok());
 }
 
 #[test]

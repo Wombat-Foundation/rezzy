@@ -65,6 +65,13 @@ pub enum AuthError<Id = String> {
     MissingCreate,
     /// The event failed basic syntactic validation (e.g. invalid event type, too many `prev_events`).
     InvalidSyntax(String),
+    /// The room version requires behavior the caller did not declare support for.
+    UnsupportedOverlays {
+        /// The room version that requires the missing behavior.
+        room_version: String,
+        /// Overlays required by the room but absent from caller support.
+        missing: crate::basespec::room_versions::Overlays,
+    },
     /// Rule 2.2: `auth_events` omits a `(type, state_key)` pair required by
     /// the auth-events selection algorithm (e.g. the target member event for
     /// a membership change, or the room's power levels) -- **or** cites a
@@ -133,6 +140,13 @@ impl<Id: fmt::Display> fmt::Display for AuthError<Id> {
             AuthError::InvalidSyntax(reason) => {
                 write!(f, "invalid syntax: {reason}")
             }
+            AuthError::UnsupportedOverlays {
+                room_version,
+                missing,
+            } => write!(
+                f,
+                "room version {room_version} requires unsupported overlays {missing:?}"
+            ),
             AuthError::IncompleteAuthEvents {
                 event_type,
                 state_key,
@@ -495,11 +509,43 @@ pub fn validate_forward_extremity<
     version: StateResVersion,
     verifier: Option<&dyn EventVerifier<Id>>,
 ) -> ForwardExtremityResult<Id> {
-    if let Err(e) = check_auth(event, auth_events_state, version, verifier) {
+    validate_forward_extremity_with_overlays(
+        event,
+        auth_events_state,
+        current_room_state,
+        version,
+        verifier,
+        crate::basespec::room_versions::Overlays::NONE,
+    )
+}
+
+/// Like [`validate_forward_extremity`], with explicit support for experimental
+/// room-version overlays. Ordinary callers support no overlays by default.
+pub fn validate_forward_extremity_with_overlays<
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+>(
+    event: &E,
+    auth_events_state: &impl StateProvider<Id, C, E>,
+    current_room_state: &impl StateProvider<Id, C, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<Id>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> ForwardExtremityResult<Id> {
+    if let Err(e) = check_auth_with_overlays(
+        event,
+        auth_events_state,
+        version,
+        verifier,
+        supported_overlays,
+    ) {
         return ForwardExtremityResult::Rejected(e);
     }
 
-    if let Err(e) = check_auth(event, current_room_state, version, None) {
+    if let Err(e) =
+        check_auth_with_overlays(event, current_room_state, version, None, supported_overlays)
+    {
         return ForwardExtremityResult::SoftFailed(e);
     }
 
@@ -524,7 +570,25 @@ pub fn check_auth<E: EventLike>(
     version: StateResVersion,
     verifier: Option<&dyn EventVerifier<E::Id>>,
 ) -> Result<(), AuthError<E::Id>> {
-    check_auth_with_context(event, state, version, verifier, None)
+    check_auth_with_overlays(
+        event,
+        state,
+        version,
+        verifier,
+        crate::basespec::room_versions::Overlays::NONE,
+    )
+}
+
+/// Like [`check_auth`], with explicit support for experimental room-version
+/// overlays. The ordinary `check_auth` entry point supports no overlays.
+pub fn check_auth_with_overlays<E: EventLike>(
+    event: &E,
+    state: &impl StateProvider<E::Id, E::Content, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<E::Id>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> Result<(), AuthError<E::Id>> {
+    check_auth_with_context_and_overlays(event, state, version, verifier, None, supported_overlays)
 }
 
 /// Check whether `event` is authorized given the room state at its `prev_events`,
@@ -546,6 +610,30 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
     version: StateResVersion,
     verifier: Option<&dyn EventVerifier<Id>>,
     auth_context: Option<&dyn EventProvider<Id, C, E>>,
+) -> Result<(), AuthError<Id>> {
+    check_auth_with_context_and_overlays(
+        event,
+        state,
+        version,
+        verifier,
+        auth_context,
+        crate::basespec::room_versions::Overlays::NONE,
+    )
+}
+
+/// Like [`check_auth_with_context`], with explicit caller support for
+/// experimental room-version overlays.
+pub fn check_auth_with_context_and_overlays<
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+>(
+    event: &E,
+    state: &impl StateProvider<Id, C, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<Id>>,
+    auth_context: Option<&dyn EventProvider<Id, C, E>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
 ) -> Result<(), AuthError<Id>> {
     // Rule 0: Basic syntactic validation
     if event.prev_events().len() > 20 {
@@ -577,6 +665,26 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
         return Err(AuthError::InvalidSyntax(
             "event_type cannot be empty".into(),
         ));
+    }
+
+    // Version recognition is separate from implementation support. Enforce
+    // required overlays before any room-version-specific auth behavior runs.
+    let declared_room_version = if event_type == M_ROOM_CREATE {
+        event.content().get_room_version()
+    } else {
+        state
+            .get_event(M_ROOM_CREATE, "")
+            .and_then(|create| create.content().get_room_version())
+    };
+    if let Some(room_version) = declared_room_version {
+        if let Some(spec) = crate::basespec::room_versions::lookup(room_version) {
+            if let Err(missing) = spec.require_overlays(supported_overlays) {
+                return Err(AuthError::UnsupportedOverlays {
+                    room_version: room_version.into(),
+                    missing: missing.0,
+                });
+            }
+        }
     }
 
     // Rejected events must not be auth-checked (spec rooms/v9). Soft-failed events are
@@ -2020,13 +2128,11 @@ pub(crate) fn get_ban_power_level<Id, C: EventContent, E: EventLike<Id = Id, Con
 ///     event cannot self-referentially declare one at all under this
 ///     scheme.
 ///
-/// `None` is never rejected by either branch -- `room_id` is opt-in on
-/// this crate's [`LeanEvent`] (see its doc comment), and a caller that
-/// never populates it must see identical behavior to before this check
-/// existed.
+/// V11's mandatory top-level field is checked separately by
+/// [`check_required_room_id`].
 fn check_create_room_id<Id: EventId, C, K>(
     event: &LeanEvent<Id, C, K>,
-    is_v12_plus: bool,
+    room_id_is_create_hash: bool,
 ) -> Result<(), AuthError<Id>>
 where
     K: StateKey,
@@ -2034,7 +2140,7 @@ where
     if event.event_type != "m.room.create" {
         return Ok(());
     }
-    if is_v12_plus {
+    if room_id_is_create_hash {
         if event.room_id.is_some() {
             return Err(AuthError::InvalidSyntax(
                 "m.room.create must not declare room_id -- the room's ID is derived from this \
@@ -2051,6 +2157,60 @@ where
         }
     }
     Ok(())
+}
+
+/// Enforces the v11 wire requirement that every PDU carries `room_id`.
+fn check_required_room_id<Id: EventId, C, K>(
+    event: &LeanEvent<Id, C, K>,
+    required: bool,
+) -> Result<(), AuthError<Id>>
+where
+    K: StateKey,
+{
+    if required && event.room_id.is_none() {
+        return Err(AuthError::InvalidSyntax(
+            "room_id is required for a room version 11 event".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Rules for an event's room, using its own declared version for create and
+/// the accepted create event in state for all other events.
+fn rules_for_auth_chain_event<Id, C, K>(
+    event: &LeanEvent<Id, C, K>,
+    state: &RoomState<Id, C, K>,
+) -> Result<Option<&'static crate::basespec::room_versions::Rules>, AuthError<Id>>
+where
+    Id: EventId,
+    C: EventContent,
+    K: StateKey,
+{
+    let create = if event.event_type == M_ROOM_CREATE {
+        Some(event)
+    } else {
+        state.get_event(M_ROOM_CREATE, "")
+    };
+    let Some(create) = create else {
+        // Partial-state callers can lack the create event. The ordinary auth
+        // checks retain their existing behavior; no room-ID profile is known.
+        return Ok(None);
+    };
+    let Some(id) = create.content().get_room_version() else {
+        if create.content().has_malformed_room_version() {
+            return Err(AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            ));
+        }
+        return Ok(Some(crate::basespec::room_versions::v1_default_rules()));
+    };
+    crate::basespec::room_versions::lookup(id)
+        .map(|spec| Some(&spec.rules))
+        .ok_or_else(|| {
+            AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            )
+        })
 }
 
 /// Rule 2 (V12+, `spec/rooms/v12.txt:98`): an event's `room_id` must be the
@@ -2175,6 +2335,28 @@ where
     C: EventContent,
     K: StateKey + 'static + for<'a> From<&'a str>,
 {
+    check_auth_chain_with_overlays(
+        sorted_events,
+        initial_state,
+        version,
+        crate::basespec::room_versions::Overlays::NONE,
+    )
+}
+
+/// Like [`check_auth_chain`], with explicit support for experimental
+/// room-version overlays. The ordinary entry point supports no overlays.
+#[must_use]
+pub fn check_auth_chain_with_overlays<Id, C, K>(
+    sorted_events: &[LeanEvent<Id, C, K>],
+    initial_state: &RoomState<Id, C, K>,
+    version: StateResVersion,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> (Vec<Id>, Vec<(Id, AuthError<Id>)>)
+where
+    Id: EventId,
+    C: EventContent,
+    K: StateKey + 'static + for<'a> From<&'a str>,
+{
     let mut state = initial_state.clone();
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
@@ -2193,23 +2375,27 @@ where
 
     let mut rejected_ids = crate::HashSet::new();
 
-    // V12+: room_id is no longer server-assigned/domain-based -- it's
-    // derived from the create event, "!" followed by the same content hash
-    // used for that event's own "$"-prefixed event ID (version_props.rs's
-    // "Room ID format" note). Computed once; used only by the create-event
-    // check below.
-    let is_v12_plus = matches!(
-        version,
-        StateResVersion::V2_1
-            | StateResVersion::V2_1_1
-            | StateResVersion::V2_2
-            | StateResVersion::V3
-    );
-
     for event in sorted_events {
-        let pre_check = check_create_room_id(event, is_v12_plus)
+        let rules = match rules_for_auth_chain_event(event, &state) {
+            Ok(rules) => rules,
+            Err(error) => {
+                rejected.push((event.event_id.clone(), error));
+                rejected_ids.insert(event.event_id.clone());
+                continue;
+            }
+        };
+        let room_id_required = rules.is_some_and(|rules| rules.create_room_id_required);
+        let room_id_is_create_hash = rules.is_some_and(|rules| rules.room_id_is_create_hash);
+
+        let pre_check = check_required_room_id(event, room_id_required)
+            .and_then(|()| check_create_room_id(event, room_id_is_create_hash))
             .and_then(|()| {
-                check_room_id_matches_accepted_create(event, is_v12_plus, &state, &rejected_ids)
+                check_room_id_matches_accepted_create(
+                    event,
+                    room_id_is_create_hash,
+                    &state,
+                    &rejected_ids,
+                )
             })
             .and_then(|()| check_not_citing_rejected_auth_event(event, &rejected_ids))
             .and_then(|()| check_foreign_room_citation(event, &event_map));
@@ -2220,7 +2406,14 @@ where
             continue;
         }
 
-        match check_auth_with_context(event, &state, version, None, Some(&event_map)) {
+        match check_auth_with_context_and_overlays(
+            event,
+            &state,
+            version,
+            None,
+            Some(&event_map),
+            supported_overlays,
+        ) {
             Ok(()) => {
                 // Apply event to state if it's a state event
                 if let Some(state_key) = &event.state_key {
@@ -3066,10 +3259,32 @@ mod tests {
             &principal,
             json!({ "room_version": "tk.nutra.cygnus.12" }),
         );
-        let result = check_auth(&create, &RoomState::new(), StateResVersion::V2_1, None);
+        let result = check_auth_with_overlays(
+            &create,
+            &RoomState::new(),
+            StateResVersion::V2_1,
+            None,
+            crate::basespec::room_versions::Overlays::CYGNUS_IDENTITY,
+        );
         assert!(
             result.is_ok(),
             "Cygnus principals are not MXIDs but are valid senders: {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_cygnus_create_requires_declared_overlay_support() {
+        let principal = format!("@{}", "A".repeat(43));
+        let create = make_test_event(
+            "$create",
+            M_ROOM_CREATE,
+            &principal,
+            json!({ "room_version": "tk.nutra.cygnus.12" }),
+        );
+        let result = check_auth(&create, &RoomState::new(), StateResVersion::V2_1, None);
+        assert!(
+            matches!(result, Err(AuthError::UnsupportedOverlays { .. })),
+            "ordinary auth must reject an undeclared Cygnus overlay: {result:?}"
         );
     }
 
@@ -3113,6 +3328,23 @@ mod tests {
         // would let a malformed label sneak past `validated_room_version_or_v1`
         // into legacy literal-version rules instead of being rejected.
         assert_auth_chain_rejects_create(json!(12));
+    }
+
+    #[test]
+    fn test_v11_room_id_requirement_uses_declared_room_version() {
+        let create = make_test_event(
+            "$create",
+            M_ROOM_CREATE,
+            "@creator:example.com",
+            json!({ "room_version": "11" }),
+        );
+        let (accepted, rejected) =
+            check_auth_chain(&[create], &RoomState::new(), StateResVersion::V2_1);
+        assert!(accepted.is_empty());
+        assert!(matches!(
+            rejected.first().map(|(_, error)| error),
+            Some(AuthError::InvalidSyntax(message)) if message.contains("room_id is required")
+        ));
     }
 
     /// Coverage: `apply_authorized_redactions` — self-redaction no-op (line 1279).

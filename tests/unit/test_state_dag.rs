@@ -20,7 +20,7 @@ use rezzy::basespec::event_types::{
 };
 use rezzy::basespec::rezzy_types::{LeanEvent, RoomId, StateResVersion};
 use rezzy::json;
-use rezzy::state::dag::{
+use rezzy::unstable::msc4242::dag::{
     apply_event_to_state, compute_state_before_from_dag, derive_auth_events_from_state_dag,
     order_missing_state_events_deterministic, validate_msc4242_prev_state_events, walk_state_dag,
     DagInputs, StateDagCompleteness, StateDagValidationError, StateDagWalkOptions,

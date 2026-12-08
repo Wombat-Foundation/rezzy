@@ -2,7 +2,6 @@
 
 pub mod at;
 pub mod cache;
-pub mod dag;
 pub mod delta;
 pub mod diff;
 pub mod hamt_root;
@@ -12,7 +11,6 @@ pub mod persistent_ord_map;
 pub mod room_summary;
 
 pub use at::*;
-pub use dag::*;
 pub use delta::*;
 pub use diff::*;
 pub use lthash::{

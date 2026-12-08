@@ -137,7 +137,10 @@ where
             // unconditional `Some(ev)` below. Go through the shared method
             // (not a local `matches!` copy) so this can't silently drift
             // from `resolve::iterative`'s `is_sender_banned` gate again.
-            if self.is_power_phase && self.version.has_ban_evasion_hardening() && is_required_type {
+            if self.is_power_phase
+                && crate::unstable::v2_1_1::enabled(self.version)
+                && is_required_type
+            {
                 if self.resolved.contains_key(query) {
                     // A resolved ID that cannot be found in either backing
                     // collection is not safe to replace with local auth.

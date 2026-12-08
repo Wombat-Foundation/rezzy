@@ -287,7 +287,7 @@ pub struct Rules {
     pub strict_canonical_numbers: bool,
     /// Redaction table in force.
     pub redaction: RedactionProfile,
-    /// A v11+ PDU must carry a top-level `room_id`.
+    /// A v11 PDU must carry a top-level `room_id`.
     pub create_room_id_required: bool,
     /// v12+ create-event rules (create redaction, auth-event set).
     pub create_rules_v12: bool,
@@ -420,6 +420,9 @@ pub const fn rules_v12() -> Rules {
         creator_infinite_power: true,
         rule_10_4: true,
         room_id_is_create_hash: true,
+        // V12 changed room-ID derivation and its create rule; the legacy v11
+        // mandatory-field check does not carry forward to that format.
+        create_room_id_required: false,
         ..RULES_V11
     }
 }
@@ -559,7 +562,7 @@ mod tests {
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
-                create_room_id_required: true,
+                create_room_id_required: false,
                 v12: true,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -571,7 +574,7 @@ mod tests {
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
-                create_room_id_required: true,
+                create_room_id_required: false,
                 v12: true,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -583,7 +586,7 @@ mod tests {
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
-                create_room_id_required: true,
+                create_room_id_required: false,
                 v12: true,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -595,7 +598,7 @@ mod tests {
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
-                create_room_id_required: true,
+                create_room_id_required: false,
                 v12: true,
                 principal: true,
                 overlays: Overlays::CYGNUS_IDENTITY,
