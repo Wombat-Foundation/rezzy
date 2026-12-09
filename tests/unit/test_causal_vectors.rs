@@ -4,12 +4,12 @@
 //! `UPDATE_CAUSAL_VECTORS=1` to rewrite it. `gomatrixcrypto` consumes the
 //! same file in its own test suite.
 
-use rezzy::merkle::causal::{
+use rezzy::unstable::msc4511::merkle::causal::{
     apply_insert, verify_multiproof_for_keys, verify_multiproof_queries, verify_proof,
     CausalMultiproof, CausalProof, CausalQueryKind, CausalSet, MultiproofQuery, ProofStep,
     ProofTerminal,
 };
-use rezzy::merkle::Hash;
+use rezzy::unstable::msc4511::merkle::Hash;
 use rezzy::{JsonObject, JsonValue};
 use std::{env, fmt::Write as _, fs, path::PathBuf};
 
@@ -699,7 +699,7 @@ fn verify_case(
     queries: &[MultiproofQuery],
     root: Hash,
     count: u64,
-) -> Result<bool, rezzy::merkle::causal::MultiproofError> {
+) -> Result<bool, rezzy::unstable::msc4511::merkle::causal::MultiproofError> {
     let verdict = verify_multiproof_queries(decoded, queries, root, count)?;
     let keys: Vec<Hash> = queries.iter().map(|query| query.key).collect();
     let by_keys = verify_multiproof_for_keys(decoded, &keys, root, count)?;

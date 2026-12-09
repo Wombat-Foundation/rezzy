@@ -82,7 +82,6 @@ pub mod event;
 pub mod format;
 pub mod hamt;
 pub use rezzy_recon::incremental;
-pub mod merkle;
 pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;

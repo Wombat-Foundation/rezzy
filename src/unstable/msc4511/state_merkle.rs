@@ -6,7 +6,7 @@
 
 use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-use crate::merkle::hash_parts;
+use crate::unstable::msc4511::merkle::hash_parts;
 use crate::state::at::SharedState;
 
 /// A 32-byte BLAKE3 digest used for state-map keys, leaves, and internal nodes.
@@ -127,7 +127,7 @@ impl StateMap {
         (empty, entries)
     }
 
-    /// Like [`Self::root`], wrapped as an [`crate::merkle::UnsignedRoot`] --
+    /// Like [`Self::root`], wrapped as an [`crate::unstable::msc4511::merkle::UnsignedRoot`] --
     /// see that type's docs for what a caller needs to do before presenting
     /// this value as a proof of anything to someone else (this crate's own
     /// "State DAG interaction" text already treats a resolved-state root as
@@ -135,8 +135,8 @@ impl StateMap {
     /// `state_root` on any event today). Prefer this over `root()` at any
     /// call site that hands the root outside the local process.
     #[must_use]
-    pub fn unsigned_root(&self) -> crate::merkle::UnsignedRoot {
-        crate::merkle::UnsignedRoot(self.root())
+    pub fn unsigned_root(&self) -> crate::unstable::msc4511::merkle::UnsignedRoot {
+        crate::unstable::msc4511::merkle::UnsignedRoot(self.root())
     }
 
     /// Returns an inclusion proof for a resolved-state binding.

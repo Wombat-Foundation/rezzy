@@ -1,4 +1,4 @@
-use rezzy::merkle::{
+use rezzy::unstable::msc4511::merkle::{
     self, AuthEventsHash, CausalSetCommitment, ContentHash, EventRootParts, Field, Header,
     MerkleError, OtherSignedFieldsHash, PrevEventsHash, Side, StatePredecessorsHash,
 };
@@ -760,7 +760,7 @@ fn canonical_json_rejects_wide_integers_and_negative_zero() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn msc_redacted_event_vector() {
-    use rezzy::merkle::causal::CausalSet;
+    use rezzy::unstable::msc4511::merkle::causal::CausalSet;
 
     let header_fields = vec![
         Field::new("room_id", json!("!room:example.org")),

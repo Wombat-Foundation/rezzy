@@ -7,7 +7,7 @@ use crate::json::Value;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 #[cfg(test)]
-#[path = "../support/merkle_keys.rs"]
+#[path = "../../../support/merkle_keys.rs"]
 mod merkle_keys;
 
 /// BLAKE3 digest size (32 bytes) used by MSC4511.
@@ -29,9 +29,9 @@ pub type Hash = [u8; HASH_SIZE];
 ///
 /// Some root-computing functions in this crate return this wrapper
 /// ([`header_root`], [`causal::CausalSet::unsigned_root`],
-/// [`crate::state::merkle::StateMap::unsigned_root`]); others return a bare
+/// [`crate::unstable::msc4511::state_merkle::StateMap::unsigned_root`]); others return a bare
 /// [`type@Hash`] ([`root`], [`causal::CausalSet::root`],
-/// [`crate::state::merkle::StateMap::root`]). The wrapper exists so a caller at a return site that
+/// [`crate::unstable::msc4511::state_merkle::StateMap::root`]). The wrapper exists so a caller at a return site that
 /// produces `UnsignedRoot` is reminded that the value is only a *proof* of
 /// anything when it is either (a) folded into an `event_root` an event's
 /// sender actually signed (a true MSC4511C Part C proof), or (b) signed
@@ -52,7 +52,7 @@ pub type Hash = [u8; HASH_SIZE];
 ///
 /// Callers who receive a root over federation should prefer
 /// [`causal::verify_causal_inclusion`] /
-/// [`crate::state::merkle::verify_inclusion`] only after confirming
+/// [`crate::unstable::msc4511::state_merkle::verify_inclusion`] only after confirming
 /// the root's provenance (e.g. extracted from a signature-checked event).
 /// A bare `Hash` passed to a verifier proves nothing about who stands
 /// behind it.
@@ -4493,7 +4493,7 @@ pub mod causal {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::merkle::merkle_keys::keys;
+        use crate::unstable::msc4511::merkle::merkle_keys::keys;
         use alloc::{vec, vec::Vec};
 
         #[test]

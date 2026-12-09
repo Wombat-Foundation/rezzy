@@ -10,5 +10,7 @@
 //! helpers. See `docs/unstable_room_versions.md`.
 
 pub mod depth;
+pub mod merkle;
 #[cfg(feature = "signing-consensus")]
 pub mod sign_attest;
+pub mod state_merkle;

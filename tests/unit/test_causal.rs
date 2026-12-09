@@ -1,8 +1,8 @@
-use rezzy::merkle::causal::{
+use rezzy::unstable::msc4511::merkle::causal::{
     verify_causal_inclusion, verify_causal_non_inclusion, verify_multiproof_for_keys, CausalProof,
     CausalQueryKind, CausalSet, MultiproofQuery, ProofError,
 };
-use rezzy::merkle::Hash;
+use rezzy::unstable::msc4511::merkle::Hash;
 
 fn key(byte: u8) -> Hash {
     [byte; 32]
@@ -47,7 +47,7 @@ fn empty_causal_set_root_and_count() {
             0x12, 0x79, 0xbc, 0xa6,
         ]
     );
-    assert_eq!(empty.root(), rezzy::merkle::causal::empty_root());
+    assert_eq!(empty.root(), rezzy::unstable::msc4511::merkle::causal::empty_root());
 }
 
 #[test]
