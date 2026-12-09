@@ -633,6 +633,10 @@ where
         R::admits(version),
         "{version:?} does not run under these rules"
     );
+    assert!(
+        !R::has_dedicated_resolver(),
+        "{version:?} requires its dedicated resolver"
+    );
 
     // Fast path: all maps identical. Check pointer identity first (O(1) per
     // comparison, O(N) total): sibling forks derived from a common ancestor
@@ -1089,6 +1093,10 @@ where
     assert!(
         R::admits(version),
         "{version:?} does not run under these rules"
+    );
+    assert!(
+        !R::has_dedicated_resolver(),
+        "{version:?} requires its dedicated resolver"
     );
 
     // Fast path: all maps identical
