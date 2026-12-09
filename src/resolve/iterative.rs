@@ -1488,7 +1488,7 @@ mod tests {
             event_type: "m.room.create".into(),
             state_key: Some(String::new()),
             sender: "@admin:example.com".into(),
-            content: crate::json!({"room_version": "12.1", "creator": "@admin:example.com"}),
+            content: crate::json!({"room_version": "12", "creator": "@admin:example.com"}),
             ..Default::default()
         };
         let admin_join = member_ev(
