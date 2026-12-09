@@ -2177,6 +2177,7 @@ mod tests {
         // 4. Test check_auth_chain with m.room.create lacking state_key fallback
         let create_no_key: LeanEvent = LeanEvent {
             event_id: "$create_no_key".into(),
+            room_id: Some(rezzy::RoomId::new("!r:example.com")),
             event_type: "m.room.create".into(),
             sender: "@alice:example.com".into(),
             state_key: None, // lacks state_key

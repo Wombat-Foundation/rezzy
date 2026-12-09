@@ -12,6 +12,12 @@ fn make_create(id: &str, sender: &str, content: rezzy::JsonValue) -> LeanEvent {
     make_event(id, M_ROOM_CREATE, Some(""), sender, content)
 }
 
+/// Tags a fixture with a `room_id`, which v1-v11 PDUs must carry.
+fn with_room(mut event: LeanEvent) -> LeanEvent {
+    event.room_id = Some(rezzy::RoomId::new("!r:example.com"));
+    event
+}
+
 fn make_member(id: &str, target: &str, sender: &str, membership: &str) -> LeanEvent {
     make_event(
         id,
@@ -1044,12 +1050,12 @@ fn test_auth_chain_propagates_rejection_via_auth_events() {
     // check_auth_chain) without rerunning full auth checks against it.
     let events = utils::parse_jsonl_events(
         r#"
-{"event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{},"prev_events":[],"auth_events":[]}
-{"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
-{"event_id":"$join_rules","type":"m.room.join_rules","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"join_rule":"public"},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
-{"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:x.com","sender":"@bob:x.com","depth":3,"origin_server_ts":1003,"content":{"membership":"join"},"prev_events":["$join_rules"],"auth_events":["$create","$join_rules"]}
-{"event_id":"$bad_ban","type":"m.room.member","state_key":"@carol:x.com","sender":"@bob:x.com","depth":4,"origin_server_ts":1004,"content":{"membership":"ban"},"prev_events":["$bob_join"],"auth_events":["$create","$bob_join"]}
-{"event_id":"$downstream","type":"m.room.message","sender":"@alice:x.com","depth":5,"origin_server_ts":1005,"content":{"body":"hi"},"prev_events":["$bad_ban"],"auth_events":["$create","$alice_join","$bad_ban"]}
+{"room_id":"!r:x.com","event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{},"prev_events":[],"auth_events":[]}
+{"room_id":"!r:x.com","event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
+{"room_id":"!r:x.com","event_id":"$join_rules","type":"m.room.join_rules","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"join_rule":"public"},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
+{"room_id":"!r:x.com","event_id":"$bob_join","type":"m.room.member","state_key":"@bob:x.com","sender":"@bob:x.com","depth":3,"origin_server_ts":1003,"content":{"membership":"join"},"prev_events":["$join_rules"],"auth_events":["$create","$join_rules"]}
+{"room_id":"!r:x.com","event_id":"$bad_ban","type":"m.room.member","state_key":"@carol:x.com","sender":"@bob:x.com","depth":4,"origin_server_ts":1004,"content":{"membership":"ban"},"prev_events":["$bob_join"],"auth_events":["$create","$bob_join"]}
+{"room_id":"!r:x.com","event_id":"$downstream","type":"m.room.message","sender":"@alice:x.com","depth":5,"origin_server_ts":1005,"content":{"body":"hi"},"prev_events":["$bad_ban"],"auth_events":["$create","$alice_join","$bad_ban"]}
     "#,
     );
 
@@ -3632,6 +3638,13 @@ fn test_rule_4_aliases_missing_state_key_rejected() {
 
 #[test]
 fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_events() {
+    let make_event =
+        |id: &str, ty: &str, key: Option<&str>, sender: &str, content: rezzy::JsonValue| {
+            with_room(crate::test_lib::make_event(id, ty, key, sender, content))
+        };
+    let make_create = |id: &str, sender: &str, content: rezzy::JsonValue| {
+        with_room(make_create(id, sender, content))
+    };
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));
     let mut state = RoomState::new();
     insert_event(&mut state, M_ROOM_CREATE, "", create_ev);
@@ -3673,6 +3686,13 @@ fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_even
 
 #[test]
 fn test_check_auth_chain_aliases_v5_checks_power_levels_citations_and_duplicates() {
+    let make_event =
+        |id: &str, ty: &str, key: Option<&str>, sender: &str, content: rezzy::JsonValue| {
+            with_room(crate::test_lib::make_event(id, ty, key, sender, content))
+        };
+    let make_create = |id: &str, sender: &str, content: rezzy::JsonValue| {
+        with_room(make_create(id, sender, content))
+    };
     // Room v5 with both create and power-levels in state. Rule 2.2 now
     // requires the alias event to cite the current power-levels event too.
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));

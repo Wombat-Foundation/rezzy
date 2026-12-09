@@ -2303,7 +2303,7 @@ where
 {
     if required && event.room_id.is_none() {
         return Err(AuthError::InvalidSyntax(
-            "room_id is required for a room version 11 event".into(),
+            "room_id is required for this room version".into(),
         ));
     }
     Ok(())

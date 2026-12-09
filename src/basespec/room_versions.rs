@@ -286,7 +286,7 @@ pub struct Rules {
     pub strict_canonical_numbers: bool,
     /// Redaction table in force.
     pub redaction: RedactionProfile,
-    /// Reject a missing `room_id` at the auth pre-check (enabled for v11 only).
+    /// Reject a PDU with no top-level `room_id` (v1-v11; v12 derives it from the create event).
     pub create_room_id_required: bool,
     /// Create-event rules introduced by v12 (inherited by rows built from `rules_v12()`).
     pub create_rules_v12: bool,
@@ -356,7 +356,7 @@ const NO_V12: Rules = Rules {
     hash_alphabet: HashAlphabet::UrlSafe,
     strict_canonical_numbers: false,
     redaction: RedactionProfile::V1,
-    create_room_id_required: false,
+    create_room_id_required: true,
     create_rules_v12: false,
     create_citation_forbidden: false,
     creator_infinite_power: false,
@@ -406,7 +406,6 @@ const RULES_V10: Rules = Rules {
 
 const RULES_V11: Rules = Rules {
     redaction: RedactionProfile::V11,
-    create_room_id_required: true,
     ..RULES_V10
 };
 
@@ -519,7 +518,7 @@ mod tests {
                 strict: false,
                 redaction: RedactionProfile::V1,
                 ref_hash: false,
-                create_room_id_required: false,
+                create_room_id_required: true,
                 v12: false,
                 principal: false,
                 overlays: Overlays::NONE,
@@ -531,7 +530,7 @@ mod tests {
                 strict: true,
                 redaction: RedactionProfile::V9,
                 ref_hash: true,
-                create_room_id_required: false,
+                create_room_id_required: true,
                 v12: false,
                 principal: false,
                 overlays: Overlays::NONE,
