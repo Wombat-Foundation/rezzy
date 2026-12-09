@@ -117,6 +117,9 @@ pub(crate) fn expected_event_signer<'a>(value: &'a Value, room_version: &str) ->
 /// Returns `Err` when the event carries no `signatures` object, when a
 /// signature present for a known key fails to verify, or when its base64
 /// encoding is malformed.
+///
+/// Native verification covers stable room versions only; experimental formats
+/// are rejected as undefined rather than verified.
 pub fn verify_event_signatures(
     value: &Value,
     room_version: &str,

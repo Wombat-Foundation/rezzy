@@ -603,6 +603,7 @@ struct ResolveOptions<'a, Id, C, K> {
     precomputed_auth_diff: Option<&'a [Id]>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,
     state_maps: &[SharedState<Id, K>],
@@ -627,6 +628,10 @@ where
     assert!(
         !state_maps.is_empty(),
         "resolve_state_maps requires at least one state map"
+    );
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
     );
 
     // Fast path: all maps identical. Check pointer identity first (O(1) per
@@ -1065,6 +1070,7 @@ where
 /// auth-chain event needed to compute the auth difference is missing. Also
 /// panics for V3 when distinct input maps require iterative resolution.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn resolve_state_maps_lazy_with_diff_with<R: crate::basespec::rules::Rules, Id, C>(
     rules: R,
     state_maps: &[SharedState<Id>],
@@ -1079,6 +1085,10 @@ where
     assert!(
         !state_maps.is_empty(),
         "resolve_state_maps_lazy requires at least one state map"
+    );
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
     );
 
     // Fast path: all maps identical

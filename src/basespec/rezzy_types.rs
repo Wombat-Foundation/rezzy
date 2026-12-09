@@ -1197,7 +1197,7 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
             spec_is_v11_or_later(spec),
             spec_is_v6_or_later(spec),
         ),
-        None => {}
+        None => Ok(()),
     }
 }
 
@@ -3504,6 +3504,14 @@ impl LeanEvent<String, Value, String> {
             FIELD_PREV_EVENTS, FIELD_REDACTS, FIELD_REJECTED, FIELD_SENDER, FIELD_SOFT_FAIL,
             FIELD_STATE_KEY, FIELD_TYPE, M_ROOM_REDACTION,
         };
+
+        if let Some(ver) = room_version {
+            if R::lookup(ver).is_none() {
+                return Err(alloc::format!(
+                    "no rules for room version {ver}: the selected rules do not implement that wire format"
+                ));
+            }
+        }
 
         let auth_events = R::parse_auth_edges(value)?;
 

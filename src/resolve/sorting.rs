@@ -132,6 +132,10 @@ where
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn with_cycle_diagnostics(self) -> KahnSortResult<Id> {
+        assert!(
+            self.version.is_stable(),
+            "with_cycle_diagnostics uses Stable rules; call with_cycle_diagnostics_with_rules for experimental versions"
+        );
         self.with_cycle_diagnostics_with_rules::<Stable>()
     }
 
@@ -509,6 +513,11 @@ where
 ///
 /// Events closer to the current power-levels event are applied **last**
 /// and therefore win for same-key conflicts (last-write-wins).
+///
+/// # Panics
+///
+/// Panics when `version` is not a stable version. Use
+/// [`mainline_sort_with_rules`] to select experimental rules explicitly.
 pub fn mainline_sort<Id, C, E>(
     events: &mut [&E],
     mainline: &[Id],
@@ -519,6 +528,10 @@ pub fn mainline_sort<Id, C, E>(
     C: Clone + EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
+    assert!(
+        version.is_stable(),
+        "mainline_sort uses Stable rules; call mainline_sort_with_rules for experimental versions"
+    );
     mainline_sort_with_rules::<Stable, Id, C, E>(events, mainline, auth_context, version);
 }
 

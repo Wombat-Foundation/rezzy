@@ -96,6 +96,9 @@ impl SignatureVerifier for Ed25519ConsensusVerifier {
 /// # Errors
 /// Returns `Err` if any event has no signature this verifier holds a key for,
 /// if a signature is malformed, or if verification fails for any signature.
+///
+/// Native verification covers stable room versions only; experimental formats
+/// are rejected as undefined rather than verified.
 pub fn verify_sequential(
     events: &[Value],
     room_version: &str,
