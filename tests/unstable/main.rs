@@ -33,3 +33,4 @@ mod test_causal_vectors;
 mod test_merkle;
 mod test_semilattice;
 mod test_state_dag;
+mod test_traversal;
