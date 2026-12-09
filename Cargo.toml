@@ -238,6 +238,10 @@ name = "unit"
 path = "tests/unit/main.rs"
 
 [[test]]
+name = "unstable"
+path = "tests/unstable/main.rs"
+
+[[test]]
 name = "test_snapshots"
 path = "tests/test_snapshots.rs"
 required-features = ["stress"]
