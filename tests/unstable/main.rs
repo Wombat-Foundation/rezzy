@@ -30,6 +30,7 @@ macro_rules! cases {
 mod test_auth;
 mod test_causal;
 mod test_causal_vectors;
+mod test_cdo;
 mod test_merkle;
 mod test_room_version_rules;
 mod test_semilattice;
