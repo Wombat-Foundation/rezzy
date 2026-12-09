@@ -41,6 +41,10 @@ impl Rules for Cygnus {
     fn base_reference_hash_allowed(_room_version: &str) -> bool {
         false
     }
+
+    fn extra_auth_event_types() -> &'static [&'static str] {
+        EXTRA_AUTH_EVENT_TYPES
+    }
 }
 
 #[cfg(test)]

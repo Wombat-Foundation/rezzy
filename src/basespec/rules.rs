@@ -111,6 +111,16 @@ pub trait Rules: Copy {
         true
     }
 
+    /// Event types an overlay adds to the auth-event whitelist beyond the
+    /// stock v12 set.
+    ///
+    /// Stock rules add nothing. An overlay returns its own static list, so the
+    /// registry row stays free of overlay-specific data.
+    #[must_use]
+    fn extra_auth_event_types() -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
     /// resolution inputs. State-DAG rules override the complete operation by
     /// returning false.

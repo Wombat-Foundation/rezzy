@@ -321,13 +321,6 @@ pub struct RoomVersionSpec {
     pub rules: Rules,
     /// Overlays the caller must implement.
     pub required_overlays: Overlays,
-    /// Extra event types an overlay adds to the auth-event whitelist. Empty
-    /// for every stock row; unstable overlay rows fill it from their own
-    /// module.
-    ///
-    /// This is declarative data (a whitelist), not a behavior switch: auth
-    /// unions it into the allowed set and never branches on a version id.
-    pub extra_auth_event_types: &'static [&'static str],
 }
 
 impl RoomVersionSpec {
@@ -453,7 +446,6 @@ const fn spec(
         resolver,
         rules,
         required_overlays,
-        extra_auth_event_types: &[],
     }
 }
 

@@ -105,7 +105,7 @@ impl EventLike for EventWithSeparateStateEdges {
         Cow::Borrowed("m.room.message")
     }
 
-    fn sender(&self) -> &str {
+    fn sender(&self) -> &'static str {
         "@alice:example.com"
     }
 

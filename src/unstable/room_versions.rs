@@ -23,7 +23,6 @@ const fn experimental(
     resolver: StateResVersion,
     rules: crate::basespec::room_versions::Rules,
     required_overlays: Overlays,
-    extra_auth_event_types: &'static [&'static str],
 ) -> RoomVersionSpec {
     RoomVersionSpec {
         id,
@@ -31,7 +30,6 @@ const fn experimental(
         resolver,
         rules,
         required_overlays,
-        extra_auth_event_types,
     }
 }
 
@@ -42,7 +40,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::VERSION,
         rules_v12(),
         Overlays::NONE,
-        &[],
     ),
     // MSC4242 State DAGs.
     experimental(
@@ -50,7 +47,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
-        &[],
     ),
     // MSC3389 relation-preserving redaction (v10 base). Its redaction table is
     // a whole-function override on `unstable::msc3389::Msc3389`.
@@ -59,7 +55,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         StateResVersion::V2,
         rules_v10(),
         Overlays::NONE,
-        &[],
     ),
     // MSC00FC Cygnus: v12 rules plus the caller-supplied identity overlay.
     // Its hash-ownership refusal is a whole-function override on
@@ -72,7 +67,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
             ..rules_v12()
         },
         Overlays::CYGNUS_IDENTITY,
-        crate::unstable::cygnus::EXTRA_AUTH_EVENT_TYPES,
     ),
     // Rezzy V3 certified causal governance.
     experimental(
@@ -80,7 +74,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::cdo::VERSION,
         rules_v12(),
         Overlays::NONE,
-        &[],
     ),
 ];
 

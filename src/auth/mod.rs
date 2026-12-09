@@ -952,8 +952,7 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             return Ok(());
         };
         let declared = declared_rules(state)?;
-        let extra_auth_event_types = R::lookup(room_version_str_or_v1(state)?)
-            .map_or(&[][..], |spec| spec.extra_auth_event_types);
+        let extra_auth_event_types = R::extra_auth_event_types();
 
         // Rule 2.4 (V1–V11): auth_events must contain m.room.create
         if !declared.create_citation_forbidden {
