@@ -17,6 +17,7 @@ impl crate::basespec::rules::Rules for Msc3389 {
         room_version: &str,
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
         crate::unstable::room_versions::lookup_any(room_version)
+            .filter(|s| s.id == "org.matrix.msc3389.10")
     }
 
     fn redaction_rule(

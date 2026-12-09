@@ -30,6 +30,7 @@ impl Rules for Cygnus {
         room_version: &str,
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
         crate::unstable::room_versions::lookup_any(room_version)
+            .filter(|s| s.id == "tk.nutra.cygnus.12")
     }
 
     fn implemented_overlays() -> crate::basespec::room_versions::Overlays {

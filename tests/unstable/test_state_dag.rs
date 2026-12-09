@@ -1052,8 +1052,13 @@ fn test_derive_auth_events_for_membership() {
         None,
     );
 
-    let auth_events = derive_auth_events_from_state_dag(&bob_join, &state_at_tip, &events, "12.1")
-        .expect("derive auth events");
+    let auth_events = derive_auth_events_from_state_dag(
+        &bob_join,
+        &state_at_tip,
+        &events,
+        "org.matrix.msc4242.12",
+    )
+    .expect("derive auth events");
 
     // In V2.1+ / V2.2, create is omitted.
     // Member join requires: sender member (none yet for @bob), power_levels ($pl), join_rules ($jr)
@@ -1105,7 +1110,8 @@ fn test_derive_auth_events_rejects_if_auth_event_is_rejected() {
         None,
     );
 
-    let err = derive_auth_events_from_state_dag(&msg, &state, &events, "12.1").unwrap_err();
+    let err = derive_auth_events_from_state_dag(&msg, &state, &events, "org.matrix.msc4242.12")
+        .unwrap_err();
     assert_eq!(
         err,
         rezzy::auth::AuthError::RejectedAuthEvent {
@@ -1195,8 +1201,13 @@ fn test_v2_2_derives_auth_from_single_state_parent_citation() {
         Some(&"$jr".to_string())
     );
 
-    let derived_auth = derive_auth_events_from_state_dag(&bob_join, &state_before, &events, "12.1")
-        .expect("derive auth events from state DAG");
+    let derived_auth = derive_auth_events_from_state_dag(
+        &bob_join,
+        &state_before,
+        &events,
+        "org.matrix.msc4242.12",
+    )
+    .expect("derive auth events from state DAG");
     assert!(
         derived_auth.contains(&"$pl".to_string()),
         "derived auth events must include power_levels, though Bob never cited it"
@@ -1407,8 +1418,9 @@ fn authorise_against_dag(
         &empty_key,
     ))
     .expect("state before");
-    let derived = derive_auth_events_from_state_dag(event, &state_before, events, "12.1")
-        .expect("derived auth events");
+    let derived =
+        derive_auth_events_from_state_dag(event, &state_before, events, "org.matrix.msc4242.12")
+            .expect("derived auth events");
     let mut authorised = event.clone();
     authorised.auth_events = derived;
     let room_state = room_state_from_shared(&state_before, events);

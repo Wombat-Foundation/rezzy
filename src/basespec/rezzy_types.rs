@@ -179,7 +179,7 @@ impl StateResVersion {
     /// Whether this is one of the stable resolver versions (V1, V2, V2.1).
     #[must_use]
     pub fn is_stable(&self) -> bool {
-        matches!(self.name, "V1" | "V2" | "V2_1")
+        *self == Self::V1 || *self == Self::V2 || *self == Self::V2_1
     }
 
     /// The variant's display name (e.g. `"V2_1"`).
@@ -1197,15 +1197,7 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
             spec_is_v11_or_later(spec),
             spec_is_v6_or_later(spec),
         ),
-        None => write_redacted_canonical_impl(
-            out,
-            value,
-            RedactionRule::None,
-            false,
-            preserved_keys,
-            false,
-            false,
-        ),
+        None => {}
     }
 }
 

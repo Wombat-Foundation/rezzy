@@ -61,6 +61,13 @@ pub trait Rules: Copy {
         version.is_stable()
     }
 
+    /// Whether these rules resolve through their own entry point, never the
+    /// iterative resolver.
+    #[must_use]
+    fn has_dedicated_resolver() -> bool {
+        false
+    }
+
     /// Resolves a wire room-version id to its registry row. Stock rules see
     /// only the stable table; unstable rules override this to also see their
     /// experimental rows, so stable code never reaches unstable rows.

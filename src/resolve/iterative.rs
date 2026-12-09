@@ -996,8 +996,8 @@ where
         empty_key,
     } = inputs;
     assert!(
-        R::admits(version),
-        "{version:?} does not run under these rules"
+        R::admits(version) && !R::has_dedicated_resolver(),
+        "{version:?} does not run under these rules or needs its dedicated resolver"
     );
     let original_conflicted_keys =
         prepare_conflicted_and_keys(conflicted_events, auth_context, version);
@@ -1410,8 +1410,8 @@ where
         empty_key,
     } = inputs;
     assert!(
-        R::admits(version),
-        "{version:?} does not run under these rules"
+        R::admits(version) && !R::has_dedicated_resolver(),
+        "{version:?} does not run under these rules or needs its dedicated resolver"
     );
     let derived_conflicted_keys;
     let conflicted_keys = if let Some(ck) = options.conflicted_keys_override {

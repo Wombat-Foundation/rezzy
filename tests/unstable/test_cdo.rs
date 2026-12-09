@@ -732,3 +732,37 @@ fn test_cdo_demotion_dominates_absent_sender() {
          so an independent-branch demotion must dominate his ban"
     );
 }
+
+#[test]
+#[should_panic(expected = "dedicated resolver")]
+fn iterative_resolver_refuses_v3() {
+    let events = utils::parse_jsonl_events(
+        r#"
+        {"event_id": "$create", "type": "m.room.create", "state_key": "", "sender": "@a:x", "origin_server_ts": 1}
+        {"event_id": "$j1", "type": "m.room.member", "state_key": "@a:x", "sender": "@a:x", "origin_server_ts": 2, "content": {"membership": "join"}, "auth_events": ["$create"]}
+        {"event_id": "$j2", "type": "m.room.member", "state_key": "@a:x", "sender": "@a:x", "origin_server_ts": 3, "content": {"membership": "leave"}, "auth_events": ["$create"]}
+        "#,
+    );
+    let ctx = utils::to_event_map(&events);
+    let map = |member: &str| -> rezzy::PersistentOrdMap<(rezzy::EventType, String), String> {
+        [
+            (
+                ("m.room.create".into(), String::new()),
+                "$create".to_string(),
+            ),
+            (
+                ("m.room.member".into(), "@a:x".to_string()),
+                member.to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect()
+    };
+    let version = rezzy::unstable::v2_1_1::cdo::VERSION;
+    let _ = rezzy::resolve_state_maps_with(
+        rezzy::unstable::v2_1_1::cdo::V3,
+        &[map("$j1"), map("$j2")],
+        &ctx,
+        version,
+    );
+}

@@ -31,7 +31,7 @@ presence in this crate does not make them supported stable behavior.
 |        _12.1_ \*         |      _V2.1.1_       | Experimental resolver variant             |
 | _org.matrix.msc4242_ \*  |       _V2.2_        | Unstable — State DAGs ([MSC4242])         |
 | _tk.nutra.cygnus.12_ \*  |  _V2.1_ + overlay   | Unstable MSC00FC overlay (experimental)   |
-| _tk.nutra.msc4511.12_ \* | _V2.1_ + checkpoint | Unstable MSC4511C target profile          |
+| _tk.nutra.msc4511.12_ \* | _V2.1_ + checkpoint | Unstable MSC4511C profile — not a recognized room version; select V2.1 and opt in to the checkpoint helpers |
 |   _tk.nutra.cdo.12_ \*   |        _V3_         | Unstable Rezzy-specific experimental path |
 
 <!-- markdownlint-enable MD013 -->

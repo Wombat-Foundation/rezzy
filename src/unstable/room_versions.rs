@@ -93,6 +93,17 @@ pub fn lookup_any(room_version: &str) -> Option<&'static RoomVersionSpec> {
     crate::basespec::room_versions::lookup(room_version).or_else(|| lookup(room_version))
 }
 
+/// Stable rows plus the experimental rows that run on `resolver`; what a
+/// resolver-version rules type may see.
+#[must_use]
+pub(crate) fn lookup_for_resolver(
+    room_version: &str,
+    resolver: crate::StateResVersion,
+) -> Option<&'static RoomVersionSpec> {
+    lookup_any(room_version)
+        .filter(|s| s.stability == Stability::Stable || s.resolver.name() == resolver.name())
+}
+
 /// Looks up an experimental wire room-version string.
 #[must_use]
 pub(crate) fn lookup(room_version: &str) -> Option<&'static RoomVersionSpec> {

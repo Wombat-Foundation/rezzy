@@ -19,7 +19,7 @@ impl crate::basespec::rules::Rules for V2_2 {
     fn lookup(
         room_version: &str,
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
-        crate::unstable::room_versions::lookup_any(room_version)
+        crate::unstable::room_versions::lookup_for_resolver(room_version, VERSION)
     }
 
     fn admits(version: StateResVersion) -> bool {

@@ -42,7 +42,7 @@ pub const USER_AGENT: &str = concat!("rezzy/", env!("CARGO_PKG_VERSION"));
 use crate::timeline_order::{OrderKey, TimelineOrder};
 use format::{format_cli_output, FormattingContext};
 use rezzy::OutputFormat;
-use rezzy::{LeanEvent, StateResVersion};
+use rezzy::StateResVersion;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -401,8 +401,13 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     let mut compatibility_mxids: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
 
     for val in raw_events {
-        match LeanEvent::from_value(&val, Some(syntactic_room_version.as_str())) {
-            Ok(ev) => {
+        let parsed_event = rezzy::with_rules!(version, r => utils::parse_and_validate_with(
+            r,
+            &val,
+            syntactic_room_version.as_str()
+        ));
+        match parsed_event {
+            Ok((ev, checked)) => {
                 // A syntactically-invalid-but-parseable event (e.g. a
                 // malformed sender MXID a lenient origin server already
                 // accepted into a real room's history) is treated as
@@ -414,7 +419,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
                 // Excluding it here (never inserted into raw_map/events_map)
                 // keeps it out of state resolution the same way an
                 // AuthError-rejected event would be.
-                match ev.validate_syntactic(&syntactic_room_version) {
+                match checked {
                     Ok(outcome) => {
                         if args.debug && !rezzy::basespec::rezzy_types::is_valid_mxid(&ev.sender) {
                             eprintln!(

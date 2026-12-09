@@ -41,12 +41,31 @@ pub type SharedStateMap = std::sync::Arc<ResolvedState>;
 ///
 /// Returns an error when the room version is unsupported.
 pub fn parse_room_version(ver: &str) -> Result<StateResVersion, AppError> {
-    StateResVersion::from_room_version(ver).ok_or_else(|| {
+    let spec = rezzy::unstable::room_versions::lookup_any(ver);
+    spec.map(|spec| spec.resolver).ok_or_else(|| {
         err!(
             ErrorCode::UnsupportedVersion,
             "Unsupported room version: {ver}"
         )
     })
+}
+
+/// Result of syntactic validation for one parsed event.
+pub type SyntacticCheck = Result<rezzy::Outcome<(), String>, &'static str>;
+
+/// Parses one event under `R`'s room-version rules, then validates it.
+///
+/// # Errors
+///
+/// Returns the parse error, or the syntactic-validation reason with its outcome.
+pub fn parse_and_validate_with<R: rezzy::basespec::rules::Rules>(
+    _rules: R,
+    value: &rezzy::JsonValue,
+    room_version: &str,
+) -> Result<(LeanEvent, SyntacticCheck), String> {
+    let ev = LeanEvent::from_value_with_rules::<R>(value, Some(room_version))?;
+    let checked = ev.validate_syntactic_with_rules::<R>(room_version);
+    Ok((ev, checked))
 }
 
 /// Detect the room version from a state map.
