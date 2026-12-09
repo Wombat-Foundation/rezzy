@@ -16,6 +16,26 @@ use crate::basespec::rezzy_types::{EventContent, EventId, EventProvider, LeanEve
 use crate::state::at::SharedState;
 use core::borrow::Borrow;
 
+/// Admits `room_version` under `R`: the row exists and every required overlay
+/// is implemented. Ingest and resolver edges run this so missing support fails closed.
+///
+/// # Errors
+/// Returns a message naming the unknown version or the unmet overlays.
+pub fn admit_room_version<R: Rules>(
+    room_version: &str,
+) -> Result<&'static crate::basespec::room_versions::RoomVersionSpec, alloc::string::String> {
+    let spec = R::lookup(room_version)
+        .ok_or_else(|| alloc::format!("no rules for unsupported room version {room_version}"))?;
+    spec.require_overlays(R::implemented_overlays())
+        .map_err(|missing| {
+            alloc::format!(
+                "room version {room_version} requires unimplemented overlays: {:?}",
+                missing.0
+            )
+        })?;
+    Ok(spec)
+}
+
 /// What the local-auth fallback is being asked about.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug)]

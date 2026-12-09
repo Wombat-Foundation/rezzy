@@ -45,3 +45,14 @@ fn cygnus_validation_accepts_principals_and_rejects_base_reference_hash() {
     );
     assert!(reference_hash(&create, "tk.nutra.cygnus.12").is_err());
 }
+
+#[test]
+fn admission_fails_closed_for_missing_support() {
+    use rezzy::basespec::rules::{admit_room_version, Stable};
+    use rezzy::unstable::{cygnus::Cygnus, v2_1_1::V2_1_1};
+
+    assert!(admit_room_version::<Stable>("tk.nutra.cygnus.12").is_err());
+    assert!(admit_room_version::<V2_1_1>("tk.nutra.cygnus.12").is_err());
+    assert!(admit_room_version::<Cygnus>("tk.nutra.cygnus.12").is_ok());
+    assert!(admit_room_version::<Stable>("12").is_ok());
+}

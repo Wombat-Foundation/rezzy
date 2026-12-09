@@ -1410,17 +1410,7 @@ pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
     room_version: &str,
     room_id: Option<&str>,
 ) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
-    let Some(spec) = R::lookup(room_version) else {
-        return Err(alloc::format!(
-            "no ingest rules for unsupported room version {room_version}"
-        ));
-    };
-    if let Err(missing) = spec.require_overlays(R::implemented_overlays()) {
-        return Err(alloc::format!(
-            "room version {room_version} requires overlays this caller does not implement: {:?}",
-            missing.0
-        ));
-    }
+    let spec = crate::basespec::rules::admit_room_version::<R>(room_version)?;
     let derives_event_ids =
         spec.rules.event_ids == crate::basespec::room_versions::EventIds::ReferenceHash;
     let shared_room_id = room_id.map(RoomId::new);
