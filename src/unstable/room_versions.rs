@@ -20,6 +20,7 @@ use crate::basespec::room_versions::{rules_v10, rules_v12, Overlays, RoomVersion
 
 const fn experimental(
     id: &'static str,
+    parent: &'static str,
     resolver: StateResVersion,
     rules: crate::basespec::room_versions::Rules,
     required_overlays: Overlays,
@@ -27,6 +28,7 @@ const fn experimental(
     RoomVersionSpec {
         id,
         stability: Stability::Experimental,
+        parent: Some(parent),
         resolver,
         rules,
         required_overlays,
@@ -37,6 +39,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // Room v12 with the rezzy-internal ban-evasion hardening resolver.
     experimental(
         "12.1",
+        "12",
         crate::unstable::v2_1_1::VERSION,
         rules_v12(),
         Overlays::NONE,
@@ -44,6 +47,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // MSC4242 State DAGs.
     experimental(
         "org.matrix.msc4242.12",
+        "12",
         crate::unstable::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
@@ -52,6 +56,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // a whole-function override on `unstable::msc3389::Msc3389`.
     experimental(
         "org.matrix.msc3389.10",
+        "10",
         StateResVersion::V2,
         rules_v10(),
         Overlays::NONE,
@@ -61,6 +66,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // `unstable::cygnus::Cygnus`.
     experimental(
         "tk.nutra.cygnus.12",
+        "12",
         StateResVersion::V2_1,
         crate::basespec::room_versions::Rules {
             principal_identifiers: true,
@@ -71,6 +77,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // Rezzy V3 certified causal governance.
     experimental(
         "tk.nutra.cdo.12",
+        "12",
         crate::unstable::v2_1_1::cdo::VERSION,
         rules_v12(),
         Overlays::NONE,
@@ -100,6 +107,14 @@ mod tests {
     fn experimental_rows_are_marked() {
         for spec in EXPERIMENTAL {
             assert_eq!(spec.stability, Stability::Experimental, "{}", spec.id);
+        }
+    }
+
+    #[test]
+    fn experimental_rows_derive_from_a_known_row() {
+        for spec in EXPERIMENTAL {
+            let parent = spec.parent.expect("an experimental row has a parent");
+            assert!(lookup_any(parent).is_some(), "{}", spec.id);
         }
     }
 

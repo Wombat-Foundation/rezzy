@@ -315,6 +315,8 @@ pub struct RoomVersionSpec {
     pub id: &'static str,
     /// Stability tier.
     pub stability: Stability,
+    /// The room version this row derives from; `None` only for v1.
+    pub parent: Option<&'static str>,
     /// Resolver algorithm.
     pub resolver: StateResVersion,
     /// Declared-version rules.
@@ -435,6 +437,7 @@ const V12: Rules = rules_v12();
 
 const fn spec(
     id: &'static str,
+    parent: Option<&'static str>,
     resolver: StateResVersion,
     rules: Rules,
     required_overlays: Overlays,
@@ -442,6 +445,7 @@ const fn spec(
     RoomVersionSpec {
         id,
         stability: Stability::Stable,
+        parent,
         resolver,
         rules,
         required_overlays,
@@ -452,24 +456,85 @@ const fn spec(
 // runtime allocation. Experimental rows are appended by
 // `crate::unstable::room_versions`.
 static STABLE: &[RoomVersionSpec] = &[
-    spec("1", StateResVersion::V1, RULES_V1, Overlays::NONE),
-    spec("2", StateResVersion::V2, RULES_V2, Overlays::NONE),
-    spec("3", StateResVersion::V2, RULES_V3, Overlays::NONE),
-    spec("4", StateResVersion::V2, RULES_V4, Overlays::NONE),
-    spec("5", StateResVersion::V2, RULES_V4, Overlays::NONE),
-    spec("6", StateResVersion::V2, RULES_V6, Overlays::NONE),
-    spec("7", StateResVersion::V2, RULES_V6, Overlays::NONE),
-    spec("8", StateResVersion::V2, RULES_V8, Overlays::NONE),
-    spec("9", StateResVersion::V2, RULES_V9, Overlays::NONE),
-    spec("10", StateResVersion::V2, RULES_V10, Overlays::NONE),
+    spec("1", None, StateResVersion::V1, RULES_V1, Overlays::NONE),
     spec(
-        "org.matrix.msc4014",
+        "2",
+        Some("1"),
+        StateResVersion::V2,
+        RULES_V2,
+        Overlays::NONE,
+    ),
+    spec(
+        "3",
+        Some("2"),
+        StateResVersion::V2,
+        RULES_V3,
+        Overlays::NONE,
+    ),
+    spec(
+        "4",
+        Some("3"),
+        StateResVersion::V2,
+        RULES_V4,
+        Overlays::NONE,
+    ),
+    spec(
+        "5",
+        Some("4"),
+        StateResVersion::V2,
+        RULES_V4,
+        Overlays::NONE,
+    ),
+    spec(
+        "6",
+        Some("5"),
+        StateResVersion::V2,
+        RULES_V6,
+        Overlays::NONE,
+    ),
+    spec(
+        "7",
+        Some("6"),
+        StateResVersion::V2,
+        RULES_V6,
+        Overlays::NONE,
+    ),
+    spec(
+        "8",
+        Some("7"),
+        StateResVersion::V2,
+        RULES_V8,
+        Overlays::NONE,
+    ),
+    spec(
+        "9",
+        Some("8"),
+        StateResVersion::V2,
+        RULES_V9,
+        Overlays::NONE,
+    ),
+    spec(
+        "10",
+        Some("9"),
         StateResVersion::V2,
         RULES_V10,
         Overlays::NONE,
     ),
-    spec("11", StateResVersion::V2, RULES_V11, Overlays::NONE),
-    spec("12", StateResVersion::V2_1, V12, Overlays::NONE),
+    spec(
+        "org.matrix.msc4014",
+        Some("10"),
+        StateResVersion::V2,
+        RULES_V10,
+        Overlays::NONE,
+    ),
+    spec(
+        "11",
+        Some("10"),
+        StateResVersion::V2,
+        RULES_V11,
+        Overlays::NONE,
+    ),
+    spec("12", Some("11"), StateResVersion::V2_1, V12, Overlays::NONE),
 ];
 
 /// Looks up a wire room-version string.
@@ -494,6 +559,18 @@ mod tests {
     /// One row per wire id, asserting the capabilities directly rather than
     /// comparing two functions derived from the same table. A changed row must
     /// be accompanied by a changed expectation here.
+    #[test]
+    fn stable_lineage_is_a_single_chain_rooted_at_v1() {
+        for spec in STABLE {
+            let mut node = spec;
+            for _ in 0..STABLE.len() {
+                let Some(parent) = node.parent else { break };
+                node = lookup(parent).expect("a stable parent is a stable row");
+            }
+            assert_eq!((spec.id, node.id, node.parent), (spec.id, "1", None));
+        }
+    }
+
     #[test]
     fn room_id_is_required_on_every_stable_version_before_v12() {
         for spec in STABLE {
