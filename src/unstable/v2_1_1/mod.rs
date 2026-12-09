@@ -1,6 +1,6 @@
 //! Experimental V2.1.1 resolver variant (ban-evasion hardening).
 //!
-//! Lineage node: V2.1 → **V2.1.1** → { [`msc4242`] (V2.2), [`cdo`] (V3) }.
+//! Lineage node: V2.1 → **V2.1.1** → { `msc4242` (V2.2), [`cdo`] (V3) }.
 //! The children live below this module, mirroring the tree; each derives from
 //! its parent and overrides only what it changes.
 //!
@@ -8,7 +8,6 @@
 //! rest. Stable code reads the resulting flags and never names this variant.
 
 pub mod cdo;
-pub mod msc4242;
 pub(crate) mod pipeline;
 
 use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};

@@ -36,7 +36,7 @@ pub type Hash = [u8; HASH_SIZE];
 /// anything when it is either (a) folded into an `event_root` an event's
 /// sender actually signed (a true MSC4511C Part C proof), or (b) signed
 /// after the fact by whoever computed it, standing behind it as a responder
-/// (a Part B attestation -- see `crate::signing::attest` when the
+/// (a Part B attestation -- see `crate::unstable::msc4511::sign_attest` when the
 /// `signing-consensus` feature is enabled). Neither case is automatic: this type
 /// exists so a caller cannot accidentally hand a bare computed root to code
 /// that presents it as authoritative without having gone through one of
@@ -45,7 +45,7 @@ pub type Hash = [u8; HASH_SIZE];
 /// A root computed over event IDs from a room that never adopted MSC4511C
 /// (any room in existence today) can *never* reach case (a) -- nothing signs
 /// a `causal_set`/`state_root` field on those events. It can still reach
-/// case (b): sign this value yourself via `crate::signing::attest::sign_attestation`
+/// case (b): sign this value yourself via `crate::unstable::msc4511::sign_attest::sign_attestation`
 /// and the result is a real, checkable claim -- just a Part B one, only as
 /// trustworthy as that one signer, not a room-participant-committed
 /// guarantee.

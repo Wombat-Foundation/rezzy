@@ -27,7 +27,7 @@
 //!    against the progressively-built resolved state.
 //!
 //! For the lattice-coordinatized variant (parallel, `O(1)` projection), see
-//! [`crate::resolve::semilattice::resolve_semilattice_fold`].
+//! [`crate::unstable::semilattice::resolve_semilattice_fold`].
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::EventProvider;
@@ -478,7 +478,7 @@ where
 
     let mut power_events = HashMap::new();
     let mut non_power_events = HashMap::new();
-    crate::resolve::semilattice::route_power_events(
+    route_power_events(
         conflicted_events,
         &mut power_events,
         &mut non_power_events,
@@ -568,6 +568,38 @@ impl<'a, Id, C, K, S1, S2, Spl> IterativeInputs<'a, Id, C, K, S1, S2, Spl> {
             version,
             pl_cache,
             empty_key,
+        }
+    }
+}
+
+/// Classifies conflicted events into power events and non-power events.
+///
+/// Power events are those that affect the room's administrative state:
+/// - `m.room.create`
+/// - `m.room.power_levels`
+/// - `m.room.join_rules`
+/// - V1: all `m.room.member` events (its separate membership-conflict pass)
+/// - V2 and later: member events that are bans or kicks
+///
+/// Non-power events are everything else (messages, topics, `m.room.third_party_invite`, etc.).
+pub fn route_power_events<
+    Id: EventId,
+    C: Clone + EventContent,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    S3: BuildHasher,
+    K: Clone + AsRef<str>,
+>(
+    sort_set: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
+    power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S2>,
+    non_power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S3>,
+    version: crate::StateResVersion,
+) {
+    for (id, ev) in sort_set {
+        if ev.is_power_event(version) {
+            power_events.insert(id.clone(), ev.clone());
+        } else {
+            non_power_events.insert(id.clone(), ev.clone());
         }
     }
 }
@@ -846,7 +878,7 @@ where
 {
     /// Bundles the inputs accepted by
     /// [`resolve_iterative_sort_with_conflicted_keys`] and
-    /// [`crate::resolve::semilattice::resolve_semilattice_fold_with_conflicted_keys`].
+    /// [`crate::unstable::semilattice::resolve_semilattice_fold_with_conflicted_keys`].
     #[must_use]
     pub fn new(
         unconflicted_state: &'a SharedState<Id, K>,
@@ -870,7 +902,7 @@ where
 /// This is the cache-free counterpart of [`resolve_iterative_sort_with_cache`]
 /// for callers that need to exclude supplemental auth-chain events from
 /// deciding their own state keys. Its inputs intentionally match
-/// [`crate::resolve::semilattice::resolve_semilattice_fold_with_conflicted_keys`]
+/// [`crate::unstable::semilattice::resolve_semilattice_fold_with_conflicted_keys`]
 /// so the two resolver strategies can be compared directly.
 #[must_use]
 pub fn resolve_iterative_sort_with_conflicted_keys<Id, C, K, S1, S2>(

@@ -4318,7 +4318,7 @@ fn test_msc4242_prev_state_events_limit_in_check_auth() {
         content: json!({}),
     };
     let state = EmptyState;
-    let res = rezzy::auth::check_auth(&ev, &state, rezzy::unstable::v2_1_1::msc4242::VERSION, None);
+    let res = rezzy::auth::check_auth(&ev, &state, rezzy::unstable::msc4242::VERSION, None);
     assert!(matches!(
         res,
         Err(AuthError::InvalidSyntax(ref msg)) if msg.contains("prev_state_events exceeds maximum allowed length of 20")
@@ -4378,7 +4378,7 @@ fn test_v2_2_auth_context_skips_auth_events_selection_rules() {
     let result = check_auth_with_context(
         &event,
         &state,
-        rezzy::unstable::v2_1_1::msc4242::VERSION,
+        rezzy::unstable::msc4242::VERSION,
         None,
         Some(&provider),
     );

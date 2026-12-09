@@ -16,9 +16,9 @@
 //! ```text
 //! unstable/
 //! ├── v2_1_1/            V2.1.1 hardening (room version 12.1), child of stable V2.1
-//! │   ├── msc4242/       V2.2 State DAGs, child of V2.1.1
 //! │   └── cdo/           V3 certified causal governance (tk.nutra.cdo.12), child of V2.1.1;
 //! │                      the retired CDO filter is kept as design history
+//! ├── msc4242/           V2.2 State DAGs (derives from V2.1.1)
 //! ├── msc4511/           tk.nutra.msc4511.12 checkpoint overlay on v12 (experimental)
 //! ├── room_versions.rs   registry rows for the unstable room versions
 //! └── cli.rs             CLI parsing of the unstable resolver names
@@ -30,6 +30,8 @@
 #[cfg(feature = "cli")]
 mod cli;
 pub mod cuckoo_verify;
+pub mod msc4242;
 pub mod msc4511;
 pub mod room_versions;
+pub mod semilattice;
 pub mod v2_1_1;

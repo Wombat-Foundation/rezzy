@@ -409,7 +409,7 @@ mod state_res_version_gate_tests {
             (StateResVersion::V2, false, false, true),
             (StateResVersion::V2_1, true, false, true),
             (crate::unstable::v2_1_1::VERSION, true, true, true),
-            (crate::unstable::v2_1_1::msc4242::VERSION, true, true, true),
+            (crate::unstable::msc4242::VERSION, true, true, true),
             (crate::unstable::v2_1_1::cdo::VERSION, true, true, true),
         ];
         for (version, expect_v2_1_plus, expect_ban_evasion, expect_join_authorised) in table {
@@ -1590,7 +1590,7 @@ pub trait DagNode {
         }
     }
 
-    /// `auth_events()`, but empty under [`crate::unstable::v2_1_1::msc4242::VERSION`] (MSC4242).
+    /// `auth_events()`, but empty under [`crate::unstable::msc4242::VERSION`] (MSC4242).
     ///
     /// Implementations that share one field between `auth_events()` and
     /// `prev_state_events()` (see [`LeanEvent`]'s impl) make `auth_events()`
@@ -4282,7 +4282,7 @@ mod dag_node_tests {
         );
         // V2_2: must return empty — callers must not walk these as auth-chain edges.
         assert_eq!(
-            ev.auth_chain_events(crate::unstable::v2_1_1::msc4242::VERSION)
+            ev.auth_chain_events(crate::unstable::msc4242::VERSION)
                 .len(),
             0
         );
@@ -4302,7 +4302,7 @@ mod dag_node_tests {
         assert_eq!(node.dag_edges(StateResVersion::V2), &["$auth:example"]);
         // V2_2: dag_edges returns prev_state_events
         assert_eq!(
-            node.dag_edges(crate::unstable::v2_1_1::msc4242::VERSION),
+            node.dag_edges(crate::unstable::msc4242::VERSION),
             &["$ps:example"]
         );
     }

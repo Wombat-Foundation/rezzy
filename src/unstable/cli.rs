@@ -10,7 +10,7 @@ impl clap::ValueEnum for StateResVersion {
             Self::V2,
             Self::V2_1,
             crate::unstable::v2_1_1::VERSION,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             crate::unstable::v2_1_1::cdo::VERSION,
         ]
     }

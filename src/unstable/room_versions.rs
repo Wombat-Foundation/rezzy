@@ -39,7 +39,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // MSC4242 State DAGs.
     experimental(
         "org.matrix.msc4242.12",
-        crate::unstable::v2_1_1::msc4242::VERSION,
+        crate::unstable::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
     ),

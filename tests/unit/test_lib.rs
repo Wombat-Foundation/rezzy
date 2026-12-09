@@ -1532,7 +1532,7 @@ mod tests {
         };
         conflicted.insert(bob_name_change.event_id.clone(), bob_name_change.clone());
 
-        // In rezzy::unstable::v2_1_1::msc4242::VERSION, Bob's name change is causally dominated by Alice's ban and filtered out.
+        // In rezzy::unstable::msc4242::VERSION, Bob's name change is causally dominated by Alice's ban and filtered out.
         let filtered = apply_cdo_filter(&conflicted, &auth);
 
         assert!(filtered.contains_key("$alice_bans_bob"));
@@ -4470,7 +4470,7 @@ fn test_state_res_version_has_join_authorised_via_users_server() {
     assert!(StateResVersion::V2.has_join_authorised_via_users_server());
     assert!(StateResVersion::V2_1.has_join_authorised_via_users_server());
     assert!(rezzy::unstable::v2_1_1::VERSION.has_join_authorised_via_users_server());
-    assert!(rezzy::unstable::v2_1_1::msc4242::VERSION.has_join_authorised_via_users_server());
+    assert!(rezzy::unstable::msc4242::VERSION.has_join_authorised_via_users_server());
 }
 
 /// `apply_authorized_redactions` returns a [`RedactionReport`] that tells the
@@ -5114,7 +5114,7 @@ fn test_sorting_coverage() {
         &events_map,
         &auth,
         Some(&create_ev),
-        rezzy::unstable::v2_1_1::msc4242::VERSION,
+        rezzy::unstable::msc4242::VERSION,
         &mut std::collections::HashMap::new(),
     )
     .sort();
@@ -5471,7 +5471,7 @@ fn test_v2_vs_v2_1_member_power_event_classification() {
     // Test V2 (Rooms 2-11)
     let mut set1_v2_power = HashMap::new();
     let mut set1_v2_non_power = HashMap::new();
-    rezzy::resolve::semilattice::route_power_events(
+    rezzy::resolve::route_power_events(
         &sort_set,
         &mut set1_v2_power,
         &mut set1_v2_non_power,
@@ -5504,7 +5504,7 @@ fn test_v2_vs_v2_1_member_power_event_classification() {
     // Test V2.1 (Room 12+)
     let mut set2_v21_power = HashMap::new();
     let mut set2_v21_non_power = HashMap::new();
-    rezzy::resolve::semilattice::route_power_events(
+    rezzy::resolve::route_power_events(
         &sort_set,
         &mut set2_v21_power,
         &mut set2_v21_non_power,
@@ -5843,7 +5843,7 @@ fn state_resolution_versions_have_json_names() {
         StateResVersion::V2,
         StateResVersion::V2_1,
         rezzy::unstable::v2_1_1::VERSION,
-        rezzy::unstable::v2_1_1::msc4242::VERSION,
+        rezzy::unstable::msc4242::VERSION,
     ];
     let expected = ["V1", "V2", "V2_1", "V2_1_1", "V2_2"];
     for (version, expected) in versions.iter().zip(expected) {
@@ -5935,7 +5935,7 @@ fn test_state_res_version_from_room_version() {
     );
     assert_eq!(
         StateResVersion::from_room_version("org.matrix.msc4242.12"),
-        Some(rezzy::unstable::v2_1_1::msc4242::VERSION)
+        Some(rezzy::unstable::msc4242::VERSION)
     );
     assert_eq!(
         StateResVersion::from_room_version("org.matrix.msc4242"),
@@ -5981,7 +5981,7 @@ fn test_msc4289_lean_event_get_redact_and_creator() {
 #[allow(clippy::too_many_lines)]
 fn test_coverage_sweeper_for_unreachable_edges() {
     use rezzy::basespec::rezzy_types::{EventProvider, SortPriority};
-    use rezzy::resolve::semilattice::resolve_semilattice_fold;
+    use rezzy::unstable::semilattice::resolve_semilattice_fold;
     use rezzy::state::at::StateComputationError;
     use rezzy::state::delta::{reconstruct_state_batch, CompactedCheckpoint};
     use rezzy::unstable::v2_1_1::cdo::filter::is_ancestor;

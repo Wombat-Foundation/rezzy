@@ -513,7 +513,7 @@ fn test_unredacted_spam_storm_v2_1_1() {
     let start_lattice = std::time::Instant::now();
     let lattice_unconflicted = rezzy::PersistentOrdMap::new();
     let lattice_conflicted = map.clone();
-    let resolved_lattice = rezzy::resolve_semilattice_fold(
+    let resolved_lattice = rezzy::unstable::semilattice::resolve_semilattice_fold(
         &lattice_unconflicted,
         &lattice_conflicted,
         &map,

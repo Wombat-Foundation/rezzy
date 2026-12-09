@@ -48,7 +48,7 @@ pub use consensus::{verify_sequential, Ed25519ConsensusVerifier};
 /// Re-export of the [`ed25519_zebra`] backend.
 ///
 /// Provisioning a signing key needs the concrete backend type, which
-/// [`attest::sign_attestation`] already exposes in its public signature.
+/// [`crate::unstable::msc4511::sign_attest::sign_attestation`] already exposes in its public signature.
 /// Re-exporting it here lets dependents sign and build verification keys
 /// through `rezzy` alone, so their `ed25519-zebra` version can never drift
 /// from the one [`Ed25519ConsensusVerifier`] verifies with.

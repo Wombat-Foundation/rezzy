@@ -1028,7 +1028,7 @@ fn test_v2_1_strictness_future_v2_2_should_pass() {
         "V2.1 rightfully rejected the event because the 1-hop auth list was incomplete."
     );
 
-    // A future State-DAGs algorithm (reserved as `rezzy::unstable::v2_1_1::msc4242::VERSION`, MSC4242)
+    // A future State-DAGs algorithm (reserved as `rezzy::unstable::msc4242::VERSION`, MSC4242)
     // could theoretically pass this by validating the room state via
     // `prev_state_events` instead of relying on the fragile string array.
 }
@@ -1684,7 +1684,7 @@ fn test_v2_2_event_id_tiebreak() {
         &unconflicted,
         &conflicted,
         &auth_context,
-        rezzy::unstable::v2_1_1::msc4242::VERSION,
+        rezzy::unstable::msc4242::VERSION,
     );
 
     // $topic_b wins: both events have equal PL (0), empty mainline (position 0),
@@ -2116,7 +2116,7 @@ fn test_auth_diff_context_event_does_not_clobber_agreed_key() {
         StateResVersion::V2,
         StateResVersion::V2_1,
         rezzy::unstable::v2_1_1::VERSION,
-        rezzy::unstable::v2_1_1::msc4242::VERSION,
+        rezzy::unstable::msc4242::VERSION,
     ] {
         assert_eq!(
             auth_diff_context_event_scenario(version),

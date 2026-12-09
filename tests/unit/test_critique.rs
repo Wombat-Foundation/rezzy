@@ -342,7 +342,7 @@ cases!(test_dueling_admins_backdated_kick:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
     v2_1_1 = rezzy::unstable::v2_1_1::VERSION,
-    v2_2 = rezzy::unstable::v2_1_1::msc4242::VERSION,
+    v2_2 = rezzy::unstable::msc4242::VERSION,
 );
 
 #[test]

@@ -10,3 +10,5 @@
 //! helpers. See `docs/unstable_room_versions.md`.
 
 pub mod depth;
+#[cfg(feature = "signing-consensus")]
+pub mod sign_attest;

@@ -458,7 +458,7 @@ mod state_dag_branch_coverage_tests {
                 max_steps: None,
                 stop_on_first_missing: true,
             },
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
         );
         assert!(matches!(
             result,
@@ -483,7 +483,7 @@ mod state_dag_branch_coverage_tests {
                 max_steps: Some(1),
                 stop_on_first_missing: false,
             },
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
         );
         assert!(matches!(truncated, StateDagCompleteness::Incomplete { .. }));
 
@@ -503,7 +503,7 @@ mod state_dag_branch_coverage_tests {
                     max_steps: None,
                     stop_on_first_missing: false,
                 },
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
             ),
             StateDagCompleteness::Incomplete { .. }
         ));
@@ -519,7 +519,7 @@ mod state_dag_branch_coverage_tests {
                     max_steps: None,
                     stop_on_first_missing: true,
                 },
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
             ),
             StateDagCompleteness::Incomplete { .. }
         ));
@@ -542,7 +542,7 @@ mod state_dag_branch_coverage_tests {
                 &[&tip.event_id],
                 &shared,
                 StateDagWalkOptions::default(),
-                crate::unstable::v2_1_1::msc4242::VERSION
+                crate::unstable::msc4242::VERSION
             ),
             StateDagCompleteness::Complete {
                 state_event_count: 4,
@@ -585,7 +585,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &create,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::Validation(
@@ -601,7 +601,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &valid_create,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             ))
             .unwrap(),
@@ -616,7 +616,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &no_state_key,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::Validation(
@@ -631,7 +631,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &non_empty_sk,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::Validation(
@@ -644,7 +644,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &non_create,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::Validation(
@@ -658,7 +658,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &missing_parent,
                 &events,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::Validation(
@@ -709,7 +709,7 @@ mod state_dag_branch_coverage_tests {
         let state_before = compute_state_before_from_dag(&DagInputs::new(
             &target,
             &events,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             &empty_key,
         ))
         .expect("state before is valid");
@@ -748,7 +748,7 @@ mod state_dag_branch_coverage_tests {
         assert!(compute_state_before_from_dag(&DagInputs::new(
             &merge_target,
             &merge_events,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             &empty_key
         ))
         .is_ok());
@@ -761,7 +761,7 @@ mod state_dag_branch_coverage_tests {
             compute_state_before_from_dag(&DagInputs::new(
                 &cycle,
                 &cyclic,
-                crate::unstable::v2_1_1::msc4242::VERSION,
+                crate::unstable::msc4242::VERSION,
                 &empty_key
             )),
             Err(StateDagError::CycleDetected)
@@ -785,7 +785,7 @@ mod state_dag_branch_coverage_tests {
         let mut state = compute_state_before_from_dag(&DagInputs::new(
             &target,
             &events,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             &empty_key,
         ))
         .unwrap();
@@ -803,13 +803,13 @@ mod state_dag_branch_coverage_tests {
         let empty_index: DenseIndex<&String, usize> = DenseIndex::try_build([]).unwrap();
         let empty_states: Vec<Option<SharedState<String, String>>> = Vec::new();
         let mut auth_cache =
-            crate::state::at::LocalAuthCache::new(crate::unstable::v2_1_1::msc4242::VERSION);
+            crate::state::at::LocalAuthCache::new(crate::unstable::msc4242::VERSION);
         let mut mainline_cache = FastMap::default();
         let mut merge_ctx = MergeContext::new(
             &empty_events,
             &mut auth_cache,
             &mut mainline_cache,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             &empty_key,
         );
         assert!(matches!(
@@ -1326,7 +1326,7 @@ where
     // State-DAG traversal (prev_state_events edges) is only defined for
     // room versions that use MSC4242 (V2.2). Earlier versions use auth-
     // chain state resolution and must not call this function.
-    if version != crate::unstable::v2_1_1::msc4242::VERSION {
+    if version != crate::unstable::msc4242::VERSION {
         return Err(StateDagError::Validation(
             StateDagValidationError::UnsupportedVersionForDag {
                 version: alloc::format!("{version:?}"),
@@ -1534,7 +1534,7 @@ where
 
     let auth_tuples = auth_types_for_event_like(
         event,
-        crate::unstable::v2_1_1::msc4242::VERSION,
+        crate::unstable::msc4242::VERSION,
         room_version,
     );
 
@@ -1615,7 +1615,7 @@ mod targeted_coverage_tests {
         let mut state = compute_state_before_from_dag(&DagInputs::new(
             &create,
             &events,
-            crate::unstable::v2_1_1::msc4242::VERSION,
+            crate::unstable::msc4242::VERSION,
             &String::new(),
         ))
         .expect("create state is valid");

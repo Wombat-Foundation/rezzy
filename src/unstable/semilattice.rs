@@ -35,9 +35,6 @@
 //! Panics if the resolved mainline does not begin with the resolved
 //! `m.room.power_levels` event.
 //!
-//! Also contains [`route_power_events`], which classifies events into
-//! power vs. non-power buckets.
-//!
 //! ### Internal Pipeline
 //!
 //! The non-power phase is implemented by three internal functions:
@@ -282,38 +279,6 @@ fn compute_lattice_coordinatized_winners<
     #[cfg(not(feature = "std"))]
     {
         *key_winners = fold_lattice_chunk(&events, ctx);
-    }
-}
-
-/// Classifies conflicted events into power events and non-power events.
-///
-/// Power events are those that affect the room's administrative state:
-/// - `m.room.create`
-/// - `m.room.power_levels`
-/// - `m.room.join_rules`
-/// - V1: all `m.room.member` events (its separate membership-conflict pass)
-/// - V2 and later: member events that are bans or kicks
-///
-/// Non-power events are everything else (messages, topics, `m.room.third_party_invite`, etc.).
-pub fn route_power_events<
-    Id: EventId,
-    C: Clone + EventContent,
-    S1: BuildHasher,
-    S2: BuildHasher,
-    S3: BuildHasher,
-    K: Clone + AsRef<str>,
->(
-    sort_set: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
-    power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S2>,
-    non_power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S3>,
-    version: crate::StateResVersion,
-) {
-    for (id, ev) in sort_set {
-        if ev.is_power_event(version) {
-            power_events.insert(id.clone(), ev.clone());
-        } else {
-            non_power_events.insert(id.clone(), ev.clone());
-        }
     }
 }
 
