@@ -286,9 +286,9 @@ pub struct Rules {
     pub strict_canonical_numbers: bool,
     /// Redaction table in force.
     pub redaction: RedactionProfile,
-    /// A v11 PDU must carry a top-level `room_id`.
+    /// Reject a missing `room_id` at the auth pre-check (enabled for v11 only).
     pub create_room_id_required: bool,
-    /// v12+ create-event rules (create redaction, auth-event set).
+    /// Create-event rules introduced by v12 (inherited by rows built from `rules_v12()`).
     pub create_rules_v12: bool,
     /// v12+ forbids citing `m.room.create` in `auth_events`.
     pub create_citation_forbidden: bool,
