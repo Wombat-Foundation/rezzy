@@ -856,6 +856,23 @@ pub fn compute_content_hash_for_spec(
 /// Returns `Err` when `hashes.sha256` is missing/not a string, or when the
 /// recomputed content hash does not match.
 pub fn verify_content_hash(value: &Value, room_version: &str) -> Result<(), alloc::string::String> {
+    let Some(spec) = crate::basespec::room_versions::lookup(room_version) else {
+        return Err(alloc::format!(
+            "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
+        ));
+    };
+    verify_content_hash_for_spec(value, spec)
+}
+
+/// [`verify_content_hash`] for an already-resolved registry row.
+///
+/// # Errors
+/// Returns `Err` when `hashes.sha256` is missing/not a string, or when the
+/// recomputed content hash does not match.
+pub fn verify_content_hash_for_spec(
+    value: &Value,
+    spec: &crate::basespec::room_versions::RoomVersionSpec,
+) -> Result<(), alloc::string::String> {
     let Some(expected) = value
         .get(crate::basespec::event_types::FIELD_HASHES)
         .and_then(|h| h.get("sha256"))
@@ -865,7 +882,7 @@ pub fn verify_content_hash(value: &Value, room_version: &str) -> Result<(), allo
             "hashes.sha256 is missing or not a string",
         ));
     };
-    let computed = compute_content_hash(value, room_version)?;
+    let computed = compute_content_hash_for_spec(value, spec)?;
     if computed != expected {
         return Err(alloc::format!(
             "content hash mismatch: hashes.sha256={expected}, computed={computed}"
@@ -1333,10 +1350,38 @@ pub fn ingest_events(
     room_version: &str,
     room_id: Option<&str>,
 ) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
+    ingest_events_with_rules::<crate::basespec::rules::Stable>(pdus, room_version, room_id)
+}
+
+/// [`ingest_events`] under explicitly selected compile-time rules.
+///
+/// The registry row for `room_version` must be admitted by `R`, and every
+/// overlay it requires must be in [`Rules::implemented_overlays`]; otherwise
+/// the whole batch is refused before parsing. This makes overlay admission an
+/// ingest gate, not only an auth-time check.
+///
+/// # Errors
+/// Returns `Err` when `R` does not recognise `room_version`, when a required
+/// overlay is not implemented, when a PDU fails content-hash verification, or
+/// when a PDU cannot be parsed.
+pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
+    pdus: &[Value],
+    room_version: &str,
+    room_id: Option<&str>,
+) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
+    let Some(spec) = R::lookup(room_version) else {
+        return Err(alloc::format!(
+            "no ingest rules for unsupported room version {room_version}"
+        ));
+    };
+    if let Err(missing) = spec.require_overlays(R::implemented_overlays()) {
+        return Err(alloc::format!(
+            "room version {room_version} requires overlays this caller does not implement: {:?}",
+            missing.0
+        ));
+    }
     let derives_event_ids =
-        crate::basespec::room_versions::lookup(room_version).is_some_and(|spec| {
-            spec.rules.event_ids == crate::basespec::room_versions::EventIds::ReferenceHash
-        });
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::ReferenceHash;
     let shared_room_id = room_id.map(RoomId::new);
     let mut events: Vec<LeanEvent<String, Value, String>> = Vec::with_capacity(pdus.len());
     for pdu in pdus {
@@ -1350,15 +1395,16 @@ pub fn ingest_events(
                 "event_id must be omitted from federation PDUs in room versions v3 and later",
             ));
         }
-        let mut event = LeanEvent::from_value(pdu, Some(room_version)).map_err(|e| e.clone())?;
+        let mut event = LeanEvent::from_value_with_rules::<R>(pdu, Some(room_version))
+            .map_err(|e| e.clone())?;
         event
-            .validate_syntactic(room_version)
+            .validate_syntactic_with_rules::<R>(room_version)
             .map_err(|e| alloc::format!("invalid PDU: {e}"))?;
         if pdu
             .get(crate::basespec::event_types::FIELD_HASHES)
             .is_some()
         {
-            verify_content_hash(pdu, room_version)?;
+            verify_content_hash_for_spec(pdu, spec)?;
         }
         event.room_id.clone_from(&shared_room_id);
         // TODO: `?` is reachable above for malformed PDU; callers currently

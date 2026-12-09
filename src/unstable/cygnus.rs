@@ -30,6 +30,10 @@ impl Rules for Cygnus {
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
         crate::unstable::room_versions::lookup_any(room_version)
     }
+
+    fn implemented_overlays() -> crate::basespec::room_versions::Overlays {
+        crate::basespec::room_versions::Overlays::CYGNUS_IDENTITY
+    }
 }
 
 #[cfg(test)]
@@ -92,5 +96,28 @@ mod tests {
             None,
         );
         assert!(result.is_err(), "{result:?}");
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod ingest_tests {
+    use super::Cygnus;
+
+    #[test]
+    fn ingest_admits_the_overlay_only_under_cygnus_rules() {
+        assert!(
+            crate::ingest_events_with_rules::<Cygnus>(&[], "tk.nutra.cygnus.12", None).is_ok(),
+            "Cygnus rules implement the required identity overlay"
+        );
+        assert!(
+            crate::ingest_events(&[], "tk.nutra.cygnus.12", None).is_err(),
+            "the stable ingest path must not recognise an overlay room"
+        );
+    }
+
+    #[test]
+    fn stable_rows_still_ingest_under_stable_rules() {
+        assert!(crate::ingest_events(&[], "12", None).is_ok());
     }
 }

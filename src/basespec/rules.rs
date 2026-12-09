@@ -51,6 +51,14 @@ pub trait Rules: Copy {
         crate::basespec::room_versions::lookup(room_version)
     }
 
+    /// Overlays these rules implement. Stock rules implement none; an overlay
+    /// rules type declares the behavior it supplies so ingest can enforce
+    /// `required_overlays ⊆ implemented_overlays`.
+    #[must_use]
+    fn implemented_overlays() -> crate::basespec::room_versions::Overlays {
+        crate::basespec::room_versions::Overlays::NONE
+    }
+
     /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
     /// resolution inputs. State-DAG rules override the complete operation by
     /// returning false.
