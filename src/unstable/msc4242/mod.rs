@@ -5,26 +5,50 @@
 
 pub mod dag;
 
-use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};
+use crate::basespec::rezzy_types::StateResVersion;
 
 /// The V2.2 (State DAG) resolver version: V2.1.1 plus State DAG authorization.
-pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive(
-    "V2_2",
-    HardeningOverrides {
-        state_dag_auth: Some(true),
-        ..HardeningOverrides::NONE
-    },
-);
+pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive("V2_2");
 
-/// V2.2 rules: V2.1.1's leaf overrides, forwarded unchanged, admitting only the
-/// V2.2 version. (State-DAG authorization is selected by the version value
-/// until the auth leaf moves into this trait.)
+/// V2.2 rules: inherit V2.1.1 behavior, replace auth-chain operations with
+/// State-DAG operations, and admit only the V2.2 version.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct V2_2;
 
 impl crate::basespec::rules::Rules for V2_2 {
     fn admits(version: StateResVersion) -> bool {
         version.name() == VERSION.name()
+    }
+
+    fn includes_msc4297_conflicted_subgraph() -> bool {
+        false
+    }
+
+    fn validate_auth_event_counts(
+        _auth_events: usize,
+        prev_state_events: usize,
+    ) -> Result<(), &'static str> {
+        if prev_state_events > crate::basespec::event_types::MAX_PREV_STATE_EVENTS {
+            Err("prev_state_events exceeds maximum allowed length of 20")
+        } else {
+            Ok(())
+        }
+    }
+
+    fn validate_auth_context<E>(_validate_legacy: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn state_predecessors<'a, Id>(_prev_events: &'a [Id], prev_state_events: &'a [Id]) -> &'a [Id] {
+        prev_state_events
+    }
+
+    fn auth_chain_events<'a, Id>(_auth_events: &'a [Id]) -> &'a [Id] {
+        &[]
+    }
+
+    fn dag_edges<'a, Id>(_auth_events: &'a [Id], prev_state_events: &'a [Id]) -> &'a [Id] {
+        prev_state_events
     }
 
     fn local_auth_allowed(query: crate::basespec::rules::LocalAuthQuery) -> bool {

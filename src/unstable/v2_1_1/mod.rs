@@ -15,19 +15,14 @@ pub mod cdo;
 use crate::auth::StateKeyDyn;
 use crate::basespec::event_types::{EventType, MEM_BAN, M_ROOM_MEMBER};
 use crate::basespec::rezzy_types::{
-    EventContent, EventId, EventProvider, HardeningOverrides, LeanEvent, StateKey, StateResVersion,
+    EventContent, EventId, EventProvider, LeanEvent, StateKey, StateResVersion,
 };
 use crate::basespec::rules::{LocalAuthQuery, Rules};
 use crate::state::at::SharedState;
 use core::borrow::Borrow;
 
 /// The V2.1.1 resolver version (metadata; behaviour lives in [`V2_1_1`]).
-pub const VERSION: StateResVersion = StateResVersion::V2_1.derive(
-    "V2_1_1",
-    HardeningOverrides {
-        ..HardeningOverrides::NONE
-    },
-);
+pub const VERSION: StateResVersion = StateResVersion::V2_1.derive("V2_1_1");
 
 /// V2.1.1 rules: stock V2.1 plus power-phase local-auth restriction, transitive
 /// auth traversal, and banned-sender screening.

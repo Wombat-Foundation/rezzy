@@ -134,7 +134,6 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 pub struct StateResVersion {
     name: &'static str,
     algorithm: ResolverAlgorithm,
-    hardening: Hardening,
 }
 
 /// The stable state resolution algorithms.
@@ -146,59 +145,6 @@ pub enum ResolverAlgorithm {
     V2,
     /// State Resolution V2.1 -- [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
     V2_1,
-}
-
-/// Capability flags a resolver variant layers over its base algorithm.
-///
-/// All stable versions use [`Hardening::NONE`]. Unstable resolver variants
-/// construct their own value (see `crate::unstable`); core only reads the
-/// flags and never names those variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct Hardening {
-    /// Authorize against the State DAG (MSC4242) instead of an auth-event chain.
-    pub state_dag_auth: bool,
-    /// Not resolvable by the legacy iterative pipeline; needs its own resolver.
-    pub dedicated_resolver: bool,
-}
-
-/// Flags a derived variant overrides; `None` inherits the parent's value.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct HardeningOverrides {
-    /// See [`Hardening::state_dag_auth`].
-    pub state_dag_auth: Option<bool>,
-    /// See [`Hardening::dedicated_resolver`].
-    pub dedicated_resolver: Option<bool>,
-}
-
-impl HardeningOverrides {
-    /// Inherit everything.
-    pub const NONE: Self = Self {
-        state_dag_auth: None,
-        dedicated_resolver: None,
-    };
-}
-
-const fn pick(over: Option<bool>, inherited: bool) -> bool {
-    match over {
-        Some(v) => v,
-        None => inherited,
-    }
-}
-
-impl Hardening {
-    const fn overridden_by(self, o: HardeningOverrides) -> Self {
-        Self {
-            state_dag_auth: pick(o.state_dag_auth, self.state_dag_auth),
-            dedicated_resolver: pick(o.dedicated_resolver, self.dedicated_resolver),
-        }
-    }
-
-    /// No hardening: stock behavior.
-    pub const NONE: Self = Self {
-        state_dag_auth: false,
-        dedicated_resolver: false,
-    };
 }
 
 impl core::fmt::Debug for StateResVersion {
@@ -216,23 +162,17 @@ impl StateResVersion {
     pub const V2_1: Self = Self::stable("V2_1", ResolverAlgorithm::V2_1);
 
     const fn stable(name: &'static str, algorithm: ResolverAlgorithm) -> Self {
-        Self {
-            name,
-            algorithm,
-            hardening: Hardening::NONE,
-        }
+        Self { name, algorithm }
     }
 
-    /// Derives a child variant: it inherits this variant's algorithm and
-    /// flags, and `overrides` changes only the flags it names. Stable code
-    /// uses [`Self::V1`], [`Self::V2`] and [`Self::V2_1`]; `crate::unstable`
-    /// builds children with this.
+    /// Names a child resolver variant while inheriting this variant's base
+    /// algorithm. Behavior is supplied by the corresponding compile-time
+    /// [`crate::basespec::rules::Rules`] implementation.
     #[must_use]
-    pub const fn derive(&self, name: &'static str, overrides: HardeningOverrides) -> Self {
+    pub const fn derive(&self, name: &'static str) -> Self {
         Self {
             name,
             algorithm: self.algorithm,
-            hardening: self.hardening.overridden_by(overrides),
         }
     }
 
@@ -254,26 +194,10 @@ impl StateResVersion {
         self.algorithm
     }
 
-    /// The capability flags layered over the base algorithm.
-    #[must_use]
-    pub const fn hardening(&self) -> Hardening {
-        self.hardening
-    }
-
-    /// `true` for V2.1 and every variant built on it except those needing a
-    /// dedicated resolver (the set the classic V12 auth rules apply to).
+    /// `true` for resolver versions based on the stable V2.1 algorithm.
     #[must_use]
     pub const fn is_v2_1_family(&self) -> bool {
-        matches!(self.algorithm, ResolverAlgorithm::V2_1) && !self.hardening.dedicated_resolver
-    }
-
-    /// `true` for the stock V2.1 pipeline and its hardened variants, excluding
-    /// variants that need a dedicated resolver or State DAG authorization.
-    #[must_use]
-    pub const fn is_iterative_v2_1(&self) -> bool {
         matches!(self.algorithm, ResolverAlgorithm::V2_1)
-            && !self.hardening.state_dag_auth
-            && !self.hardening.dedicated_resolver
     }
 }
 
@@ -306,38 +230,12 @@ impl StateResVersion {
     /// Returns `true` for V2.1 and above (MSC4297+).
     ///
     /// Use this instead of manually matching `V2_1 | V2_1_1 | V2_2`. This is
-    /// for MSC4297-scoped behavior (empty initial state, ban/kick
-    /// supplementation direction, rule 2.4's create-citation exemption,
-    /// v12+ create/`auth_events` rules, ...) that genuinely applies starting
-    /// at stock V2.1. For rezzy-internal hardening that V2.1 predates, use
-    /// [`Self::has_ban_evasion_hardening`] instead -- conflating the two is
-    /// exactly the bug class this distinction exists to prevent (see
-    /// `docs/tech_debt.md` / the `state/at.rs` and `resolve/iterative.rs`
-    /// commits that fixed a silent merge widening the latter to match the
-    /// former).
+    /// for behavior defined by MSC4297 and inherited by room versions using
+    /// this algorithm. Resolver-specific behavior belongs to the compile-time
+    /// [`Rules`](crate::basespec::rules::Rules) implementation.
     #[must_use]
     pub const fn is_v2_1_plus(&self) -> bool {
         matches!(self.algorithm, ResolverAlgorithm::V2_1)
-    }
-
-    /// Returns `true` for V2.1.1 and above.
-    ///
-    /// This is **not** an MSC4297 requirement -- "V2.1.1" is a rezzy-internal
-    /// designation (it appears nowhere in the Matrix spec) for hardening
-    /// beyond what stock V2.1 does: dropping non-power conflicted events
-    /// whose sender is already banned/under-powered in the resolved state
-    /// before mainline sort (the sound replacement for the retired CDO
-    /// pre-filter, which itself was gated `== V2_1_1` strictly, never
-    /// `V2_1`), and narrowing `OverlayState::get_event`'s power-phase
-    /// local-auth fallback. `V2_1` and `V2_1_1` are separate enum variants
-    /// specifically because `V2_1_1` does this and `V2_1` doesn't -- every
-    /// call site gating this behavior must go through this one function
-    /// (not its own `matches!`/`is_v2_1_plus` copy) so there is exactly one
-    /// place a future merge (or anyone) can get this polarity wrong, and one
-    /// place a test pins it. See `has_ban_evasion_hardening_table` below.
-    #[must_use]
-    pub fn has_ban_evasion_hardening(&self) -> bool {
-        !self.is_stable()
     }
 
     /// Returns `true` for room versions that support the
@@ -352,53 +250,6 @@ impl StateResVersion {
     #[must_use]
     pub const fn has_join_authorised_via_users_server(&self) -> bool {
         !matches!(self.algorithm, ResolverAlgorithm::V1)
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod state_res_version_gate_tests {
-    use super::StateResVersion;
-
-    /// Pins the gate-polarity table for every `StateResVersion` variant, for
-    /// both `is_v2_1_plus` (real MSC4297 scope) and
-    /// `has_ban_evasion_hardening` (rezzy-internal scope). This is the
-    /// safeguard `docs/tech_debt.md` calls for: a silent 3-way merge that
-    /// widens/narrows either gate's scope (no conflict marker raised,
-    /// because the changed side hadn't touched those exact lines) fails this
-    /// test immediately, whether or not the change is otherwise observable
-    /// in any behavioral test's output -- which a purely optimization-scoped
-    /// gate (like `has_ban_evasion_hardening`'s use in the resolved-state
-    /// screening pass) never is.
-    #[test]
-    fn test_gate_polarity_table() {
-        let table = [
-            // (version, is_v2_1_plus, has_ban_evasion_hardening,
-            //  has_join_authorised_via_users_server)
-            (StateResVersion::V1, false, false, false),
-            (StateResVersion::V2, false, false, true),
-            (StateResVersion::V2_1, true, false, true),
-            (crate::unstable::v2_1_1::VERSION, true, true, true),
-            (crate::unstable::msc4242::VERSION, true, true, true),
-            (crate::unstable::v2_1_1::cdo::VERSION, true, true, true),
-        ];
-        for (version, expect_v2_1_plus, expect_ban_evasion, expect_join_authorised) in table {
-            assert_eq!(
-                version.is_v2_1_plus(),
-                expect_v2_1_plus,
-                "{version:?}.is_v2_1_plus() polarity changed"
-            );
-            assert_eq!(
-                version.has_ban_evasion_hardening(),
-                expect_ban_evasion,
-                "{version:?}.has_ban_evasion_hardening() polarity changed"
-            );
-            assert_eq!(
-                version.has_join_authorised_via_users_server(),
-                expect_join_authorised,
-                "{version:?}.has_join_authorised_via_users_server() polarity changed"
-            );
-        }
     }
 }
 
@@ -1546,49 +1397,19 @@ pub trait DagNode {
         &[]
     }
 
-    /// State-predecessor edges at the given room version.
-    /// Validates the event ID, sender identity, and create-event identifiers.
-    /// For V2.2 (MSC4242): identical to `prev_state_events()`.
-    /// For V1–V2.1.1: falls back to `prev_events()`, matching the
-    /// MSC4500 `state_predecessors` definition where the general DAG
-    /// predecessor edges double as the state-predecessor relation.
-    fn state_predecessors(&self, version: StateResVersion) -> &[Self::Id] {
-        if version.hardening().state_dag_auth {
-            self.prev_state_events()
-        } else {
-            self.prev_events()
-        }
+    /// State-predecessor edges selected by the resolver rules type.
+    fn state_predecessors_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::state_predecessors(self.prev_events(), self.prev_state_events())
     }
 
-    /// `auth_events()`, but empty under [`crate::unstable::msc4242::VERSION`] (MSC4242).
-    ///
-    /// Implementations that share one field between `auth_events()` and
-    /// `prev_state_events()` (see [`LeanEvent`]'s impl) make `auth_events()`
-    /// return `prev_state_events` data under V2.2 -- meaningless to any
-    /// classic auth-chain algorithm (mainline computation, topological auth
-    /// sort, citation validation). Callers walking the auth chain for those
-    /// purposes should use this instead of `auth_events()` directly, so they
-    /// get the right answer without each needing its own version check.
-    fn auth_chain_events(&self, version: StateResVersion) -> &[Self::Id] {
-        if version.hardening().state_dag_auth {
-            &[]
-        } else {
-            self.auth_events()
-        }
+    /// Auth-chain edges selected by the resolver rules type.
+    fn auth_chain_events_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::auth_chain_events(self.auth_events())
     }
 
-    /// Dependency edges for the state-resolution graph at the given version.
-    ///
-    /// For V1–V2.1.1 this is `auth_events()` (the classic auth chain).
-    /// For V2.2 (MSC4242) this is `prev_state_events()` (the State DAG),
-    /// because MSC4242 replaces the auth chain with an explicit state DAG
-    /// and `auth_chain_events()` intentionally returns empty for that version.
-    fn dag_edges(&self, version: StateResVersion) -> &[Self::Id] {
-        if version.hardening().state_dag_auth {
-            self.prev_state_events()
-        } else {
-            self.auth_events()
-        }
+    /// State-resolution dependency edges selected by the resolver rules type.
+    fn dag_edges_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::dag_edges(self.auth_events(), self.prev_state_events())
     }
 }
 
@@ -3191,8 +3012,22 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         C: EventContent,
         K: AsRef<str>,
     {
+        self.validate_syntactic_with_rules::<crate::basespec::rules::Stable>(room_version)
+    }
+
+    /// Rules-generic syntactic validation for explicitly selected unstable
+    /// resolver implementations.
+    pub fn validate_syntactic_with_rules<R: crate::basespec::rules::Rules>(
+        &self,
+        room_version: &str,
+    ) -> Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>
+    where
+        Id: core::fmt::Display + Clone,
+        C: EventContent,
+        K: AsRef<str>,
+    {
         let mut warnings = alloc::vec::Vec::new();
-        self.validate_structure(room_version)?;
+        self.validate_structure_with_rules::<R>(room_version)?;
         let id_str = alloc::format!("{}", self.event_id);
         self.validate_identifiers(room_version, &mut warnings)?;
         if self.depth > MAX_SAFE_JSON_INTEGER {
@@ -3206,24 +3041,25 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         ))
     }
 
-    fn validate_structure(&self, room_version: &str) -> Result<(), &'static str>
+    fn validate_structure_with_rules<R: crate::basespec::rules::Rules>(
+        &self,
+        room_version: &str,
+    ) -> Result<(), &'static str>
     where
         C: EventContent,
     {
         let Some(version) = StateResVersion::from_room_version(room_version) else {
             return Err("unsupported room_version");
         };
+        if !R::admits(version) {
+            return Err("room_version is not admitted by the selected rules");
+        }
         if self.prev_events.len() > 20 {
             return Err("prev_events exceeds maximum allowed length of 20");
         }
-        if !version.hardening().state_dag_auth && self.auth_events.len() > 10 {
-            return Err("auth_events exceeds maximum allowed length of 10");
-        }
-        if version.hardening().state_dag_auth
-            && self.auth_events.len() > crate::basespec::event_types::MAX_PREV_STATE_EVENTS
-        {
-            return Err("prev_state_events exceeds maximum allowed length of 20");
-        }
+        // `LeanEvent` aliases `prev_state_events` to `auth_events`, so the same
+        // slice backs both wire-level lists.
+        R::validate_auth_event_counts(self.auth_events.len(), self.auth_events.len())?;
         if self.event_type.is_empty() {
             return Err("event_type cannot be empty");
         }
@@ -4207,13 +4043,10 @@ mod index_by_event_id_tests {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod dag_node_tests {
+mod dag_node_rules_tests {
     use super::*;
-    use crate::basespec::event_types::M_ROOM_CREATE;
+    use crate::basespec::rules::{Rules, Stable};
 
-    /// A test double with separate `auth_events` and `prev_state_events`
-    /// storage, so the version-dispatch in `dag_edges` / `auth_chain_events`
-    /// is verifiable (`LeanEvent` aliases both accessors to the same field).
     struct DualStorageNode {
         event_id: String,
         auth: Vec<String>,
@@ -4241,42 +4074,20 @@ mod dag_node_tests {
     }
 
     #[test]
-    fn auth_chain_events_returns_empty_for_v2_2() {
-        let ev = LeanEvent::<String> {
-            event_id: "$ev:example".into(),
-            event_type: M_ROOM_CREATE.into(),
-            auth_events: alloc::vec!["$prev1:example".into(), "$prev2:example".into()],
-            ..Default::default()
-        };
-        // V1–V2.1.1: returns the stored auth_events
-        assert_eq!(
-            ev.auth_chain_events(StateResVersion::V2),
-            &["$prev1:example", "$prev2:example"]
-        );
-        // V2_2: must return empty — callers must not walk these as auth-chain edges.
-        assert_eq!(
-            ev.auth_chain_events(crate::unstable::msc4242::VERSION)
-                .len(),
-            0
-        );
-    }
-
-    /// `dag_edges` returns `prev_state_events` for `V2_2` and `auth_events`
-    /// otherwise. Uses a test double with *distinct* `auth` and `prev_state`
-    /// lists so a dispatch regression is caught (`LeanEvent` aliases both).
-    #[test]
-    fn dag_edges_returns_correct_edges_per_version() {
+    fn rules_select_dag_edges_without_runtime_version_dispatch() {
         let node = DualStorageNode {
             event_id: "$ev:example".into(),
             auth: alloc::vec!["$auth:example".into()],
             prev_state: alloc::vec!["$ps:example".into()],
         };
-        // V2: dag_edges returns auth_events
-        assert_eq!(node.dag_edges(StateResVersion::V2), &["$auth:example"]);
-        // V2_2: dag_edges returns prev_state_events
+        assert_eq!(node.dag_edges_with_rules::<Stable>(), &["$auth:example"]);
         assert_eq!(
-            node.dag_edges(crate::unstable::msc4242::VERSION),
+            node.dag_edges_with_rules::<crate::unstable::msc4242::V2_2>(),
             &["$ps:example"]
+        );
+        assert_eq!(
+            node.auth_chain_events_with_rules::<crate::unstable::msc4242::V2_2>(),
+            &[] as &[String]
         );
     }
 }

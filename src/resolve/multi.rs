@@ -672,7 +672,7 @@ where
         crate::resolve::iterative::derive_all_conflicted_keys(&conflicted_events, empty_key);
 
     // For V2.1+ rooms, compute the conflicted subgraph (MSC4297).
-    if version.is_iterative_v2_1() {
+    if version.is_v2_1_plus() && R::includes_msc4297_conflicted_subgraph() {
         let subgraph_ids: Vec<Id> = if let Some(reachability) = reachability {
             crate::resolve::subgraph::conflicted_subgraph_ids_with_index(
                 event_context,
@@ -1160,7 +1160,7 @@ where
     }
 
     // V2.1+ subgraph computation from the lazily-built context
-    if version.is_iterative_v2_1() {
+    if version.is_v2_1_plus() && R::includes_msc4297_conflicted_subgraph() {
         let subgraph = compute_v2_1_subgraph(
             auth_context.iter().chain(conflicted_events.iter()),
             &conflicted_ids,

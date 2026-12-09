@@ -957,6 +957,16 @@ where
     Ok(())
 }
 
+/// State-predecessor edges for this V2.2-only pipeline.
+fn state_predecessors<Id, C, K>(event: &LeanEvent<Id, C, K>) -> &[Id]
+where
+    Id: EventId,
+    C: EventContent,
+    K: StateKey,
+{
+    event.prev_state_events()
+}
+
 /// Walks the `prev_state_events` graph backwards starting from `start_events`.
 ///
 /// For MSC4242 (V2.2) rooms, this follows explicit `prev_state_events` edges.
@@ -973,7 +983,7 @@ pub fn walk_state_dag<Id, C, S, K>(
     start_events: &[&Id],
     events_map: &HashMap<Id, LeanEvent<Id, C, K>, S>,
     options: StateDagWalkOptions,
-    version: StateResVersion,
+    _version: StateResVersion,
 ) -> StateDagCompleteness<Id>
 where
     Id: EventId,
@@ -1033,7 +1043,7 @@ where
             continue;
         }
 
-        if ev.state_predecessors(version).is_empty() {
+        if state_predecessors(ev).is_empty() {
             // Non-create event with no state predecessors is disconnected from create.
             if disconnected_set.insert(ev.event_id.clone()) {
                 disconnected.push(ev.event_id.clone());
@@ -1041,7 +1051,7 @@ where
             continue;
         }
 
-        for pe in ev.state_predecessors(version) {
+        for pe in state_predecessors(ev) {
             if !visited.contains(pe) {
                 queue.push_back(pe.clone());
             }
@@ -1077,7 +1087,7 @@ where
             active.insert(id.clone());
             stack.push((id.clone(), true));
             if let Some(ev) = events_map.get(&id) {
-                for parent in ev.state_predecessors(version).iter().rev() {
+                for parent in state_predecessors(ev).iter().rev() {
                     if reachable_set.contains(parent) {
                         stack.push((parent.clone(), false));
                     }

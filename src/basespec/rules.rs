@@ -40,6 +40,49 @@ pub trait Rules: Copy {
         version.is_stable()
     }
 
+    /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
+    /// resolution inputs. State-DAG rules override the complete operation by
+    /// returning false.
+    #[must_use]
+    fn includes_msc4297_conflicted_subgraph() -> bool {
+        true
+    }
+
+    /// Validate the two wire-level event-list limits used by auth. Stable
+    /// rooms carry auth events; State-DAG rooms carry previous-state events.
+    fn validate_auth_event_counts(
+        auth_events: usize,
+        prev_state_events: usize,
+    ) -> Result<(), &'static str> {
+        let _ = prev_state_events;
+        if auth_events > 10 {
+            Err("auth_events exceeds maximum allowed length of 10")
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Run the legacy auth-event context checks. State-DAG rules override this
+    /// whole operation because their predecessor list is not an auth chain.
+    fn validate_auth_context<E>(validate_legacy: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        validate_legacy()
+    }
+
+    /// State predecessors used by graph traversal.
+    fn state_predecessors<'a, Id>(prev_events: &'a [Id], _prev_state_events: &'a [Id]) -> &'a [Id] {
+        prev_events
+    }
+
+    /// Auth-chain edges used by auth-chain traversal.
+    fn auth_chain_events<'a, Id>(_auth_events: &'a [Id]) -> &'a [Id] {
+        _auth_events
+    }
+
+    /// Dependency edges used by state resolution.
+    fn dag_edges<'a, Id>(_auth_events: &'a [Id], _prev_state_events: &'a [Id]) -> &'a [Id] {
+        _auth_events
+    }
+
     /// Whether the local-auth event may stand in for a key the resolved state
     /// does not supply. Stock behaviour always allows it.
     #[must_use]

@@ -37,6 +37,7 @@ use crate::basespec::rezzy_types::{
     EventContent, EventId, EventLike, EventProvider, EventVerifier, LeanEvent, StateKey,
     StateResVersion,
 };
+use crate::basespec::rules::{Rules, Stable};
 
 /// An error indicating why an event failed authorization.
 #[derive(Debug, PartialEq, Eq)]
@@ -588,7 +589,47 @@ pub fn check_auth_with_overlays<E: EventLike>(
     verifier: Option<&dyn EventVerifier<E::Id>>,
     supported_overlays: crate::basespec::room_versions::Overlays,
 ) -> Result<(), AuthError<E::Id>> {
-    check_auth_with_context_and_overlays(event, state, version, verifier, None, supported_overlays)
+    check_auth_with_overlays_with_rules::<Stable, E>(
+        event,
+        state,
+        version,
+        verifier,
+        supported_overlays,
+    )
+}
+
+/// Rules-generic counterpart to [`check_auth_with_overlays`].
+pub fn check_auth_with_overlays_with_rules<R: Rules, E: EventLike>(
+    event: &E,
+    state: &impl StateProvider<E::Id, E::Content, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<E::Id>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> Result<(), AuthError<E::Id>> {
+    check_auth_with_context_and_overlays_with_rules::<R, E::Id, E::Content, E>(
+        event,
+        state,
+        version,
+        verifier,
+        None,
+        supported_overlays,
+    )
+}
+
+/// Rules-generic counterpart to [`check_auth`].
+pub fn check_auth_with_rules<R: Rules, E: EventLike>(
+    event: &E,
+    state: &impl StateProvider<E::Id, E::Content, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<E::Id>>,
+) -> Result<(), AuthError<E::Id>> {
+    check_auth_with_overlays_with_rules::<R, E>(
+        event,
+        state,
+        version,
+        verifier,
+        crate::basespec::room_versions::Overlays::NONE,
+    )
 }
 
 /// Check whether `event` is authorized given the room state at its `prev_events`,
@@ -635,26 +676,43 @@ pub fn check_auth_with_context_and_overlays<
     auth_context: Option<&dyn EventProvider<Id, C, E>>,
     supported_overlays: crate::basespec::room_versions::Overlays,
 ) -> Result<(), AuthError<Id>> {
+    check_auth_with_context_and_overlays_with_rules::<Stable, Id, C, E>(
+        event,
+        state,
+        version,
+        verifier,
+        auth_context,
+        supported_overlays,
+    )
+}
+
+/// Auth entry point parameterized by the selected compile-time resolver rules.
+pub fn check_auth_with_context_and_overlays_with_rules<
+    R: Rules,
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+>(
+    event: &E,
+    state: &impl StateProvider<Id, C, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<Id>>,
+    auth_context: Option<&dyn EventProvider<Id, C, E>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> Result<(), AuthError<Id>> {
+    if !R::admits(version) {
+        return Err(AuthError::InvalidSyntax(
+            "resolver version is not admitted by the selected rules".into(),
+        ));
+    }
     // Rule 0: Basic syntactic validation
     if event.prev_events().len() > 20 {
         return Err(AuthError::InvalidSyntax(
             "prev_events exceeds maximum allowed length of 20".into(),
         ));
     }
-    let is_msc4242 = version.hardening().state_dag_auth;
-    if !is_msc4242 && event.auth_events().len() > 10 {
-        return Err(AuthError::InvalidSyntax(
-            "auth_events exceeds maximum allowed length of 10".into(),
-        ));
-    }
-    if is_msc4242
-        && event.prev_state_events().len() > crate::basespec::event_types::MAX_PREV_STATE_EVENTS
-    {
-        return Err(AuthError::InvalidSyntax(alloc::format!(
-            "prev_state_events exceeds maximum allowed length of {}",
-            crate::basespec::event_types::MAX_PREV_STATE_EVENTS
-        )));
-    }
+    R::validate_auth_event_counts(event.auth_events().len(), event.prev_state_events().len())
+        .map_err(|message| AuthError::InvalidSyntax(message.into()))?;
 
     // Cache event_type once — avoids repeated Cow allocations for
     // RawEvent impls that return Cow::Owned.
@@ -810,7 +868,10 @@ pub fn check_auth_with_context_and_overlays<
     // `validate_msc4242_prev_state_events` (`src/state/dag.rs`), which
     // operates on `prev_state_events()` directly rather than through this
     // legacy citation-selection path.
-    if let Some(provider) = auth_context.filter(|_| !version.hardening().state_dag_auth) {
+    R::validate_auth_context(|| {
+        let Some(provider) = auth_context else {
+            return Ok(());
+        };
         const VALID_AUTH_TYPES: &[&str] = &[
             M_ROOM_CREATE,
             M_ROOM_MEMBER,
@@ -914,7 +975,8 @@ pub fn check_auth_with_context_and_overlays<
                 }
             }
         }
-    }
+        Ok(())
+    })?;
 
     // Rule 4 (V1–V5): m.room.aliases domain mismatch check. Removed starting
     // v6 (v6.txt: "Rule 4 ... is removed"). Evaluated after auth_context
@@ -2357,6 +2419,28 @@ where
     C: EventContent,
     K: StateKey + 'static + for<'a> From<&'a str>,
 {
+    check_auth_chain_with_rules::<Stable, Id, C, K>(
+        sorted_events,
+        initial_state,
+        version,
+        supported_overlays,
+    )
+}
+
+/// Rules-generic auth-chain validation for an explicitly selected resolver.
+#[must_use]
+pub fn check_auth_chain_with_rules<R, Id, C, K>(
+    sorted_events: &[LeanEvent<Id, C, K>],
+    initial_state: &RoomState<Id, C, K>,
+    version: StateResVersion,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> (Vec<Id>, Vec<(Id, AuthError<Id>)>)
+where
+    R: Rules,
+    Id: EventId,
+    C: EventContent,
+    K: StateKey + 'static + for<'a> From<&'a str>,
+{
     let mut state = initial_state.clone();
     let mut accepted = Vec::new();
     let mut rejected = Vec::new();
@@ -2406,7 +2490,7 @@ where
             continue;
         }
 
-        match check_auth_with_context_and_overlays(
+        match check_auth_with_context_and_overlays_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
             event,
             &state,
             version,

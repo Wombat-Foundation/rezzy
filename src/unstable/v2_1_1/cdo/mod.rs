@@ -17,14 +17,8 @@
 pub mod filter;
 pub mod v3;
 
-use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};
+use crate::basespec::rezzy_types::StateResVersion;
 
 /// The V3 (certified causal governance) resolver version: V2.1.1 without
 /// transitive traversal, resolved by its own dedicated resolver.
-pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive(
-    "V3",
-    HardeningOverrides {
-        dedicated_resolver: Some(true),
-        ..HardeningOverrides::NONE
-    },
-);
+pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive("V3");

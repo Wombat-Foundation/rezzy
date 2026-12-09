@@ -34,7 +34,10 @@ use crate::basespec::rezzy_types::EventProvider;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateKey, StateResVersion};
 use crate::basespec::rules::{Rules, Stable};
 use crate::{
-    resolve::sorting::{build_mainline, build_mainline_with_cache, mainline_sort, KahnSortInputs},
+    resolve::sorting::{
+        build_mainline_with_cache_with_rules, build_mainline_with_rules, mainline_sort_with_rules,
+        KahnSortInputs,
+    },
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
     state::delta::{ResolutionDelta, ResolvePhase},
     FastMap, HashMap,
@@ -42,16 +45,6 @@ use crate::{
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::hash::BuildHasher;
-
-/// The V2 iterative cascade has no V3 semantics. Keep this guard at every
-/// internal terminal entry point so `tk.nutra.cdo.12` cannot silently resolve
-/// under a legacy room-version algorithm.
-pub(crate) fn require_legacy_iterative_version(version: StateResVersion) {
-    assert!(
-        !version.hardening().dedicated_resolver,
-        "{version:?} requires its dedicated resolver and verified admission"
-    );
-}
 
 /// Picks the caller-supplied local auth cache, or `fallback_cache` when no
 /// external cache was provided, resetting it when the version does not match.
@@ -278,7 +271,8 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K, R: Rul
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
     let sorted_power_ids =
-        KahnSortInputs::new(power_events, sort_context, create_ev, version, pl_cache).sort();
+        KahnSortInputs::new(power_events, sort_context, create_ev, version, pl_cache)
+            .sort_with_rules::<R>();
     for id in &sorted_power_ids {
         // Every power event is drawn from the conflicted set or the auth
         // context (route_power_events + expand_v2 + route_msc4297), so a sorted
@@ -1005,7 +999,6 @@ where
         R::admits(version),
         "{version:?} does not run under these rules"
     );
-    require_legacy_iterative_version(version);
     let original_conflicted_keys =
         prepare_conflicted_and_keys(conflicted_events, auth_context, version);
 
@@ -1044,7 +1037,7 @@ where
     merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
     // Step 3: Build the power-level mainline for mainline sort
-    let mainline = build_mainline_with_cache(
+    let mainline = build_mainline_with_cache_with_rules::<R, Id, C, LeanEvent<Id, C, K>, K>(
         &resolved,
         &sort_context,
         caches.mainline_cache,
@@ -1103,7 +1096,12 @@ pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2, R: Rules>(
         rules,
         ..
     } = auth;
-    mainline_sort(&mut non_power_list, mainline, sort_context, version);
+    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+        &mut non_power_list,
+        mainline,
+        sort_context,
+        version,
+    );
 
     for ev in non_power_list {
         if event_auth_ok(
@@ -1284,7 +1282,6 @@ where
         R::admits(version),
         "{version:?} does not run under these rules"
     );
-    require_legacy_iterative_version(version);
     let derived_conflicted_keys;
     let conflicted_keys = if let Some(ck) = options.conflicted_keys_override {
         ck
@@ -1316,7 +1313,8 @@ where
     let sort_set = &conflicted_events;
 
     let sorted_power_ids =
-        KahnSortInputs::new(&power_events, &sort_context, create_ev, version, pl_cache).sort();
+        KahnSortInputs::new(&power_events, &sort_context, create_ev, version, pl_cache)
+            .sort_with_rules::<R>();
     for id in &sorted_power_ids {
         // Same graceful-skip contract as the non-delta power phase: every
         // power event is normally drawn from the conflicted set or the auth
@@ -1367,7 +1365,8 @@ where
 
     merge_unconflicted_power_events(version, unconflicted_state, &mut resolved, empty_key);
 
-    let mainline = build_mainline(&resolved, &sort_context, empty_key, version);
+    let mainline =
+        build_mainline_with_rules::<R, _, _, _, _>(&resolved, &sort_context, empty_key, version);
     // Same resolved-state screening pass (V2.1.1+) as the main path in
     // `resolve_iterative_sort_with_all_caches`: drop non-power conflicted
     // events whose sender is already banned in `resolved` before mainline sort,
@@ -1381,7 +1380,12 @@ where
     // documented mainline ordering.
     let mut non_power_list: alloc::vec::Vec<&LeanEvent<Id, C, K>> =
         non_power_events.values().collect();
-    mainline_sort(&mut non_power_list, &mainline, &sort_context, version);
+    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+        &mut non_power_list,
+        &mainline,
+        &sort_context,
+        version,
+    );
 
     for ev in non_power_list {
         let Some(sk) = &ev.state_key else { continue };
@@ -1439,12 +1443,6 @@ mod tests {
     use crate::basespec::rezzy_types::LeanEvent;
     use alloc::string::{String, ToString};
     use SharedState;
-
-    #[test]
-    #[should_panic(expected = "requires its dedicated resolver")]
-    fn legacy_iterative_resolver_rejects_v3() {
-        require_legacy_iterative_version(crate::unstable::v2_1_1::cdo::VERSION);
-    }
 
     fn member_ev(id: &str, sender: &str, target: &str, membership: &str) -> LeanEvent {
         LeanEvent {
@@ -1660,7 +1658,7 @@ mod tests {
             m
         };
 
-        // V2.1.1 (has_ban_evasion_hardening): bob's banned-sender message is
+        // V2.1.1's screening rule: bob's banned-sender message is
         // screened out of the resolved state but still surfaces as a rejected
         // per-event delta (the screening pass is part of the delta contract),
         // while carol's unbanned message survives.
