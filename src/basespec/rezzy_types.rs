@@ -272,6 +272,12 @@ impl StateResVersion {
         }
     }
 
+    /// Whether this is one of the stable resolver versions (V1, V2, V2.1).
+    #[must_use]
+    pub fn is_stable(&self) -> bool {
+        matches!(self.name, "V1" | "V2" | "V2_1")
+    }
+
     /// The variant's display name (e.g. `"V2_1"`).
     #[must_use]
     pub const fn name(&self) -> &'static str {
@@ -3230,7 +3236,10 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         }
         self.validate_field_lengths(&id_str, room_version, &mut warnings)?;
 
-        Ok(crate::basespec::warnings::Outcome::with_warnings((), warnings))
+        Ok(crate::basespec::warnings::Outcome::with_warnings(
+            (),
+            warnings,
+        ))
     }
 
     fn validate_structure(&self, room_version: &str) -> Result<(), &'static str>

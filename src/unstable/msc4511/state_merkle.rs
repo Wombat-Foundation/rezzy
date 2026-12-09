@@ -6,8 +6,8 @@
 
 use alloc::{collections::BTreeMap, string::ToString, vec::Vec};
 
-use crate::unstable::msc4511::merkle::hash_parts;
 use crate::state::at::SharedState;
+use crate::unstable::msc4511::merkle::hash_parts;
 
 /// A 32-byte BLAKE3 digest used for state-map keys, leaves, and internal nodes.
 pub type MerkleHash = [u8; 32];

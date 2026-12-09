@@ -2668,8 +2668,10 @@ mod tests {
         let (status, text) = call(rezzy_hash_events, "12", &jsonl);
         assert_eq!(status, OK);
         let actual = JsonValue::parse(&text).unwrap();
-        let expected =
-            rezzy::format::event_report::report(rezzy::format::event_report::describe_jsonl(&jsonl, "12"), "12");
+        let expected = rezzy::format::event_report::report(
+            rezzy::format::event_report::describe_jsonl(&jsonl, "12"),
+            "12",
+        );
         assert_eq!(actual, expected);
         let events = actual.get("events").unwrap().as_array().unwrap();
         assert_eq!(events.len(), 2);

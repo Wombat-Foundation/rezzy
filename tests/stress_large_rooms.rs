@@ -39,13 +39,16 @@ type ResolvedState =
 
 /// Resolves an already-built event map at the given state resolution version.
 fn resolve_map(map: &HashMap<String, LeanEvent>, version: StateResVersion) -> ResolvedState {
-    resolve_iterative_sort(rezzy::IterativeInputs::new(
-        &utils::build_unconflicted_state_test_helper(map),
-        map,
-        map,
-        version,
-        &mut std::collections::HashMap::new(),
-        &String::new(),
+    rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(
+        r,
+        rezzy::IterativeInputs::new(
+            &utils::build_unconflicted_state_test_helper(map),
+            map,
+            map,
+            version,
+            &mut std::collections::HashMap::new(),
+            &String::new(),
+        ),
     ))
 }
 

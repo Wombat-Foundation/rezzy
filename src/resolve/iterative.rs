@@ -32,6 +32,7 @@
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::EventProvider;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateKey, StateResVersion};
+use crate::basespec::rules::{Rules, Stable};
 use crate::{
     resolve::sorting::{build_mainline, build_mainline_with_cache, mainline_sort, KahnSortInputs},
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
@@ -41,40 +42,6 @@ use crate::{
 use alloc::vec::Vec;
 use core::borrow::Borrow;
 use core::hash::BuildHasher;
-
-/// Returns whether the version's sender screen drops `ev`, given its sender's
-/// membership in the resolved state.
-///
-/// The unconflicted state is the fallback because V2.1+ starts resolution from
-/// an empty working state. Power events are complete before this predicate is
-/// used, so removing the sender's non-power events is equivalent to their
-/// later authorization failure.
-pub(crate) fn screens_out_sender<Id, C, K>(
-    version: StateResVersion,
-    ev: &LeanEvent<Id, C, K>,
-    resolved: &SharedState<Id, K>,
-    unconflicted_state: &SharedState<Id, K>,
-    events: &impl crate::basespec::rezzy_types::EventProvider<Id, C, LeanEvent<Id, C, K>>,
-) -> bool
-where
-    Id: EventId,
-    C: EventContent,
-    K: StateKey + Ord + Clone + AsRef<str>,
-    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
-{
-    use crate::auth::StateKeyDyn;
-    use crate::basespec::event_types::M_ROOM_MEMBER;
-
-    let Some(screen) = version.hardening().sender_screen else {
-        return false;
-    };
-    let query: &dyn StateKeyDyn = &(M_ROOM_MEMBER, ev.sender.as_str());
-    let member_id = resolved
-        .get(query)
-        .or_else(|| unconflicted_state.get(query));
-    let membership = member_id.and_then(|id| events.get_event(id)?.get_membership());
-    screen(membership)
-}
 
 /// The V2 iterative cascade has no V3 semantics. Keep this guard at every
 /// internal terminal entry point so `tk.nutra.cdo.12` cannot silently resolve
@@ -288,7 +255,7 @@ pub(crate) fn route_msc4297_ancestral_power_events<
 
 /// Runs the sequential power phase iterative auth checks to establish the authoritative administrative framework.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
+pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K, R: Rules>(
     resolved: &mut SharedState<Id, K>,
     power_events: &HashMap<Id, LeanEvent<Id, C, K>, S4>,
     sort_context: &impl crate::basespec::rezzy_types::EventProvider<Id, C, LeanEvent<Id, C, K>>,
@@ -296,6 +263,7 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
     conflicted_events: &HashMap<Id, LeanEvent<Id, C, K>, S3>,
     version: StateResVersion,
     local_auth_cache: &mut LocalAuthCache<Id, C, K>,
+    rules: R,
     create_ev: Option<&LeanEvent<Id, C, K>>,
     pl_cache: &mut HashMap<Id, i64, Spl>,
     conflicted_keys: &crate::FastSet<(EventType, K)>,
@@ -329,6 +297,7 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
                 local_auth_cache,
                 create_ev,
                 version,
+                rules,
             },
             true,
         ) {
@@ -352,18 +321,19 @@ pub(crate) fn run_power_phase_iterative_checks<Id, C, S2, S3, S4, Spl, K>(
 /// Computes local auth and applies the iterative auth check used by both
 /// resolution variants. Keeping this decision in one place prevents the
 /// delta-reporting path from drifting from the ordinary resolver.
-pub(crate) struct IterativeAuthCheck<'a, Id, C, K, S1, S2> {
+pub(crate) struct IterativeAuthCheck<'a, Id, C, K, S1, S2, R> {
     pub(crate) auth_context: &'a HashMap<Id, LeanEvent<Id, C, K>, S1>,
     pub(crate) conflicted_events: &'a HashMap<Id, LeanEvent<Id, C, K>, S2>,
     pub(crate) local_auth_cache: &'a mut LocalAuthCache<Id, C, K>,
     pub(crate) create_ev: Option<&'a LeanEvent<Id, C, K>>,
     pub(crate) version: StateResVersion,
+    pub(crate) rules: R,
 }
 
-fn event_auth_ok<Id, C, K, S1, S2>(
+fn event_auth_ok<Id, C, K, S1, S2, R: Rules>(
     event: &LeanEvent<Id, C, K>,
     resolved: &SharedState<Id, K>,
-    check: IterativeAuthCheck<'_, Id, C, K, S1, S2>,
+    check: IterativeAuthCheck<'_, Id, C, K, S1, S2, R>,
     is_power: bool,
 ) -> bool
 where
@@ -380,13 +350,14 @@ where
         local_auth_cache,
         create_ev,
         version,
+        rules,
     } = check;
     let local_auth = compute_local_auth(
         event,
         auth_context,
         conflicted_events,
         local_auth_cache,
-        version,
+        rules,
     );
     iterative_auth_ok(
         event,
@@ -396,6 +367,7 @@ where
         local_auth,
         create_ev,
         version,
+        rules,
         is_power,
     )
 }
@@ -708,10 +680,29 @@ where
     Spl: BuildHasher,
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
-    resolve_iterative_sort_with_cache::<Id, C, S1, S2, Spl, K>(
-        inputs,
-        ResolveOptions::new(None, None),
-    )
+    resolve_iterative_sort_rules(Stable, inputs)
+}
+
+#[must_use]
+#[allow(clippy::implicit_hasher)]
+pub fn resolve_iterative_sort_rules<
+    R: Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    Spl,
+    K,
+>(
+    rules: R,
+    inputs: IterativeInputs<'_, Id, C, K, S1, S2, Spl>,
+) -> SharedState<Id, K>
+where
+    K: StateKey,
+    Spl: BuildHasher,
+    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    resolve_iterative_sort_with_cache_rules(rules, inputs, ResolveOptions::new(None, None))
 }
 
 /// Optional caches and conflicted-key override threaded through the iterative
@@ -789,6 +780,29 @@ where
     Spl: BuildHasher,
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
+    resolve_iterative_sort_with_cache_rules(Stable, inputs, options)
+}
+
+#[must_use]
+#[allow(clippy::implicit_hasher, clippy::too_many_arguments)]
+pub fn resolve_iterative_sort_with_cache_rules<
+    R: Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    Spl,
+    K,
+>(
+    rules: R,
+    inputs: IterativeInputs<'_, Id, C, K, S1, S2, Spl>,
+    options: ResolveOptions<'_, Id, C, K>,
+) -> SharedState<Id, K>
+where
+    K: StateKey,
+    Spl: BuildHasher,
+    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
     let derived_conflicted_keys;
     let conflicted_keys = if let Some(ck) = options.conflicted_keys_override {
         ck
@@ -797,7 +811,8 @@ where
             derive_all_conflicted_keys(inputs.conflicted_events, inputs.empty_key);
         &derived_conflicted_keys
     };
-    resolve_iterative_sort_with_all_caches::<Id, C, S1, S2, Spl, K>(
+    resolve_iterative_sort_with_all_caches::<R, Id, C, S1, S2, Spl, K>(
+        rules,
         inputs,
         ResolveCaches::new(
             options.external_auth_cache,
@@ -810,7 +825,8 @@ where
 /// Resolves with a fresh `pl_cache`, threading the optional external/mainline
 /// caches and a caller-supplied conflicted-key set. Shared by the non-lazy
 /// multi-state resolver and the State-DAG fork merge.
-pub(crate) fn resolve_iterative_sort_with_fresh_cache<Id, C, S1, S2, K>(
+pub(crate) fn resolve_iterative_sort_with_fresh_cache<R: Rules, Id, C, S1, S2, K>(
+    rules: R,
     unconflicted_state: &SharedState<Id, K>,
     conflicted_events: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
     auth_context: &HashMap<Id, LeanEvent<Id, C, K>, S2>,
@@ -827,7 +843,8 @@ where
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
     let mut pl_cache: HashMap<Id, i64, hashbrown::DefaultHashBuilder> = HashMap::default();
-    resolve_iterative_sort_with_all_caches::<Id, C, S1, S2, hashbrown::DefaultHashBuilder, K>(
+    resolve_iterative_sort_with_all_caches::<R, Id, C, S1, S2, hashbrown::DefaultHashBuilder, K>(
+        rules,
         IterativeInputs::new(
             unconflicted_state,
             conflicted_events,
@@ -915,9 +932,25 @@ where
     S1: BuildHasher,
     S2: BuildHasher,
 {
+    resolve_iterative_sort_with_conflicted_keys_rules(Stable, inputs)
+}
+
+#[must_use]
+pub fn resolve_iterative_sort_with_conflicted_keys_rules<R: Rules, Id, C, K, S1, S2>(
+    rules: R,
+    inputs: ConflictedKeysInputs<'_, Id, C, K, S1, S2>,
+) -> SharedState<Id, K>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+    K: crate::basespec::rezzy_types::StateKey + Default + 'static,
+    S1: BuildHasher,
+    S2: BuildHasher,
+{
     let mut pl_cache: HashMap<Id, i64> = HashMap::default();
     let empty_key = K::default();
-    resolve_iterative_sort_with_cache(
+    resolve_iterative_sort_with_cache_rules(
+        rules,
         IterativeInputs::new(
             inputs.unconflicted_state,
             inputs.conflicted_events,
@@ -943,6 +976,7 @@ where
 /// # Panics
 /// Panics if `version` is [`crate::unstable::v2_1_1::cdo::VERSION`].
 pub(crate) fn resolve_iterative_sort_with_all_caches<
+    R: Rules,
     Id: EventId,
     C: EventContent + Clone,
     S1: BuildHasher,
@@ -950,6 +984,7 @@ pub(crate) fn resolve_iterative_sort_with_all_caches<
     Spl,
     K,
 >(
+    rules: R,
     inputs: IterativeInputs<'_, Id, C, K, S1, S2, Spl>,
     caches: ResolveCaches<'_, Id, C, K>,
 ) -> SharedState<Id, K>
@@ -966,6 +1001,10 @@ where
         pl_cache,
         empty_key,
     } = inputs;
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
+    );
     require_legacy_iterative_version(version);
     let original_conflicted_keys =
         prepare_conflicted_and_keys(conflicted_events, auth_context, version);
@@ -994,6 +1033,7 @@ where
         conflicted_events,
         version,
         local_auth_cache,
+        rules,
         create_ev,
         pl_cache,
         caches.conflicted_keys,
@@ -1012,7 +1052,10 @@ where
         version,
     );
 
-    let non_power_list = plain_non_power_list(&non_power_events);
+    let non_power_list: Vec<&LeanEvent<Id, C, K>> = non_power_events
+        .values()
+        .filter(|ev| !R::screens_event(ev, &resolved, unconflicted_state, &sort_context))
+        .collect();
     apply_non_power_phase(
         non_power_list,
         &mainline,
@@ -1025,6 +1068,7 @@ where
             local_auth_cache,
             create_ev,
             version,
+            rules,
         },
         &mut resolved,
     );
@@ -1035,22 +1079,13 @@ where
     merge_final_resolved(unconflicted_state.clone(), resolved)
 }
 
-/// Non-power candidates in map order, with no screening (stock V2/V2.1).
-pub(crate) fn plain_non_power_list<Id, C, K, S>(
-    non_power_events: &HashMap<Id, LeanEvent<Id, C, K>, S>,
-) -> Vec<&LeanEvent<Id, C, K>> {
-    non_power_events.values().collect()
-}
-
-/// Mainline-sorts `non_power_list` and authorizes each event against the
-/// working state, accepting the ones that pass.
-pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2>(
+pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2, R: Rules>(
     mut non_power_list: Vec<&'a LeanEvent<Id, C, K>>,
     mainline: &[Id],
     sort_context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
     version: StateResVersion,
     conflicted_keys: &crate::FastSet<(EventType, K)>,
-    auth: IterativeAuthCheck<'_, Id, C, K, S1, S2>,
+    auth: IterativeAuthCheck<'_, Id, C, K, S1, S2, R>,
     resolved: &mut SharedState<Id, K>,
 ) where
     Id: EventId,
@@ -1065,6 +1100,7 @@ pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2>(
         conflicted_events,
         local_auth_cache,
         create_ev,
+        rules,
         ..
     } = auth;
     mainline_sort(&mut non_power_list, mainline, sort_context, version);
@@ -1079,6 +1115,7 @@ pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2>(
                 local_auth_cache,
                 create_ev,
                 version,
+                rules,
             },
             false,
         ) {
@@ -1207,6 +1244,34 @@ where
     Spl: BuildHasher,
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
+    resolve_iterative_sort_with_cache_and_deltas_rules(Stable, inputs, options)
+}
+
+#[must_use]
+#[allow(
+    clippy::type_complexity,
+    clippy::too_many_lines,
+    clippy::implicit_hasher,
+    clippy::too_many_arguments
+)]
+pub fn resolve_iterative_sort_with_cache_and_deltas_rules<
+    R: Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    Spl,
+    K,
+>(
+    rules: R,
+    inputs: IterativeInputs<'_, Id, C, K, S1, S2, Spl>,
+    options: ResolveOptions<'_, Id, C, K>,
+) -> ResolvedWithDeltas<Id, K>
+where
+    K: StateKey,
+    Spl: BuildHasher,
+    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
     let IterativeInputs {
         unconflicted_state,
         conflicted_events,
@@ -1215,6 +1280,10 @@ where
         pl_cache,
         empty_key,
     } = inputs;
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
+    );
     require_legacy_iterative_version(version);
     let derived_conflicted_keys;
     let conflicted_keys = if let Some(ck) = options.conflicted_keys_override {
@@ -1272,6 +1341,7 @@ where
                 local_auth_cache,
                 create_ev,
                 version,
+                rules,
             },
             true,
         );
@@ -1316,7 +1386,7 @@ where
     for ev in non_power_list {
         let Some(sk) = &ev.state_key else { continue };
         let key = (EventType::from(ev.event_type.as_str()), sk.clone());
-        if screens_out_sender(version, ev, &resolved, unconflicted_state, &sort_context) {
+        if R::screens_event(ev, &resolved, unconflicted_state, &sort_context) {
             let replaced = resolved.get(&key).cloned();
             deltas.push(ResolutionDelta {
                 event_id: ev.event_id.clone(),
@@ -1336,6 +1406,7 @@ where
                 local_auth_cache,
                 create_ev,
                 version,
+                rules,
             },
             false,
         );
@@ -1403,61 +1474,6 @@ mod tests {
             EventType::from("m.room.message"),
             "sentinel-empty-key".to_string()
         )));
-    }
-
-    #[test]
-    fn is_sender_banned_detects_banned_sender() {
-        let mut resolved: SharedState<String, String> = SharedState::new();
-        resolved.insert(
-            (EventType::from(M_ROOM_MEMBER), "@bob".to_string()),
-            "$ban".to_string(),
-        );
-        let mut events: HashMap<String, LeanEvent> = HashMap::new();
-        events.insert(
-            "$ban".to_string(),
-            member_ev("$ban", "@admin", "@bob", MEM_BAN),
-        );
-
-        let ev = member_ev("$bob_msg", "@bob", "@bob", MEM_JOIN);
-        assert!(screens_out_sender(
-            crate::unstable::v2_1_1::VERSION,
-            &ev,
-            &resolved,
-            &SharedState::new(),
-            &events
-        ));
-    }
-
-    #[test]
-    fn is_sender_banned_false_when_not_banned() {
-        let mut resolved: SharedState<String, String> = SharedState::new();
-        resolved.insert(
-            (EventType::from(M_ROOM_MEMBER), "@bob".to_string()),
-            "$join".to_string(),
-        );
-        let mut events: HashMap<String, LeanEvent> = HashMap::new();
-        events.insert(
-            "$join".to_string(),
-            member_ev("$join", "@admin", "@bob", MEM_JOIN),
-        );
-
-        let ev = member_ev("$bob_msg", "@bob", "@bob", MEM_JOIN);
-        assert!(!screens_out_sender(
-            crate::unstable::v2_1_1::VERSION,
-            &ev,
-            &resolved,
-            &SharedState::new(),
-            &events
-        ));
-
-        // No membership event at all -> not banned.
-        assert!(!screens_out_sender(
-            crate::unstable::v2_1_1::VERSION,
-            &ev,
-            &SharedState::new(),
-            &SharedState::new(),
-            &HashMap::new()
-        ));
     }
 
     /// A shared room for the resolved-state screening tests below: create,
@@ -1553,13 +1569,15 @@ mod tests {
 
     /// Runs the delta-tracking resolver with the standard test defaults and
     /// returns only the resulting deltas.
-    fn deltas_for(
+    fn deltas_for<R: Rules>(
+        rules: R,
         unconflicted: &SharedState<String, String>,
         conflicted: &HashMap<String, LeanEvent>,
         auth_context: &HashMap<String, LeanEvent>,
         version: StateResVersion,
     ) -> Vec<ResolutionDelta<String, String>> {
-        resolve_iterative_sort_with_cache_and_deltas(
+        resolve_iterative_sort_with_cache_and_deltas_rules(
+            rules,
             IterativeInputs::new(
                 unconflicted,
                 conflicted,
@@ -1647,6 +1665,7 @@ mod tests {
         // per-event delta (the screening pass is part of the delta contract),
         // while carol's unbanned message survives.
         let deltas = deltas_for(
+            crate::unstable::v2_1_1::V2_1_1,
             &unconflicted,
             &mk_conflicted(),
             &ac,
@@ -1666,7 +1685,13 @@ mod tests {
         );
 
         // V2.1 predates the hardening: bob's message is processed, not screened.
-        let deltas = deltas_for(&unconflicted, &mk_conflicted(), &ac, StateResVersion::V2_1);
+        let deltas = deltas_for(
+            Stable,
+            &unconflicted,
+            &mk_conflicted(),
+            &ac,
+            StateResVersion::V2_1,
+        );
         assert!(
             deltas.iter().any(|d| d.event_id == "$bob_msg"),
             "V2.1 must not apply the ban-evasion screening filter"
@@ -1707,7 +1732,13 @@ mod tests {
         conflicted.insert("$alice_join".to_string(), alice_join);
         conflicted.insert("$stateless".to_string(), stateless);
 
-        let deltas = deltas_for(&unconflicted, &conflicted, &ac, StateResVersion::V2_1);
+        let deltas = deltas_for(
+            Stable,
+            &unconflicted,
+            &conflicted,
+            &ac,
+            StateResVersion::V2_1,
+        );
         assert!(
             deltas.iter().any(|d| d.event_id == "$alice_join"),
             "the stateful non-power event should still be processed"
@@ -1760,6 +1791,7 @@ mod tests {
             &conflicted_events,
             crate::unstable::v2_1_1::VERSION,
             &mut local_auth_cache,
+            crate::unstable::v2_1_1::V2_1_1,
             None,
             &mut pl_cache,
             &conflicted_keys,

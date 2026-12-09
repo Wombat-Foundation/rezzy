@@ -19,14 +19,14 @@ fn resolve(
     auth: &HashMap<String, LeanEvent>,
     version: StateResVersion,
 ) -> rezzy::PersistentOrdMap<(EventType, String), String> {
-    resolve_iterative_sort(rezzy::IterativeInputs::new(
+    rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
         unconflicted,
         conflicted,
         auth,
         version,
         &mut HashMap::new(),
         &String::new(),
-    ))
+    )))
 }
 
 fn create_for(sender: &str) -> LeanEvent {
@@ -1463,7 +1463,7 @@ fn test_missing_auth_diff_mainline_distortion() {
     conflicted_buggy.insert("PL_B", events_map["PL_B"].clone());
     conflicted_buggy.insert("S_B1", events_map["S_B1"].clone());
 
-    let (resolved_buggy, _) = rezzy::resolve::resolve_iterative_sort_with_cache_and_deltas(
+    let (resolved_buggy, _) = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve::resolve_iterative_sort_with_cache_and_deltas_rules(r,
         rezzy::IterativeInputs::new(
             &unconflicted_state,
             &conflicted_buggy,
@@ -1473,7 +1473,7 @@ fn test_missing_auth_diff_mainline_distortion() {
             &String::new(),
         ),
         rezzy::ResolveOptions::new(None, None),
-    );
+    ));
 
     // Test the "correct auth diff" scenario (FIXED)
     let mut conflicted_fixed = HashMap::new();
@@ -1483,7 +1483,7 @@ fn test_missing_auth_diff_mainline_distortion() {
     conflicted_fixed.insert("PL_B", events_map["PL_B"].clone());
     conflicted_fixed.insert("S_B1", events_map["S_B1"].clone());
 
-    let (resolved_fixed, _) = rezzy::resolve::resolve_iterative_sort_with_cache_and_deltas(
+    let (resolved_fixed, _) = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve::resolve_iterative_sort_with_cache_and_deltas_rules(r,
         rezzy::IterativeInputs::new(
             &unconflicted_state,
             &conflicted_fixed,
@@ -1493,7 +1493,7 @@ fn test_missing_auth_diff_mainline_distortion() {
             &String::new(),
         ),
         rezzy::ResolveOptions::new(None, None),
-    );
+    ));
 
     // Both scenarios resolve to the same winner because the mainline ordering is
     // dominated by PL0 (the unconflicted power-levels event).
@@ -1906,8 +1906,7 @@ fn test_process_pulled_event_with_rejected_missing_state() {
         state_map_with_member("$kick"),
     ];
 
-    let result =
-        rezzy::resolve_state_maps(&state_maps, &auth_context, rezzy::unstable::v2_1_1::VERSION);
+    let result = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,&state_maps, &auth_context, rezzy::unstable::v2_1_1::VERSION));
 
     let member_key = (
         rezzy::basespec::event_types::EventType::from("m.room.member"),
@@ -2066,25 +2065,28 @@ fn auth_diff_context_event_scenario(version: StateResVersion) -> Option<String> 
     }
 
     let mut final_state: Option<HashMap<(String, String), String>> = None;
-    let completed = rezzy::StreamingInputs::compute_optimized(
+    let completed = rezzy::with_rules!(version, r => rezzy::StreamingInputs::with_rules(
+        r,
         &["$merge"],
         &events,
         version,
-        |id, update| {
-            if id != "$merge" {
-                return;
-            }
-            if let StateUpdate::New { state, .. } = update {
-                final_state = Some(
-                    state
-                        .iter()
-                        .map(|(k, v)| ((k.0.as_str().to_string(), k.1.clone()), v.clone()))
-                        .collect(),
-                );
-            }
-        },
         &String::new(),
-    );
+    )
+    .try_compute_optimized(|id, update| -> Result<(), std::convert::Infallible> {
+        if id != "$merge" {
+            return Ok(());
+        }
+        if let StateUpdate::New { state, .. } = update {
+            final_state = Some(
+                state
+                    .iter()
+                    .map(|(k, v)| ((k.0.as_str().to_string(), k.1.clone()), v.clone()))
+                    .collect(),
+            );
+        }
+        Ok(())
+    })
+    .is_ok());
     assert!(completed, "StreamingInputs traversal detected a cycle");
 
     let final_state = final_state.expect("$merge must resolve to a New state update");

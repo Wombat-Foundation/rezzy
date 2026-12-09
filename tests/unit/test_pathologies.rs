@@ -12,13 +12,16 @@ fn resolve_v(
     version: StateResVersion,
 ) -> rezzy::SharedState<String, String> {
     let mut pl_cache = HashMap::new();
-    resolve_iterative_sort(rezzy::IterativeInputs::new(
-        &utils::build_unconflicted_state_test_helper(auth_context),
-        conflicted_events,
-        auth_context,
-        version,
-        &mut pl_cache,
-        &String::new(),
+    rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(
+        r,
+        rezzy::IterativeInputs::new(
+            &utils::build_unconflicted_state_test_helper(auth_context),
+            conflicted_events,
+            auth_context,
+            version,
+            &mut pl_cache,
+            &String::new(),
+        ),
     ))
 }
 
@@ -30,7 +33,8 @@ fn resolve_v_with_cache(
     cache: &mut LocalAuthCache,
 ) -> rezzy::SharedState<String, String> {
     let mut pl_cache = HashMap::new();
-    resolve_iterative_sort_with_cache(
+    rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_with_cache_rules(
+        r,
         rezzy::IterativeInputs::new(
             &utils::build_unconflicted_state_test_helper(auth_context),
             conflicted_events,
@@ -40,7 +44,7 @@ fn resolve_v_with_cache(
             &String::new(),
         ),
         rezzy::ResolveOptions::new(Some(cache), None),
-    )
+    ))
 }
 
 #[test]

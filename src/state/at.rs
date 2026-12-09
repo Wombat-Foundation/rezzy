@@ -83,19 +83,27 @@ impl<Id, C, K> LocalAuthCache<Id, C, K> {
     }
 }
 
-pub(crate) struct OverlayState<'a, Id, C, S1, S2, K = String> {
+pub(crate) struct OverlayState<'a, Id, C, S1, S2, K = String, R = crate::basespec::rules::Stable> {
     pub(crate) resolved: &'a crate::state::at::SharedState<Id, K>,
     pub(crate) auth_context: &'a HashMap<Id, LeanEvent<Id, C, K>, S1>,
     pub(crate) sort_set: &'a HashMap<Id, LeanEvent<Id, C, K>, S2>,
     pub(crate) local_auth: BTreeMap<(EventType, K), LeanEvent<Id, C, K>>,
     pub(crate) create_ev: Option<&'a LeanEvent<Id, C, K>>,
     pub(crate) version: StateResVersion,
+    pub(crate) rules: R,
     pub(crate) is_power_phase: bool,
     pub(crate) candidate_event_type: &'a str,
 }
 
-impl<Id: EventId, C: EventContent, S1: BuildHasher, S2: BuildHasher, K>
-    crate::auth::StateProvider<Id, C, LeanEvent<Id, C, K>> for OverlayState<'_, Id, C, S1, S2, K>
+impl<
+        Id: EventId,
+        C: EventContent,
+        S1: BuildHasher,
+        S2: BuildHasher,
+        K,
+        R: crate::basespec::rules::Rules,
+    > crate::auth::StateProvider<Id, C, LeanEvent<Id, C, K>>
+    for OverlayState<'_, Id, C, S1, S2, K, R>
 where
     K: Ord + Clone + AsRef<str>,
     for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
@@ -130,34 +138,18 @@ where
             let is_required_type =
                 event_type == M_ROOM_POWER_LEVELS || event_type == M_ROOM_JOIN_RULES;
 
-            // Gate the power-phase fallback behind V2.1.1+ only: per
-            // `StateResVersion::has_ban_evasion_hardening`'s documentation,
-            // this is rezzy-internal hardening V2.1.1 adds over stock V2.1,
-            // not something V2.1 also does. Stock V2.1 falls through to the
-            // unconditional `Some(ev)` below. Read it through the resolver
-            // policy so it can't drift from the screening gate.
-            if self.is_power_phase
-                && self.version.hardening().restrict_power_phase_local_auth
-                && is_required_type
-            {
-                if self.resolved.contains_key(query) {
-                    // A resolved ID that cannot be found in either backing
-                    // collection is not safe to replace with local auth.
-                    return None;
-                }
-                // No resolved event was found above. Under V2.1+, allow the
-                // local auth event only while resolving a power/required event.
-                let candidate_is_power = self.candidate_event_type == M_ROOM_POWER_LEVELS
+            // Whether the local-auth event may stand in for this key is the
+            // version's decision (`Rules::local_auth_allowed`); stock V2.1
+            // always allows it.
+            let query_info = crate::basespec::rules::LocalAuthQuery {
+                is_power_phase: self.is_power_phase,
+                is_required_type,
+                in_resolved: self.resolved.contains_key(query),
+                candidate_is_power: self.candidate_event_type == M_ROOM_POWER_LEVELS
                     || self.candidate_event_type == M_ROOM_JOIN_RULES
-                    || self.candidate_event_type == M_ROOM_MEMBER;
-                if candidate_is_power {
-                    Some(ev)
-                } else {
-                    None
-                }
-            } else {
-                Some(ev)
-            }
+                    || self.candidate_event_type == M_ROOM_MEMBER,
+            };
+            R::local_auth_allowed(query_info).then_some(ev)
         } else {
             // Fallback for create
             if event_type == crate::basespec::event_types::M_ROOM_CREATE
@@ -180,7 +172,7 @@ where
 /// check must use its own `auth_events` (via `local_auth` / `OverlayState` fallback), not the
 /// empty state. This is critical for competing bans where both senders need membership validation.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn iterative_auth_ok<Id, C, S1, S2, K>(
+pub(crate) fn iterative_auth_ok<Id, C, S1, S2, K, R: crate::basespec::rules::Rules>(
     ev: &LeanEvent<Id, C, K>,
     resolved: &crate::state::at::SharedState<Id, K>,
     auth_context: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
@@ -188,6 +180,7 @@ pub(crate) fn iterative_auth_ok<Id, C, S1, S2, K>(
     local_auth: BTreeMap<(EventType, K), LeanEvent<Id, C, K>>,
     cached_create: Option<&LeanEvent<Id, C, K>>,
     version: StateResVersion,
+    rules: R,
     is_power_phase: bool,
 ) -> bool
 where
@@ -214,6 +207,7 @@ where
         local_auth,
         create_ev: cached_create,
         version,
+        rules,
         is_power_phase,
         candidate_event_type: &ev.event_type,
     };
@@ -252,12 +246,12 @@ pub(crate) fn update_local_auth<Id: Clone + Ord, C: Clone, K: Clone + Ord + AsRe
 }
 
 /// Resolves the auth chain context incrementally and stores it in the shared cache.
-pub(crate) fn compute_local_auth<Id, C, S1, S2, K>(
+pub(crate) fn compute_local_auth<Id, C, S1, S2, K, R: crate::basespec::rules::Rules>(
     event: &LeanEvent<Id, C, K>,
     auth_context: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
     conflicted_events: &HashMap<Id, LeanEvent<Id, C, K>, S2>,
     cache: &mut LocalAuthCache<Id, C, K>,
-    version: StateResVersion,
+    _rules: R,
 ) -> BTreeMap<(EventType, K), LeanEvent<Id, C, K>>
 where
     Id: EventId,
@@ -274,7 +268,6 @@ where
     }
 
     let mut local_auth: BTreeMap<(EventType, K), LocalAuthEntry<Id, C, K>> = BTreeMap::new();
-    let capabilities = version.hardening();
     let mut queue = alloc::collections::VecDeque::new();
     for aid in &event.auth_events {
         queue.push_back((aid, 1));
@@ -295,25 +288,26 @@ where
                 update_local_auth(&mut local_auth, aev, current_depth);
             }
 
-            // NOTE: V2.1.1 (Proposed) replaces unbounded DFS with a pure memoized BFS traversal.
-            // Therefore, both V2.1.1 and V2.2 natively gather transitive auth context!
-            if capabilities.transitive_auth_traversal {
-                for (key, entry) in cached_ancestor {
-                    let total_depth = current_depth.saturating_add(entry.auth_depth);
-                    match local_auth.entry(key.clone()) {
-                        alloc::collections::btree_map::Entry::Vacant(e) => {
+            // Whether memoized ancestors are merged, and at what depth, is the
+            // version's decision (`Rules::cached_ancestor_depth`).
+            for (key, entry) in cached_ancestor {
+                let Some(total_depth) = R::cached_ancestor_depth(current_depth, entry.auth_depth)
+                else {
+                    continue;
+                };
+                match local_auth.entry(key.clone()) {
+                    alloc::collections::btree_map::Entry::Vacant(e) => {
+                        e.insert(LocalAuthEntry {
+                            event: entry.event.clone(),
+                            auth_depth: total_depth,
+                        });
+                    }
+                    alloc::collections::btree_map::Entry::Occupied(mut e) => {
+                        if total_depth < e.get().auth_depth {
                             e.insert(LocalAuthEntry {
                                 event: entry.event.clone(),
                                 auth_depth: total_depth,
                             });
-                        }
-                        alloc::collections::btree_map::Entry::Occupied(mut e) => {
-                            if total_depth < e.get().auth_depth {
-                                e.insert(LocalAuthEntry {
-                                    event: entry.event.clone(),
-                                    auth_depth: total_depth,
-                                });
-                            }
                         }
                     }
                 }
@@ -324,11 +318,11 @@ where
         if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
             update_local_auth(&mut local_auth, aev, current_depth);
 
-            // TODO: confirm the V2.2 auth traversal rule remains aligned with V2.1.1.
-            // For V2.1 and below, we only check the immediate auth_events.
-            if capabilities.transitive_auth_traversal {
+            // Whether (and at what depth) the event's own auth parents are
+            // enqueued is the version's decision (`Rules::parent_traversal_depth`).
+            if let Some(next_depth) = R::parent_traversal_depth(current_depth) {
                 for parent_id in &aev.auth_events {
-                    queue.push_back((parent_id, current_depth.saturating_add(1)));
+                    queue.push_back((parent_id, next_depth));
                 }
             }
         }
@@ -507,20 +501,22 @@ impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for StateCompu
 
 /// Borrowed inputs shared by the fallible streaming state-reconstruction entry
 /// points ([`StreamingInputs::try_compute`] and its optimized sibling).
-pub struct StreamingInputs<'a, Id, C, Q: ?Sized, S, K> {
+pub struct StreamingInputs<'a, Id, C, Q: ?Sized, S, K, R = crate::basespec::rules::Stable> {
     /// Target event ids whose resolved states should be reported.
     pub target_event_ids: &'a [&'a Q],
     /// Event map containing the reachable subgraph.
     pub events_map: &'a EventMap<Id, C, K, S>,
     /// State resolution version selecting the auth rules.
     pub version: StateResVersion,
+    /// Version rules the pipeline resolves under.
+    pub rules: R,
     /// Empty-key sentinel used for `(EventType, K)` lookups.
     pub empty_key: &'a K,
 }
 
-impl<Id, C, Q: ?Sized, S, K> Copy for StreamingInputs<'_, Id, C, Q, S, K> {}
+impl<Id, C, Q: ?Sized, S, K, R: Copy> Copy for StreamingInputs<'_, Id, C, Q, S, K, R> {}
 
-impl<Id, C, Q: ?Sized, S, K> Clone for StreamingInputs<'_, Id, C, Q, S, K> {
+impl<Id, C, Q: ?Sized, S, K, R: Copy> Clone for StreamingInputs<'_, Id, C, Q, S, K, R> {
     fn clone(&self) -> Self {
         *self
     }
@@ -535,18 +531,40 @@ impl<'a, Id, C, Q: ?Sized, S, K> StreamingInputs<'a, Id, C, Q, S, K> {
         version: StateResVersion,
         empty_key: &'a K,
     ) -> Self {
-        Self {
+        Self::with_rules(
+            crate::basespec::rules::Stable,
             target_event_ids,
             events_map,
             version,
             empty_key,
-        }
+        )
     }
 }
 
 /// Deduplicates `target_event_ids` against `events_map`, builds the dense ancestor
 /// index, and flags which indexed nodes are targets. Invokes `f` with the index and
 /// target mask; returns `None` when none of the requested targets are present.
+
+impl<'a, Id, C, Q: ?Sized, S, K, R> StreamingInputs<'a, Id, C, Q, S, K, R> {
+    /// Like [`StreamingInputs::new`], under explicit version rules.
+    #[must_use]
+    pub fn with_rules(
+        rules: R,
+        target_event_ids: &'a [&'a Q],
+        events_map: &'a EventMap<Id, C, K, S>,
+        version: StateResVersion,
+        empty_key: &'a K,
+    ) -> Self {
+        Self {
+            target_event_ids,
+            events_map,
+            version,
+            rules,
+            empty_key,
+        }
+    }
+}
+
 fn with_target_index<Id, C, Q, S, K, R>(
     target_event_ids: &[&Q],
     events_map: &EventMap<Id, C, K, S>,
@@ -586,7 +604,8 @@ where
     Some(f(&index, &is_target))
 }
 
-impl<Id, C, Q: ?Sized, S, K> StreamingInputs<'_, Id, C, Q, S, K>
+impl<Id, C, Q: ?Sized, S, K, R: crate::basespec::rules::Rules>
+    StreamingInputs<'_, Id, C, Q, S, K, R>
 where
     Id: EventId + Borrow<Q>,
     Q: Eq + core::hash::Hash + Ord,
@@ -600,7 +619,7 @@ where
     /// no-op.
     fn with_pipeline_run<E>(
         &self,
-        run: impl FnOnce(PipelineRun<'_, Id, C, S, K>) -> Result<(), StateComputationError<E>>,
+        run: impl FnOnce(PipelineRun<'_, Id, C, S, K, R>) -> Result<(), StateComputationError<E>>,
     ) -> Result<(), StateComputationError<E>> {
         with_target_index(
             self.target_event_ids,
@@ -642,7 +661,17 @@ where
     ) -> Result<(), StateComputationError<E>> {
         self.with_pipeline_run(|run| run.run_optimized(on_target_resolved))
     }
+}
 
+impl<Id, C, Q: ?Sized, S, K> StreamingInputs<'_, Id, C, Q, S, K, crate::basespec::rules::Stable>
+where
+    Id: EventId + Borrow<Q>,
+    Q: Eq + core::hash::Hash + Ord,
+    S: BuildHasher,
+    C: EventContent,
+    K: StateKey,
+    for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+{
     /// Same as [`compute_state_at_batch`] but yields each resolved room state
     /// to a callback (as soon as it is ready).
     ///
@@ -1223,17 +1252,18 @@ where
 
 /// Borrowed traversal inputs shared by the plain and optimized streaming
 /// pipelines.
-struct PipelineRun<'a, Id, C, S, K> {
+struct PipelineRun<'a, Id, C, S, K, R> {
     index: &'a DenseIndex<&'a Id, usize>,
     is_target: &'a [bool],
     events_map: &'a EventMap<Id, C, K, S>,
     version: StateResVersion,
+    rules: R,
     empty_key: &'a K,
 }
 
-impl<'a, Id, C, S, K> PipelineRun<'a, Id, C, S, K> {
+impl<'a, Id, C, S, K, R: Copy> PipelineRun<'a, Id, C, S, K, R> {
     fn new<Q: ?Sized>(
-        inputs: &StreamingInputs<'a, Id, C, Q, S, K>,
+        inputs: &StreamingInputs<'a, Id, C, Q, S, K, R>,
         index: &'a DenseIndex<&'a Id, usize>,
         is_target: &'a [bool],
     ) -> Self {
@@ -1242,20 +1272,21 @@ impl<'a, Id, C, S, K> PipelineRun<'a, Id, C, S, K> {
             is_target,
             events_map: inputs.events_map,
             version: inputs.version,
+            rules: inputs.rules,
             empty_key: inputs.empty_key,
         }
     }
 }
 
-impl<Id, C, S, K> Copy for PipelineRun<'_, Id, C, S, K> {}
+impl<Id, C, S, K, R: Copy> Copy for PipelineRun<'_, Id, C, S, K, R> {}
 
-impl<Id, C, S, K> Clone for PipelineRun<'_, Id, C, S, K> {
+impl<Id, C, S, K, R: Copy> Clone for PipelineRun<'_, Id, C, S, K, R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<Id, C, S, K> PipelineRun<'_, Id, C, S, K>
+impl<Id, C, S, K, R: crate::basespec::rules::Rules> PipelineRun<'_, Id, C, S, K, R>
 where
     Id: EventId,
     S: BuildHasher,
@@ -1271,7 +1302,7 @@ where
         self,
         mut on_target: impl FnMut(Id, SharedState<Id, K>) -> Result<(), E>,
     ) -> Result<(), StateComputationError<E>> {
-        let mut exec = prepare_execution::<Id, C, S, K, SharedState<Id, K>, E>(self)?;
+        let mut exec = prepare_execution::<Id, C, S, K, SharedState<Id, K>, E, R>(self)?;
 
         for idx in core::mem::take(&mut exec.sorted_ancestors) {
             let (ev, prev_states) = exec.finalized_parents(idx);
@@ -1304,7 +1335,7 @@ where
         self,
         mut on_target: impl for<'b> FnMut(Id, StateUpdate<'b, Id, K>) -> Result<(), E>,
     ) -> Result<(), StateComputationError<E>> {
-        let mut exec = prepare_execution::<Id, C, S, K, HashedState<Id, K>, E>(self)?;
+        let mut exec = prepare_execution::<Id, C, S, K, HashedState<Id, K>, E, R>(self)?;
 
         for idx in core::mem::take(&mut exec.sorted_ancestors) {
             let (ev, prev_states): (_, Vec<HashedState<Id, K>>) = exec.finalized_parents(idx);
@@ -1377,11 +1408,12 @@ where
 
 /// A streaming pipeline's full execution state: the borrowed traversal inputs
 /// plus the owned topological plan, caches, and per-node state slots it drives.
-struct PipelineExecution<'a, Id, C, S, K, T> {
+struct PipelineExecution<'a, Id, C, S, K, T, R> {
     index: &'a DenseIndex<&'a Id, usize>,
     is_target: &'a [bool],
     events_map: &'a EventMap<Id, C, K, S>,
     version: StateResVersion,
+    rules: R,
     empty_key: &'a K,
     sorted_ancestors: Vec<usize>,
     out_degree: Vec<usize>,
@@ -1392,9 +1424,9 @@ struct PipelineExecution<'a, Id, C, S, K, T> {
 
 /// Prepares the full execution state for a streaming pipeline, failing with
 /// [`StateComputationError::CycleDetected`] on a cycle.
-fn prepare_execution<Id, C, S, K, T, E>(
-    run: PipelineRun<'_, Id, C, S, K>,
-) -> Result<PipelineExecution<'_, Id, C, S, K, T>, StateComputationError<E>>
+fn prepare_execution<Id, C, S, K, T, E, R>(
+    run: PipelineRun<'_, Id, C, S, K, R>,
+) -> Result<PipelineExecution<'_, Id, C, S, K, T, R>, StateComputationError<E>>
 where
     Id: EventId,
     S: BuildHasher,
@@ -1406,6 +1438,7 @@ where
         is_target,
         events_map,
         version,
+        rules,
         empty_key,
     } = run;
     let PipelineSetup {
@@ -1420,6 +1453,7 @@ where
         is_target,
         events_map,
         version,
+        rules,
         empty_key,
         sorted_ancestors,
         out_degree,
@@ -1429,7 +1463,7 @@ where
     })
 }
 
-impl<'a, Id, C, S, K, T> PipelineExecution<'a, Id, C, S, K, T> {
+impl<'a, Id, C, S, K, T, R: Copy> PipelineExecution<'a, Id, C, S, K, T, R> {
     /// Fetches the node at `idx` and collects its finalized parent states,
     /// applying the `out_degree`/`state_after_map` bookkeeping shared by every
     /// streaming pipeline.
@@ -1454,8 +1488,9 @@ impl<'a, Id, C, S, K, T> PipelineExecution<'a, Id, C, S, K, T> {
     }
 
     /// Bundles this execution's merge inputs for a fork resolution call.
-    fn merge_ctx(&mut self) -> MergeContext<'_, Id, C, S, K> {
-        MergeContext::new(
+    fn merge_ctx(&mut self) -> MergeContext<'_, Id, C, S, K, R> {
+        MergeContext::with_rules(
+            self.rules,
             self.events_map,
             &mut self.global_auth_cache,
             &mut self.mainline_cache,
@@ -1470,7 +1505,7 @@ impl<'a, Id, C, S, K, T> PipelineExecution<'a, Id, C, S, K, T> {
 /// Bundles the event map and the caches threaded across a whole traversal, so
 /// the merge entry points stay comparable and callers construct them once
 /// instead of passing five positional arguments at every merge site.
-pub(crate) struct MergeContext<'a, Id, C, S, K> {
+pub(crate) struct MergeContext<'a, Id, C, S, K, R = crate::basespec::rules::Stable> {
     /// Event lookup for the traversal.
     pub events_map: &'a EventMap<Id, C, K, S>,
     /// Auth cache reused across merges.
@@ -1479,13 +1514,36 @@ pub(crate) struct MergeContext<'a, Id, C, S, K> {
     pub mainline_cache: &'a mut FastMap<Id, Option<Id>>,
     /// Room version being resolved.
     pub version: StateResVersion,
+    /// Version rules the merge resolves under.
+    pub rules: R,
     /// Empty state key for the room version.
     pub empty_key: &'a K,
 }
 
 impl<'a, Id, C, S, K> MergeContext<'a, Id, C, S, K> {
-    /// Bundles the merge inputs.
+    /// Bundles the merge inputs under stock (stable) rules.
     pub fn new(
+        events_map: &'a EventMap<Id, C, K, S>,
+        global_auth_cache: &'a mut LocalAuthCache<Id, C, K>,
+        mainline_cache: &'a mut FastMap<Id, Option<Id>>,
+        version: StateResVersion,
+        empty_key: &'a K,
+    ) -> Self {
+        Self::with_rules(
+            crate::basespec::rules::Stable,
+            events_map,
+            global_auth_cache,
+            mainline_cache,
+            version,
+            empty_key,
+        )
+    }
+}
+
+impl<'a, Id, C, S, K, R> MergeContext<'a, Id, C, S, K, R> {
+    /// Bundles the merge inputs under the given version rules.
+    pub fn with_rules(
+        rules: R,
         events_map: &'a EventMap<Id, C, K, S>,
         global_auth_cache: &'a mut LocalAuthCache<Id, C, K>,
         mainline_cache: &'a mut FastMap<Id, Option<Id>>,
@@ -1497,6 +1555,7 @@ impl<'a, Id, C, S, K> MergeContext<'a, Id, C, S, K> {
             global_auth_cache,
             mainline_cache,
             version,
+            rules,
             empty_key,
         }
     }
@@ -1517,9 +1576,9 @@ impl<'a, Id, C, S, K> MergeContext<'a, Id, C, S, K> {
 /// Panics if an unconflicted state or auth-chain event needed for the auth
 /// difference is missing, or for V3 when distinct parent states require
 /// iterative resolution.
-pub(crate) fn resolve_merged_parent_states<Id, C, S, K>(
+pub(crate) fn resolve_merged_parent_states<Id, C, S, K, R: crate::basespec::rules::Rules>(
     prev_states: &[SharedState<Id, K>],
-    ctx: &mut MergeContext<'_, Id, C, S, K>,
+    ctx: &mut MergeContext<'_, Id, C, S, K, R>,
 ) -> SharedState<Id, K>
 where
     Id: EventId,
@@ -1600,6 +1659,7 @@ where
     }
 
     crate::resolve::iterative::resolve_iterative_sort_with_fresh_cache(
+        ctx.rules,
         &unconflicted_state,
         &conflicted_events,
         ctx.events_map,
@@ -2699,8 +2759,35 @@ where
     K: StateKey,
     for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
 {
+    resolve_merge_fast_path_hashed_with(
+        crate::basespec::rules::Stable,
+        prev_states,
+        events_map,
+        global_auth_cache,
+        version,
+        empty_key,
+    )
+}
+
+pub fn resolve_merge_fast_path_hashed_with<R, Id, C, S, K>(
+    rules: R,
+    prev_states: &[HashedState<Id, K>],
+    events_map: &EventMap<Id, C, K, S>,
+    global_auth_cache: &mut LocalAuthCache<Id, C, K>,
+    version: StateResVersion,
+    empty_key: &K,
+) -> HashedState<Id, K>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    S: BuildHasher,
+    C: EventContent,
+    K: StateKey,
+    for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+{
     let mut mainline_cache = FastMap::default();
-    let mut ctx = MergeContext::new(
+    let mut ctx = MergeContext::with_rules(
+        rules,
         events_map,
         global_auth_cache,
         &mut mainline_cache,
@@ -2715,9 +2802,9 @@ where
 /// (e.g. [`PipelineRun::run_optimized`]'s fork-merge loop) can
 /// thread across calls, so `build_mainline`'s BFS-per-call turns into an
 /// `O(M)` cache-hit walk instead of restarting from scratch every time.
-fn resolve_merge_fast_path_hashed_with_cache<Id, C, S, K>(
+fn resolve_merge_fast_path_hashed_with_cache<Id, C, S, K, R: crate::basespec::rules::Rules>(
     prev_states: &[HashedState<Id, K>],
-    ctx: &mut MergeContext<'_, Id, C, S, K>,
+    ctx: &mut MergeContext<'_, Id, C, S, K, R>,
 ) -> HashedState<Id, K>
 where
     Id: EventId,
@@ -3014,6 +3101,7 @@ mod tests {
             local_auth,
             Some(&create_ev),
             crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
             true, // is_power_phase
         );
 
@@ -3064,6 +3152,7 @@ mod tests {
             local_auth,
             create_ev: Some(&create_ev),
             version,
+            rules: crate::basespec::rules::Stable,
             is_power_phase: true,
             candidate_event_type: "m.room.message",
         };
@@ -3082,6 +3171,7 @@ mod tests {
             local_auth,
             create_ev: Some(&create_ev),
             version,
+            rules: crate::unstable::v2_1_1::V2_1_1,
             is_power_phase: true,
             candidate_event_type: "m.room.message",
         };
@@ -3126,6 +3216,7 @@ mod tests {
                 local_auth,
                 create_ev: Some(&create_ev),
                 version: crate::unstable::v2_1_1::VERSION,
+                rules: crate::unstable::v2_1_1::V2_1_1,
                 is_power_phase: true,
                 candidate_event_type,
             };
@@ -3162,6 +3253,7 @@ mod tests {
                 local_auth,
                 create_ev: Some(&create_ev),
                 version: crate::unstable::v2_1_1::VERSION,
+                rules: crate::unstable::v2_1_1::V2_1_1,
                 is_power_phase: true,
                 candidate_event_type: M_ROOM_POWER_LEVELS,
             };
@@ -3215,6 +3307,7 @@ mod tests {
                 local_auth,
                 create_ev: Some(&create_ev),
                 version: crate::unstable::v2_1_1::VERSION,
+                rules: crate::unstable::v2_1_1::V2_1_1,
                 is_power_phase: true,
                 candidate_event_type: crate::basespec::event_types::M_ROOM_JOIN_RULES,
             };
@@ -3253,6 +3346,9 @@ mod tests {
                     local_auth: BTreeMap::new(),
                     create_ev: Some(&create_ev),
                     version,
+                    // A resolved ban is returned before any rules-specific
+                    // fallback, so stock rules cover all three versions.
+                    rules: crate::basespec::rules::Stable,
                     is_power_phase: true,
                     candidate_event_type,
                 };
@@ -3280,29 +3376,47 @@ mod tests {
             let sort_set = pl_sort_set(&pl_ev);
             let local_auth = pl_local_auth(&pl_ev);
 
-            for (version, expect_some) in [
-                (StateResVersion::V2_1, true),
-                (crate::unstable::v2_1_1::VERSION, false),
-            ] {
-                let overlay = OverlayState {
-                    resolved: &resolved,
-                    auth_context: &auth_context,
-                    sort_set: &sort_set,
-                    local_auth: local_auth.clone(),
-                    create_ev: Some(&create_ev),
-                    version,
-                    is_power_phase: true,
-                    candidate_event_type: "m.room.message",
+            let check = |version: StateResVersion, expect_some: bool, rules_is_v2_1_1: bool| {
+                let base = |version| (version, local_auth.clone());
+                let (version, local_auth) = base(version);
+                let res_some = if rules_is_v2_1_1 {
+                    OverlayState {
+                        resolved: &resolved,
+                        auth_context: &auth_context,
+                        sort_set: &sort_set,
+                        local_auth,
+                        create_ev: Some(&create_ev),
+                        version,
+                        rules: crate::unstable::v2_1_1::V2_1_1,
+                        is_power_phase: true,
+                        candidate_event_type: "m.room.message",
+                    }
+                    .get_event(M_ROOM_POWER_LEVELS, "")
+                    .is_some()
+                } else {
+                    OverlayState {
+                        resolved: &resolved,
+                        auth_context: &auth_context,
+                        sort_set: &sort_set,
+                        local_auth,
+                        create_ev: Some(&create_ev),
+                        version,
+                        rules: crate::basespec::rules::Stable,
+                        is_power_phase: true,
+                        candidate_event_type: "m.room.message",
+                    }
+                    .get_event(M_ROOM_POWER_LEVELS, "")
+                    .is_some()
                 };
-                let res = overlay.get_event(M_ROOM_POWER_LEVELS, "");
                 assert_eq!(
-                    res.is_some(),
-                    expect_some,
+                    res_some, expect_some,
                     "{version:?}: a non-power candidate's access to an unresolved \
                      conflicted power-level auth event must match V2.1.1's gate \
                      (rejected) vs V2.1's unconditional fallback (allowed)"
                 );
-            }
+            };
+            check(StateResVersion::V2_1, true, false);
+            check(crate::unstable::v2_1_1::VERSION, false, true);
         }
     }
 
@@ -3379,7 +3493,7 @@ mod tests {
             &auth_context,
             &conflicted,
             &mut cache,
-            StateResVersion::V2,
+            crate::basespec::rules::Stable,
         );
         assert!(
             cache.map.contains_key("$topic"),
@@ -3398,7 +3512,7 @@ mod tests {
             &auth_context,
             &conflicted,
             &mut cache,
-            StateResVersion::V2,
+            crate::basespec::rules::Stable,
         );
 
         // Cache size must not grow (no re-insert)
@@ -4676,6 +4790,7 @@ mod tests {
             BTreeMap::new(),
             None,
             crate::StateResVersion::V2_1,
+            crate::basespec::rules::Stable,
             false,
         ));
 
@@ -4701,6 +4816,7 @@ mod tests {
                 BTreeMap::new(),
                 Some(&create_ev),
                 crate::StateResVersion::V2_1,
+                crate::basespec::rules::Stable,
                 false,
             ),
             "a soft-failed event that passes auth must be admitted into state"
@@ -4840,7 +4956,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
 
         // E.auth = [A, A]: A is cached (propagation path) and duplicated (visited guard).
@@ -4849,7 +4965,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
         assert!(la_e.contains_key(&("m.room.member".into(), "@a:x".into())));
         assert!(la_e.contains_key(&("m.room.create".into(), String::new())));
@@ -4860,7 +4976,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
         assert!(la_e2.contains_key(&("m.room.create".into(), String::new())));
 
@@ -4871,7 +4987,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
 
         // E3.auth = [A, R]: A's propagation adds (create,"")->R at total depth 2;
@@ -4882,7 +4998,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
         assert!(la_e3.contains_key(&("m.room.create".into(), String::new())));
         assert!(la_e3.contains_key(&("m.room.member".into(), "@a:x".into())));
@@ -4896,14 +5012,14 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
         compute_local_auth(
             &b2,
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
 
         let la_e4 = compute_local_auth(
@@ -4911,7 +5027,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::v2_1_1::V2_1_1,
         );
         assert!(la_e4.contains_key(&("m.room.create".into(), String::new())));
         assert!(la_e4.contains_key(&("m.room.member".into(), "@a2:x".into())));

@@ -1180,12 +1180,16 @@ fn prepare_timeline_events(ctx: &FormattingContext<'_>) -> Vec<LeanEvent> {
                             .collect()
                     })
                     .collect();
-                rezzy::resolve_state_maps_cached(
-                    &parent_maps,
-                    ctx.events_map,
+                rezzy::with_rules!(
                     ctx.version,
-                    &reachability,
-                    &mut resolve_caches,
+                    r => rezzy::resolve_state_maps_cached_with(
+                        r,
+                        &parent_maps,
+                        ctx.events_map,
+                        ctx.version,
+                        &reachability,
+                        &mut resolve_caches,
+                    )
                 )
                 .iter()
                 .filter_map(|((event_type, state_key), event_id)| {

@@ -35,3 +35,30 @@ pub mod msc4511;
 pub mod room_versions;
 pub mod semilattice;
 pub mod v2_1_1;
+
+/// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
+/// value for `$version`: the unstable rules for the unstable versions, stock
+/// rules otherwise. Each arm is a separate instantiation of `$body`.
+///
+/// This is the one place a runtime version value is mapped to a rules type; it
+/// belongs to callers at the edge (CLI, tests), never to resolver code.
+#[macro_export]
+macro_rules! with_rules {
+    ($version:expr, $r:ident => $body:expr) => {{
+        let __version: $crate::StateResVersion = $version;
+        match __version.name() {
+            "V2_1_1" => {
+                let $r = $crate::unstable::v2_1_1::V2_1_1;
+                $body
+            }
+            "V2_2" => {
+                let $r = $crate::unstable::msc4242::V2_2;
+                $body
+            }
+            _ => {
+                let $r = $crate::basespec::rules::Stable;
+                $body
+            }
+        }
+    }};
+}

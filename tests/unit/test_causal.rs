@@ -47,7 +47,10 @@ fn empty_causal_set_root_and_count() {
             0x12, 0x79, 0xbc, 0xa6,
         ]
     );
-    assert_eq!(empty.root(), rezzy::unstable::msc4511::merkle::causal::empty_root());
+    assert_eq!(
+        empty.root(),
+        rezzy::unstable::msc4511::merkle::causal::empty_root()
+    );
 }
 
 #[test]

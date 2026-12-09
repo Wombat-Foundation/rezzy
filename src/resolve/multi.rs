@@ -173,7 +173,8 @@ struct Occurrence<'a, Id> {
 
 /// Shared body of the public `resolve_state_maps*` entry points: resolves with
 /// an optional shared reachability index and optional reusable caches.
-fn resolve_with<Id, C, S>(
+pub(crate) fn resolve_with<R: crate::basespec::rules::Rules, Id, C, S>(
+    rules: R,
     state_maps: &[SharedState<Id>],
     event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
     version: StateResVersion,
@@ -194,6 +195,7 @@ where
         None => (None, None),
     };
     resolve_state_maps_generic(
+        rules,
         state_maps,
         event_context,
         version,
@@ -404,6 +406,23 @@ fn enqueue_conflicted_auth_events<Id>(
 /// auth-chain event needed for the auth difference is missing.
 ///
 /// [`resolve_iterative_sort`]: crate::resolve::iterative::resolve_iterative_sort
+/// [`resolve_state_maps`] under explicit version rules.
+#[must_use]
+pub fn resolve_state_maps_with<R, Id, C, S>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
+    version: StateResVersion,
+) -> SharedState<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    resolve_with(rules, state_maps, event_context, version, None, None, None)
+}
+
 #[must_use]
 pub fn resolve_state_maps<Id, C, S>(
     state_maps: &[SharedState<Id>],
@@ -415,7 +434,15 @@ where
     C: EventContent + Clone,
     S: core::hash::BuildHasher,
 {
-    resolve_with(state_maps, event_context, version, None, None, None)
+    resolve_with(
+        crate::basespec::rules::Stable,
+        state_maps,
+        event_context,
+        version,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Like [`resolve_state_maps`], but reuses a caller-supplied MSC4297
@@ -439,6 +466,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -474,6 +502,33 @@ impl<Id, C, K> ForkResolveCaches<Id, C, K> {
 /// Like [`resolve_state_maps_with_reachability`], but also threads reusable
 /// [`ForkResolveCaches`] across calls so repeated auth/mainline work is
 /// amortized. Results are identical to the uncached path.
+/// [`resolve_state_maps_cached`] under explicit version rules.
+#[must_use]
+pub fn resolve_state_maps_cached_with<R, Id, C, S>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
+    version: StateResVersion,
+    reachability: &RangePrefilterReachability<Id>,
+    caches: &mut ForkResolveCaches<Id, C>,
+) -> SharedState<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    resolve_with(
+        rules,
+        state_maps,
+        event_context,
+        version,
+        Some(reachability),
+        Some(caches),
+        None,
+    )
+}
+
 #[must_use]
 pub fn resolve_state_maps_cached<Id, C, S>(
     state_maps: &[SharedState<Id>],
@@ -488,6 +543,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -519,6 +575,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -546,7 +603,8 @@ struct ResolveOptions<'a, Id, C, K> {
     precomputed_auth_diff: Option<&'a [Id]>,
 }
 
-fn resolve_state_maps_generic<Id, C, S, K>(
+pub(crate) fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
+    rules: R,
     state_maps: &[SharedState<Id, K>],
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
     version: StateResVersion,
@@ -684,6 +742,7 @@ where
         None => &mut fallback_mainline,
     };
     let resolved = crate::resolve::iterative::resolve_iterative_sort_with_all_caches(
+        rules,
         crate::resolve::iterative::IterativeInputs::new(
             &unconflicted_state,
             &conflicted_events,
@@ -744,10 +803,38 @@ where
     K: StateKey,
     for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
+    resolve_state_maps_diff_with(
+        crate::basespec::rules::Stable,
+        base_state_index,
+        state_maps,
+        event_context,
+        version,
+        empty_key,
+    )
+}
+
+#[must_use]
+pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
+    rules: R,
+
+    base_state_index: usize,
+    state_maps: &[SharedState<Id, K>],
+    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
+    version: StateResVersion,
+    empty_key: &K,
+) -> StateDiff<Id, K>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+    K: StateKey,
+    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
     let base_state = state_maps
         .get(base_state_index)
         .unwrap_or_else(|| panic!("base_state_index out of range: {base_state_index}"));
     let (resolved, conflicted_keys) = resolve_state_maps_generic(
+        rules,
         state_maps,
         event_context,
         version,
@@ -954,6 +1041,28 @@ where
     Id: EventId,
     C: EventContent + Clone,
 {
+    resolve_state_maps_lazy_with_diff_with(
+        crate::basespec::rules::Stable,
+        state_maps,
+        provider,
+        precomputed_auth_diff,
+        version,
+    )
+}
+
+#[must_use]
+pub fn resolve_state_maps_lazy_with_diff_with<R: crate::basespec::rules::Rules, Id, C>(
+    rules: R,
+
+    state_maps: &[SharedState<Id>],
+    provider: &impl crate::basespec::rezzy_types::EventProvider<Id, C>,
+    precomputed_auth_diff: Option<impl IntoIterator<Item = Id>>,
+    version: StateResVersion,
+) -> SharedState<Id>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+{
     assert!(
         !state_maps.is_empty(),
         "resolve_state_maps_lazy requires at least one state map"
@@ -1068,6 +1177,7 @@ where
     }
 
     crate::resolve::iterative::resolve_iterative_sort_with_fresh_cache(
+        rules,
         &unconflicted_state,
         &conflicted_events,
         &auth_context,

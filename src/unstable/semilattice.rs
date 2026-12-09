@@ -49,6 +49,7 @@
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateResVersion};
+use crate::basespec::rules::Stable;
 use crate::{
     resolve::sorting::{build_mainline, compute_closest_mainline_positions},
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
@@ -158,13 +159,8 @@ fn process_lattice_event<'a, Id, C, K, S2: BuildHasher, S3: BuildHasher>(
     K: crate::basespec::rezzy_types::StateKey + Send + Sync + 'static,
 {
     // VALIDATE FIRST (filters out Byzantine garbage/supremum deletion attacks)
-    let local_auth = compute_local_auth(
-        ev,
-        ctx.auth_context,
-        ctx.sort_set,
-        local_auth_cache,
-        ctx.version,
-    );
+    let local_auth =
+        compute_local_auth(ev, ctx.auth_context, ctx.sort_set, local_auth_cache, Stable);
 
     if !iterative_auth_ok(
         ev,
@@ -174,6 +170,7 @@ fn process_lattice_event<'a, Id, C, K, S2: BuildHasher, S3: BuildHasher>(
         local_auth,
         ctx.create_ev,
         ctx.version,
+        Stable,
         false,
     ) {
         return; // Drop unauthorized events before they can compete for the LUB!
@@ -367,7 +364,12 @@ where
     let empty_key = alloc::string::String::new();
 
     if inputs.version.is_v2_1_plus() {
-        return crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys(inputs);
+        return crate::with_rules!(
+            inputs.version,
+            r => crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys_rules(
+                r, inputs
+            )
+        );
     }
 
     let original_conflicted_keys = crate::resolve::iterative::prepare_conflicted_and_keys(
@@ -402,6 +404,7 @@ where
         inputs.conflicted_events,
         inputs.version,
         &mut local_auth_cache,
+        Stable,
         create_ev,
         &mut pl_cache,
         inputs.conflicted_keys,

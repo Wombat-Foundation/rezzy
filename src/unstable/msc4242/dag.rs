@@ -805,7 +805,8 @@ mod state_dag_branch_coverage_tests {
         let mut auth_cache =
             crate::state::at::LocalAuthCache::new(crate::unstable::msc4242::VERSION);
         let mut mainline_cache = FastMap::default();
-        let mut merge_ctx = MergeContext::new(
+        let mut merge_ctx = MergeContext::with_rules(
+            crate::unstable::msc4242::V2_2,
             &empty_events,
             &mut auth_cache,
             &mut mainline_cache,
@@ -1390,7 +1391,8 @@ where
         mut mainline_cache,
         mut state_after_map,
     } = crate::state::at::pipeline_bookkeeping(index.len(), version);
-    let mut merge_ctx = MergeContext::new(
+    let mut merge_ctx = MergeContext::with_rules(
+        crate::unstable::msc4242::V2_2,
         events_map,
         &mut global_auth_cache,
         &mut mainline_cache,
@@ -1469,7 +1471,7 @@ fn finish_state_after_from_dag<Id, C, S, K>(
     event: &LeanEvent<Id, C, K>,
     index: &DenseIndex<&Id, usize>,
     state_after_map: &[Option<SharedState<Id, K>>],
-    ctx: &mut MergeContext<'_, Id, C, S, K>,
+    ctx: &mut MergeContext<'_, Id, C, S, K, crate::unstable::msc4242::V2_2>,
 ) -> Result<SharedState<Id, K>, StateDagError<Id>>
 where
     Id: EventId,

@@ -450,13 +450,13 @@ fn test_resolve_merge_fast_path_hashed_mismatch() {
     let mut global_auth_cache = LocalAuthCache::new(rezzy::unstable::v2_1_1::VERSION);
     let prev_states = vec![hs1, hs2];
 
-    let merged = resolve_merge_fast_path_hashed(
+    let merged = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &prev_states,
         &events_map,
         &mut global_auth_cache,
         rezzy::unstable::v2_1_1::VERSION,
         &String::new(),
-    );
+    ));
 
     // Verify member state: join_event_2 wins
     let val_member = merged.state.get(&(
@@ -775,13 +775,13 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@creator:x", "M"),
     ]);
 
-    let resolved = resolve_merge_fast_path_hashed(
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first.clone(), second.clone()],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     assert!(resolved.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
         String::new()
@@ -804,13 +804,13 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@alice:x", "GHOST2"),
     ]);
 
-    let resolved2 = resolve_merge_fast_path_hashed(
+    let resolved2 = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first2.clone(), second2.clone()],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     // The ghost members are dropped; only the create key survives.
     assert!(resolved2.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
@@ -850,13 +850,13 @@ fn test_resolve_merge_fast_path_hashed_update_arm() {
     ]);
 
     let mut cache = LocalAuthCache::new(StateResVersion::V2);
-    let resolved = resolve_merge_fast_path_hashed(
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first, second],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     assert_eq!(
         resolved.state.get(&(
             rezzy::basespec::event_types::EventType::from("m.room.topic"),

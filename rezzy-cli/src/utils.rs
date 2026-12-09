@@ -574,12 +574,21 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
         // merged room).
         let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
         let mut states: Vec<SharedState> = Vec::with_capacity(head_refs.len());
-        rezzy::StreamingInputs::compute(
-            &head_refs,
-            events_map,
+        // A cyclic graph is detected by the caller's own `order.len() != n`
+        // check, so a cycle error here is deliberately not fatal.
+        let _ = rezzy::with_rules!(
             version,
-            |_, state| states.push(state),
-            &String::new(),
+            r => rezzy::StreamingInputs::with_rules(
+                r,
+                &head_refs,
+                events_map,
+                version,
+                &String::new(),
+            )
+            .try_compute(|_, state| -> Result<(), core::convert::Infallible> {
+                states.push(state);
+                Ok(())
+            })
         );
         let (unconflicted, conflicted) =
             rezzy::partition_state_maps(states.iter().map(SharedState::iter), states.len());
@@ -759,8 +768,17 @@ pub fn resolve_parent_states<S: std::hash::BuildHasher>(
         .iter()
         .map(|arc| arc.as_ref().clone())
         .collect();
-    let resolved =
-        rezzy::resolve_state_maps_cached(&bare_maps, events_map, version, reachability, caches);
+    let resolved = rezzy::with_rules!(
+        version,
+        r => rezzy::resolve_state_maps_cached_with(
+            r,
+            &bare_maps,
+            events_map,
+            version,
+            reachability,
+            caches,
+        )
+    );
     std::sync::Arc::new(resolved)
 }
 
@@ -875,14 +893,14 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     }
 
     let mut pl_cache = HashMap::new();
-    let final_state_map = rezzy::resolve_iterative_sort(rezzy::IterativeInputs::new(
+    let final_state_map = rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
         unconflicted_state,
         &conflicted_events,
         events_map,
         version,
         &mut pl_cache,
         &String::new(),
-    ));
+    )));
 
     let duration = start.elapsed();
     (final_state_map, duration)
@@ -1108,7 +1126,7 @@ mod tests {
         events: &HashMap<String, LeanEvent>,
     ) -> ResolvedState {
         let bare: Vec<ResolvedState> = parents.iter().map(|s| s.as_ref().clone()).collect();
-        rezzy::resolve_state_maps(&bare, events, StateResVersion::V2_1)
+        rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&bare, events, StateResVersion::V2_1))
     }
 
     fn resolve_indexed(

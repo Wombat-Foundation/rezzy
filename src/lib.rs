@@ -90,6 +90,7 @@ pub mod unstable;
 
 pub use basespec::event_types::EventType;
 pub use basespec::rezzy_types::*;
+pub use basespec::warnings::{Outcome, Warning};
 pub use bitmap::dense_index::{DenseIndex, IndexTooLarge};
 pub use event::raw_event::*;
 pub use resolve::*;
@@ -100,7 +101,6 @@ pub use rezzy_json::{
     TokenizerError, Value as JsonValue, ValueRef, ValueType as JsonValueType,
 };
 pub use state::*;
-pub use basespec::warnings::{Outcome, Warning};
 
 /// Selects the presentation shape for resolved room data.
 ///

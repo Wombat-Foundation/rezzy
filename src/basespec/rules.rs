@@ -1,0 +1,91 @@
+//! Compile-time room-version rules.
+//!
+//! A resolver version is a zero-sized type implementing [`Rules`]. The leaf
+//! decisions that differ between versions are *associated functions* with stock
+//! defaults; a version overrides only what it changes and forwards the rest to
+//! its parent. Resolver code is generic over the rules type, so each version
+//! monomorphizes into a function whose calls are all direct: no version flags,
+//! no runtime dispatch, and no unstable names in stable code.
+//!
+//! The runtime [`StateResVersion`](crate::StateResVersion) value stays as
+//! metadata (algorithm, name); it no longer selects behaviour at the leaves.
+
+use crate::auth::StateKeyDyn;
+use crate::basespec::event_types::EventType;
+use crate::basespec::rezzy_types::{EventContent, EventId, EventProvider, LeanEvent, StateKey};
+use crate::state::at::SharedState;
+use core::borrow::Borrow;
+
+/// What the local-auth fallback is being asked about.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalAuthQuery {
+    /// Resolving the power phase (as opposed to the non-power phase).
+    pub is_power_phase: bool,
+    /// The queried key is `m.room.power_levels` or `m.room.join_rules`.
+    pub is_required_type: bool,
+    /// The resolved state already maps the queried key to an event id.
+    pub in_resolved: bool,
+    /// The event being authorized is a power-phase type
+    /// (`power_levels`, `join_rules` or `member`).
+    pub candidate_is_power: bool,
+}
+
+/// Leaf behaviour that differs between resolver versions.
+pub trait Rules: Copy {
+    /// Whether `version` is the one these rules implement. Resolver entry
+    /// points assert this so a version value can never run under another
+    /// version's rules. Stock rules admit exactly the stable versions.
+    #[must_use]
+    fn admits(version: crate::StateResVersion) -> bool {
+        version.is_stable()
+    }
+
+    /// Whether the local-auth event may stand in for a key the resolved state
+    /// does not supply. Stock behaviour always allows it.
+    #[must_use]
+    fn local_auth_allowed(_query: LocalAuthQuery) -> bool {
+        true
+    }
+
+    /// Depth at which an event's own auth parents are enqueued during local
+    /// auth traversal, or `None` to look only at immediate `auth_events`.
+    #[must_use]
+    fn parent_traversal_depth(_current: usize) -> Option<usize> {
+        None
+    }
+
+    /// Depth at which a memoized ancestor's entries are merged on a cache hit,
+    /// or `None` to ignore them.
+    #[must_use]
+    fn cached_ancestor_depth(_current: usize, _ancestor: usize) -> Option<usize> {
+        None
+    }
+
+    /// Whether `ev` is dropped from the non-power phase before it is
+    /// authorized, given the state resolved so far (`unconflicted_state` is the
+    /// fallback because V2.1+ starts from an empty working state).
+    ///
+    /// Stock behaviour never drops: a bad sender's event fails authorization
+    /// on its own. A version that screens overrides this whole function.
+    #[must_use]
+    fn screens_event<Id, C, K>(
+        _ev: &LeanEvent<Id, C, K>,
+        _resolved: &SharedState<Id, K>,
+        _unconflicted_state: &SharedState<Id, K>,
+        _events: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
+    ) -> bool
+    where
+        Id: EventId,
+        C: EventContent,
+        K: StateKey + Ord + Clone + AsRef<str>,
+        for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+    {
+        false
+    }
+}
+
+/// Stock behaviour: V2.1 and everything stable below it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stable;
+
+impl Rules for Stable {}
