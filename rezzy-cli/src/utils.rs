@@ -594,8 +594,8 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
         let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
         let mut states: Vec<SharedState> = Vec::with_capacity(head_refs.len());
         // A cyclic graph is detected by the caller's own `order.len() != n`
-        // check, so a cycle error here is deliberately not fatal.
-        let _ = rezzy::with_rules!(
+        // check, so a cycle error here is warned about but not fatal.
+        let traversal = rezzy::with_rules!(
             version,
             r => rezzy::StreamingInputs::with_rules(
                 r,
@@ -609,6 +609,9 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
                 Ok(())
             })
         );
+        if let Err(err) = traversal {
+            eprintln!("[WARN] state-at-event traversal ended early: {err}");
+        }
         let (unconflicted, conflicted) =
             rezzy::partition_state_maps(states.iter().map(SharedState::iter), states.len());
         if debug {
