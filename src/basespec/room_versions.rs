@@ -498,8 +498,7 @@ mod tests {
     fn room_id_is_required_on_every_stable_version_before_v12() {
         for spec in STABLE {
             assert_eq!(
-                spec.rules.create_room_id_required,
-                spec.id != "12",
+                spec.rules.create_room_id_required, !spec.rules.create_rules_v12,
                 "{}",
                 spec.id
             );
