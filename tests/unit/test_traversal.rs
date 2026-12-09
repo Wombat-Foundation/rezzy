@@ -285,7 +285,7 @@ fn test_banned_sender_message_is_hard_rejected() {
         state_key: Some(String::new()),
         sender: "@admin:example.com".to_string(),
         origin_server_ts: 100,
-        content: json!({ "room_version": "12.1", "creator": "@admin:example.com" }),
+        content: json!({ "room_version": "12", "creator": "@admin:example.com" }),
         ..Default::default()
     };
     let admin_join = member(

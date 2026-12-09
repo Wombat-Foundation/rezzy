@@ -29,7 +29,7 @@
 //! 5. **Auth Events Derivation**: Calculating the authoritative `auth_events` from the resolved
 //!    state prior to an event.
 
-use crate::auth::{auth_types_for_event_like, AuthError, StateKeyDyn};
+use crate::auth::{AuthError, StateKeyDyn};
 use crate::basespec::event_types::{EventType, MAX_PREV_STATE_EVENTS, M_ROOM_CREATE};
 use crate::basespec::rezzy_types::{
     DagNode, EventContent, EventId, LeanEvent, StateKey, StateResVersion,
@@ -1544,8 +1544,10 @@ where
         return Ok(Vec::new());
     }
 
-    let auth_tuples =
-        auth_types_for_event_like(event, crate::unstable::msc4242::VERSION, room_version);
+    let auth_tuples = crate::auth::auth_types_for_event_like_with_rules::<
+        crate::unstable::msc4242::V2_2,
+        _,
+    >(event, crate::unstable::msc4242::VERSION, room_version);
 
     let mut derived_auth = Vec::with_capacity(auth_tuples.len());
 

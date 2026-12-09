@@ -104,3 +104,62 @@ where
 {
     crate::resolve::multi::resolve_state_maps_with(V2_2, state_maps, event_context, VERSION)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use crate::basespec::rezzy_types::{
+        compute_content_hash_for_spec, redact_json_for_spec, redaction_rule_for_spec, RedactionRule,
+    };
+
+    const V: &str = "org.matrix.msc4242.12";
+
+    fn spec() -> &'static crate::basespec::room_versions::RoomVersionSpec {
+        crate::unstable::room_versions::lookup_any(V).expect("msc4242 row")
+    }
+
+    #[test]
+    fn redaction_uses_the_v11_table() {
+        assert_eq!(
+            redaction_rule_for_spec(spec(), crate::basespec::event_types::M_ROOM_CREATE),
+            RedactionRule::All
+        );
+    }
+
+    #[test]
+    fn redaction_preserves_prev_state_events() {
+        let ev = crate::json::json!({
+            "type": "m.room.message",
+            "content": { "body": "hi" },
+            "auth_events": ["$A"],
+            "prev_state_events": ["$B"],
+            "depth": 5,
+            "foo": "dropped",
+        });
+        let redacted = redact_json_for_spec(&ev, spec());
+        assert_eq!(
+            redacted.get("prev_state_events"),
+            Some(&crate::json::json!(["$B"]))
+        );
+        assert_eq!(
+            redacted.get("auth_events"),
+            Some(&crate::json::json!(["$A"]))
+        );
+        assert!(redacted.get("foo").is_none());
+    }
+
+    #[test]
+    fn enforces_strict_canonical_numbers() {
+        let fractional = crate::json::json!({
+            "type": "m.room.message",
+            "content": {"value": 1.5}
+        });
+        assert!(compute_content_hash_for_spec(&fractional, spec()).is_err());
+
+        let valid = crate::json::json!({
+            "type": "m.room.message",
+            "content": {"value": 42}
+        });
+        assert!(compute_content_hash_for_spec(&valid, spec()).is_ok());
+    }
+}

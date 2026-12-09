@@ -8,6 +8,14 @@
 use crate::basespec::rezzy_types::StateResVersion;
 use crate::basespec::rules::Rules;
 
+/// Auth-event types Cygnus adds beyond the base v12 whitelist.
+pub const EXTRA_AUTH_EVENT_TYPES: &[&str] = &[
+    "m.room.user_epoch",
+    "m.room.server_epoch",
+    "m.room.server_seal",
+    "m.room.server_acl",
+];
+
 /// Cygnus rules: stock V2.1 behavior, plus recognition of the Cygnus rows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Cygnus;

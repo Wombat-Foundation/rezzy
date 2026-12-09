@@ -11,8 +11,9 @@
 //!   implies support; see [`RoomVersionSpec::require_overlays`].
 //!
 //! Unstable rows live under [`crate::unstable::room_versions`] so the
-//! experimental formats stay physically separate. [`lookup`] is the one entry
-//! point and falls back to that module.
+//! experimental formats stay physically separate. [`lookup`] sees only the
+//! stable table; callers that must recognise experimental ids opt in through
+//! `unstable::room_versions::lookup_any`.
 //!
 //! # Direction: the spec as C headers
 //!
@@ -168,7 +169,7 @@
 //! - Scope of the first cut: `versions/` and `capabilities.h` only, or
 //!   redaction and edges from the start.
 
-use super::rezzy_types::StateResVersion;
+use super::rezzy_types::{RedactionRule, StateResVersion};
 
 /// Stability tier of a room version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +211,6 @@ pub enum RedactionProfile {
     V9,
     /// `v11-redactions.txt` (room version 11 and later).
     V11,
-    /// MSC3389 relation-preserving redaction (v10 base).
-    Msc3389,
 }
 
 impl RedactionProfile {
@@ -322,6 +321,20 @@ pub struct RoomVersionSpec {
     pub rules: Rules,
     /// Overlays the caller must implement.
     pub required_overlays: Overlays,
+    /// Experimental content-redaction table. `None` uses `rules.redaction`;
+    /// only unstable registry rows install a hook here, so the stable table
+    /// never carries non-production redaction behavior.
+    pub redaction_rule: Option<fn(&str) -> RedactionRule>,
+    /// Preserve the State DAG's `prev_state_events` field at the top level of
+    /// a redacted event. Set only by experimental State DAG rows.
+    pub preserves_state_dag_edges: bool,
+    /// Reject the base reference hash because an overlay owns the hashing
+    /// rules. Set only by experimental overlay rows (Cygnus).
+    pub base_reference_hash_forbidden: bool,
+    /// Extra event types an overlay adds to the auth-event whitelist. Empty
+    /// for every stock row; unstable overlay rows fill it from their own
+    /// module.
+    pub extra_auth_event_types: &'static [&'static str],
 }
 
 impl RoomVersionSpec {
@@ -427,13 +440,10 @@ pub const fn rules_v12() -> Rules {
     }
 }
 
-/// Rules for the MSC3389 format: v10 base with its own redaction profile.
+/// Rules for the stock room v10 and versions derived from it.
 #[must_use]
-pub const fn rules_msc3389() -> Rules {
-    Rules {
-        redaction: RedactionProfile::Msc3389,
-        ..RULES_V10
-    }
+pub const fn rules_v10() -> Rules {
+    RULES_V10
 }
 
 const V12: Rules = rules_v12();
@@ -450,6 +460,10 @@ const fn spec(
         resolver,
         rules,
         required_overlays,
+        redaction_rule: None,
+        preserves_state_dag_edges: false,
+        base_reference_hash_forbidden: false,
+        extra_auth_event_types: &[],
     }
 }
 

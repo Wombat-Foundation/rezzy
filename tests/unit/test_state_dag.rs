@@ -257,8 +257,14 @@ fn test_prev_state_events_fanout_limit_only_applies_to_v22() {
     let ev = LeanEvent::from_value(&raw, Some("11")).unwrap();
     assert!(ev.validate_syntactic("11").is_ok());
     // V2.2 (MSC4242): limit enforced.
-    let ev = LeanEvent::from_value(&raw, Some("org.matrix.msc4242.12")).unwrap();
-    assert!(ev.validate_syntactic("org.matrix.msc4242.12").is_err());
+    let ev = LeanEvent::from_value_with_rules::<rezzy::unstable::msc4242::V2_2>(
+        &raw,
+        Some("org.matrix.msc4242.12"),
+    )
+    .unwrap();
+    assert!(ev
+        .validate_syntactic_with_rules::<rezzy::unstable::msc4242::V2_2>("org.matrix.msc4242.12")
+        .is_err());
 }
 
 /// MSC4242 removes sender-specified `auth_events`; its state-DAG citations
@@ -273,7 +279,11 @@ fn test_msc4242_rejects_legacy_auth_events_field() {
         "prev_state_events": ["$state"],
         "content": {"membership": "join"}
     });
-    let err = LeanEvent::from_value(&raw, Some("org.matrix.msc4242.12")).unwrap_err();
+    let err = LeanEvent::from_value_with_rules::<rezzy::unstable::msc4242::V2_2>(
+        &raw,
+        Some("org.matrix.msc4242.12"),
+    )
+    .unwrap_err();
     assert!(err.clone().contains("auth_events is not permitted"));
 }
 

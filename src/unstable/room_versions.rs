@@ -1,23 +1,27 @@
 //! Experimental room-version rows.
 //!
 //! These are physically separate from the stable table so the stability tier
-//! is visible in the source tree. [`crate::basespec::room_versions::lookup`]
-//! falls back here for unrecognised stable ids.
+//! is visible in the source tree. Stable [`crate::basespec::room_versions::lookup`]
+//! never returns them; callers that must recognise experimental ids opt in
+//! explicitly through [`lookup_any`].
 //!
 //! `tk.nutra.msc4511.12` is intentionally absent: it is an opt-in checkpoint
 //! overlay on v12 and must not be recognised until the overlay admission path
 //! and its redaction behavior ship together.
 
-use crate::basespec::rezzy_types::StateResVersion;
-use crate::basespec::room_versions::{
-    rules_msc3389, rules_v12, Overlays, RoomVersionSpec, Stability,
-};
+use crate::basespec::rezzy_types::{RedactionRule, StateResVersion};
+use crate::basespec::room_versions::{rules_v10, rules_v12, Overlays, RoomVersionSpec, Stability};
 
+#[allow(clippy::too_many_arguments)]
 const fn experimental(
     id: &'static str,
     resolver: StateResVersion,
     rules: crate::basespec::room_versions::Rules,
     required_overlays: Overlays,
+    redaction_rule: Option<fn(&str) -> RedactionRule>,
+    preserves_state_dag_edges: bool,
+    base_reference_hash_forbidden: bool,
+    extra_auth_event_types: &'static [&'static str],
 ) -> RoomVersionSpec {
     RoomVersionSpec {
         id,
@@ -25,6 +29,10 @@ const fn experimental(
         resolver,
         rules,
         required_overlays,
+        redaction_rule,
+        preserves_state_dag_edges,
+        base_reference_hash_forbidden,
+        extra_auth_event_types,
     }
 }
 
@@ -35,6 +43,10 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::VERSION,
         rules_v12(),
         Overlays::NONE,
+        None,
+        false,
+        false,
+        &[],
     ),
     // MSC4242 State DAGs.
     experimental(
@@ -42,13 +54,21 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
+        None,
+        true,
+        false,
+        &[],
     ),
     // MSC3389 relation-preserving redaction (v10 base).
     experimental(
         "org.matrix.msc3389.10",
         StateResVersion::V2,
-        rules_msc3389(),
+        rules_v10(),
         Overlays::NONE,
+        Some(crate::unstable::msc3389::msc3389_redaction_rule),
+        false,
+        false,
+        &[],
     ),
     // MSC00FC Cygnus: v12 rules plus the caller-supplied identity overlay.
     experimental(
@@ -59,6 +79,10 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
             ..rules_v12()
         },
         Overlays::CYGNUS_IDENTITY,
+        None,
+        false,
+        true,
+        crate::unstable::cygnus::EXTRA_AUTH_EVENT_TYPES,
     ),
     // Rezzy V3 certified causal governance.
     experimental(
@@ -66,6 +90,10 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::cdo::VERSION,
         rules_v12(),
         Overlays::NONE,
+        None,
+        false,
+        false,
+        &[],
     ),
 ];
 

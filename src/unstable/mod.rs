@@ -31,6 +31,7 @@
 mod cli;
 pub mod cuckoo_verify;
 pub mod cygnus;
+pub mod msc3389;
 pub mod msc4242;
 pub mod msc4511;
 pub mod room_versions;

@@ -952,7 +952,8 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             return Ok(());
         };
         let declared = declared_rules(state)?;
-        let cygnus_overlay = declared.principal_identifiers;
+        let extra_auth_event_types = R::lookup(room_version_str_or_v1(state)?)
+            .map_or(&[][..], |spec| spec.extra_auth_event_types);
 
         // Rule 2.4 (V1–V11): auth_events must contain m.room.create
         if !declared.create_citation_forbidden {
@@ -998,8 +999,7 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             }
 
             let allowed_auth_type = VALID_AUTH_TYPES.contains(&auth_type.as_ref())
-                || (cygnus_overlay
-                    && crate::basespec::rezzy_types::is_cygnus_auth_event_type(&auth_type));
+                || extra_auth_event_types.contains(&auth_type.as_ref());
             if !allowed_auth_type {
                 return Err(AuthError::InvalidSyntax(alloc::format!(
                     "unexpected event type in auth_events: {auth_type}"
@@ -2808,6 +2808,26 @@ pub fn auth_types_for_event_like<'a, E: EventLike + ?Sized>(
     room_version: &str,
 ) -> Vec<(&'static str, &'a str)> {
     auth_types_for_event_core::<Stable>(
+        event.event_type().as_ref(),
+        event.sender(),
+        event.state_key(),
+        event.get_membership(),
+        event.get_third_party_invite_token(),
+        event.get_join_authorised_via_users_server(),
+        version,
+        room_version,
+    )
+}
+
+/// Rules-generic form of [`auth_types_for_event_like`], for explicitly
+/// selected unstable room versions.
+#[must_use]
+pub fn auth_types_for_event_like_with_rules<'a, R: Rules, E: EventLike + ?Sized>(
+    event: &'a E,
+    version: StateResVersion,
+    room_version: &str,
+) -> Vec<(&'static str, &'a str)> {
+    auth_types_for_event_core::<R>(
         event.event_type().as_ref(),
         event.sender(),
         event.state_key(),
