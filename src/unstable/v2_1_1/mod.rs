@@ -77,6 +77,21 @@ impl Rules for V2_1_1 {
     }
 }
 
+/// Resolves state maps under V2.1.1 rules: a direct call into the
+/// [`V2_1_1`] instantiation, with no runtime version dispatch.
+#[must_use]
+pub fn resolve_v2_1_1<Id, C, S>(
+    state_maps: &[crate::state::at::SharedState<Id>],
+    event_context: &crate::HashMap<Id, crate::basespec::rezzy_types::LeanEvent<Id, C>, S>,
+) -> crate::state::at::SharedState<Id>
+where
+    Id: crate::basespec::rezzy_types::EventId,
+    C: crate::basespec::rezzy_types::EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    crate::resolve::multi::resolve_state_maps_with(V2_1_1, state_maps, event_context, VERSION)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

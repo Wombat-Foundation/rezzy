@@ -83,3 +83,18 @@ impl crate::basespec::rules::Rules for V2_2 {
         crate::unstable::v2_1_1::V2_1_1::screens_event(ev, resolved, unconflicted_state, events)
     }
 }
+
+/// Resolves state maps under V2.2 rules: a direct call into the
+/// [`V2_2`] instantiation, with no runtime version dispatch.
+#[must_use]
+pub fn resolve_v2_2<Id, C, S>(
+    state_maps: &[crate::state::at::SharedState<Id>],
+    event_context: &crate::HashMap<Id, crate::basespec::rezzy_types::LeanEvent<Id, C>, S>,
+) -> crate::state::at::SharedState<Id>
+where
+    Id: crate::basespec::rezzy_types::EventId,
+    C: crate::basespec::rezzy_types::EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    crate::resolve::multi::resolve_state_maps_with(V2_2, state_maps, event_context, VERSION)
+}
