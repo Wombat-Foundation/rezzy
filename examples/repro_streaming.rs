@@ -403,7 +403,9 @@ fn main() {
         room_version
     };
     eprintln!("room_version = {room_version:?}");
-    let Some(version) = StateResVersion::from_room_version(&room_version) else {
+    let Some(version) =
+        rezzy::unstable::room_versions::lookup_any(&room_version).map(|spec| spec.resolver)
+    else {
         eprintln!("unsupported room version: {room_version}");
         return;
     };
