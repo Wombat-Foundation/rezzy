@@ -61,7 +61,7 @@ pub enum StateDagCompleteness<Id> {
         /// Event IDs that are referenced in the selected state-predecessor
         /// relation (`prev_state_events` for MSC4242 rooms, `prev_events`
         /// as a fallback for earlier room versions -- see
-        /// [`state_predecessors`](LeanEvent::state_predecessors))
+        /// [`state_predecessors_with_rules`](crate::basespec::rezzy_types::DagNode::state_predecessors_with_rules))
         /// but missing from the local store/map.
         missing_event_ids: Vec<Id>,
         /// Non-create event IDs present in the store that have an empty

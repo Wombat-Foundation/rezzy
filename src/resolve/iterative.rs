@@ -653,7 +653,7 @@ pub fn route_power_events<
 ///    bans/kicks) and **non-power events**.
 /// 2. Sort power events via [`KahnSortInputs::sort`] and iteratively auth-check them
 ///    to build the authoritative administrative state.
-/// 3. Sort non-power events via [`mainline_sort`] (by proximity to the resolved
+/// 3. Sort non-power events via [`mainline_sort`](crate::resolve::sorting::mainline_sort) (by proximity to the resolved
 ///    power-levels chain) and iteratively auth-check them, after the
 ///    resolved-state screening pass drops senders already banned in `resolved`.
 /// 4. Merge winners into the unconflicted base.
