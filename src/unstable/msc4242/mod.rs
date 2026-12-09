@@ -43,8 +43,23 @@ impl crate::basespec::rules::Rules for V2_2 {
         out
     }
 
-    fn preserves_state_dag_edges() -> bool {
-        true
+    fn preserved_top_level_keys() -> &'static [&'static str] {
+        &["prev_state_events"]
+    }
+
+    fn parse_auth_edges(
+        value: &crate::json::Value,
+    ) -> Result<alloc::vec::Vec<alloc::string::String>, alloc::string::String> {
+        use crate::basespec::event_types::{FIELD_AUTH_EVENTS, FIELD_PREV_STATE_EVENTS};
+        if value.get(FIELD_AUTH_EVENTS).is_some() {
+            return Err(alloc::string::String::from(
+                "auth_events is not permitted in MSC4242 events; use prev_state_events",
+            ));
+        }
+        Ok(crate::basespec::rezzy_types::string_array_field(
+            value,
+            FIELD_PREV_STATE_EVENTS,
+        ))
     }
 
     fn includes_msc4297_conflicted_subgraph(_version: StateResVersion) -> bool {

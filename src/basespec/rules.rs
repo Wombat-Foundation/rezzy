@@ -87,13 +87,23 @@ pub trait Rules: Copy {
         crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec)
     }
 
-    /// Whether a redacted event keeps the State DAG's `prev_state_events`.
-    ///
-    /// State-DAG rules override this; every other version inherits `false`.
-    /// This is a property of the rules type, so it needs no version argument.
+    /// Extra top-level keys a redacted event keeps; stock rules keep none.
     #[must_use]
-    fn preserves_state_dag_edges() -> bool {
-        false
+    fn preserved_top_level_keys() -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The event's `auth_events` edge list as this version's wire format spells it.
+    ///
+    /// # Errors
+    /// Returns `Err` when the version forbids the field's presence.
+    fn parse_auth_edges(
+        value: &crate::json::Value,
+    ) -> Result<alloc::vec::Vec<alloc::string::String>, alloc::string::String> {
+        Ok(crate::basespec::rezzy_types::string_array_field(
+            value,
+            crate::basespec::event_types::FIELD_AUTH_EVENTS,
+        ))
     }
 
     /// Reference hash for `room_version`; an overlay that owns hashing overrides this whole function.

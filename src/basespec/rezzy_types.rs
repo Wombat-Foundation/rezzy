@@ -756,6 +756,19 @@ pub fn reference_hash(
     reference_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
 }
 
+/// A string array field as owned strings; absent or non-array yields empty.
+pub(crate) fn string_array_field(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// [`reference_hash`] under explicitly selected compile-time rules.
 ///
 /// The version's [`Rules`](crate::basespec::rules::Rules) type decides whether
@@ -1173,14 +1186,14 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let preserves_state_dag_edges = R::preserves_state_dag_edges();
+    let preserved_keys = R::preserved_top_level_keys();
     match R::lookup(room_version) {
         Some(spec) => write_redacted_canonical_impl(
             out,
             value,
             R::redaction_rule(spec, event_type),
             spec_is_v12_or_later(spec),
-            preserves_state_dag_edges,
+            preserved_keys,
             spec_is_v11_or_later(spec),
             spec_is_v6_or_later(spec),
         ),
@@ -1189,7 +1202,7 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
             value,
             RedactionRule::None,
             false,
-            preserves_state_dag_edges,
+            preserved_keys,
             false,
             false,
         ),
@@ -1202,7 +1215,7 @@ fn write_redacted_canonical_impl<W: core::fmt::Write>(
     value: &Value,
     rule: RedactionRule,
     is_v12_or_later: bool,
-    preserves_state_dag_edges: bool,
+    preserved_keys: &[&str],
     is_v11_or_later: bool,
     strict_numbers: bool,
 ) -> Result<(), CanonicalizationError> {
@@ -1247,7 +1260,7 @@ fn write_redacted_canonical_impl<W: core::fmt::Write>(
             | FIELD_ORIGIN_SERVER_TS
             | FIELD_CONTENT => true,
             "room_id" => !is_v12_create,
-            "prev_state_events" => preserves_state_dag_edges,
+            key if preserved_keys.contains(&key) => true,
             "origin" | "membership" | "prev_state" => !is_v11_or_later,
             // `unsigned`, `signatures`, and any unrecognized key are dropped.
             _ => false,
@@ -3505,18 +3518,12 @@ impl LeanEvent<String, Value, String> {
         room_version: Option<&str>,
     ) -> Result<LeanEvent<String, Value, String>, String> {
         use crate::basespec::event_types::{
-            FIELD_AUTH_EVENTS, FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_ORIGIN_SERVER_TS,
-            FIELD_POWER_LEVEL, FIELD_PREV_EVENTS, FIELD_PREV_STATE_EVENTS, FIELD_REDACTS,
-            FIELD_REJECTED, FIELD_SENDER, FIELD_SOFT_FAIL, FIELD_STATE_KEY, FIELD_TYPE,
-            M_ROOM_REDACTION,
+            FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_ORIGIN_SERVER_TS, FIELD_POWER_LEVEL,
+            FIELD_PREV_EVENTS, FIELD_REDACTS, FIELD_REJECTED, FIELD_SENDER, FIELD_SOFT_FAIL,
+            FIELD_STATE_KEY, FIELD_TYPE, M_ROOM_REDACTION,
         };
 
-        let preserves_state_dag_edges = R::preserves_state_dag_edges();
-        if preserves_state_dag_edges && value.get(FIELD_AUTH_EVENTS).is_some() {
-            return Err(String::from(
-                "auth_events is not permitted in MSC4242 events; use prev_state_events",
-            ));
-        }
+        let auth_events = R::parse_auth_edges(value)?;
 
         let event_id = if let Some(id) = value.get(FIELD_EVENT_ID).and_then(|v| v.as_str()) {
             String::from(id)
@@ -3623,24 +3630,7 @@ impl LeanEvent<String, Value, String> {
             }
         }
 
-        let parse_string_array = |key: &str| -> Vec<String> {
-            value
-                .get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let prev_events = parse_string_array(FIELD_PREV_EVENTS);
-        let auth_events = if preserves_state_dag_edges {
-            parse_string_array(FIELD_PREV_STATE_EVENTS)
-        } else {
-            parse_string_array(FIELD_AUTH_EVENTS)
-        };
+        let prev_events = string_array_field(value, FIELD_PREV_EVENTS);
         let depth = match value.get(FIELD_DEPTH) {
             Some(depth) => depth
                 .as_u64()
