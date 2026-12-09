@@ -798,7 +798,7 @@ fn cdo_dominator_validity_gap_scope_inverted() {
             sender: "@admin:x".into(),
             origin_server_ts: ts,
             depth: 1,
-            content: rezzy::json!({ "room_version": "12.1", "creator": "@admin:x" }),
+            content: rezzy::json!({ "room_version": "12", "creator": "@admin:x" }),
             ..Default::default()
         };
         ts += 1;

@@ -483,10 +483,7 @@ static STABLE: &[RoomVersionSpec] = &[
 /// [`crate::unstable::room_versions`]. Unrecognised strings return `None`.
 #[must_use]
 pub fn lookup(room_version: &str) -> Option<&'static RoomVersionSpec> {
-    STABLE
-        .iter()
-        .find(|spec| spec.id == room_version)
-        .or_else(|| crate::unstable::room_versions::lookup(room_version))
+    STABLE.iter().find(|spec| spec.id == room_version)
 }
 
 /// Rule capabilities for the historical v1 default (missing `room_version`).
@@ -567,42 +564,6 @@ mod tests {
                 principal: false,
                 overlays: Overlays::NONE,
             },
-            Row {
-                id: "12.1",
-                stability: Stability::Experimental,
-                resolver: crate::unstable::v2_1_1::VERSION,
-                strict: true,
-                redaction: RedactionProfile::V11,
-                ref_hash: true,
-                create_room_id_required: false,
-                v12: true,
-                principal: false,
-                overlays: Overlays::NONE,
-            },
-            Row {
-                id: "org.matrix.msc4242.12",
-                stability: Stability::Experimental,
-                resolver: crate::unstable::msc4242::VERSION,
-                strict: true,
-                redaction: RedactionProfile::V11,
-                ref_hash: true,
-                create_room_id_required: false,
-                v12: true,
-                principal: false,
-                overlays: Overlays::NONE,
-            },
-            Row {
-                id: "tk.nutra.cygnus.12",
-                stability: Stability::Experimental,
-                resolver: StateResVersion::V2_1,
-                strict: true,
-                redaction: RedactionProfile::V11,
-                ref_hash: true,
-                create_room_id_required: false,
-                v12: true,
-                principal: true,
-                overlays: Overlays::CYGNUS_IDENTITY,
-            },
         ];
 
         for row in rows {
@@ -644,6 +605,11 @@ mod tests {
             "13",
             "12.0",
             "tk.nutra.msc4511.12",
+            "12.1",
+            "org.matrix.msc4242.12",
+            "org.matrix.msc3389.10",
+            "tk.nutra.cygnus.12",
+            "tk.nutra.cdo.12",
             "not-a-version",
         ] {
             assert!(lookup(id).is_none(), "{id}");
@@ -651,13 +617,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_admission_requires_declared_support() {
-        let cygnus = lookup("tk.nutra.cygnus.12").expect("cygnus");
-        assert_eq!(
-            cygnus.require_overlays(Overlays::NONE),
-            Err(MissingOverlays(Overlays::CYGNUS_IDENTITY))
-        );
-        assert_eq!(cygnus.require_overlays(Overlays::CYGNUS_IDENTITY), Ok(()));
+    fn stable_rows_require_no_overlays() {
         let v12 = lookup("12").expect("v12");
         assert_eq!(v12.require_overlays(Overlays::NONE), Ok(()));
     }

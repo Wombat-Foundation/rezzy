@@ -1,0 +1,88 @@
+//! MSC00FC "Cygnus" (`tk.nutra.cygnus.12`): v12 rules plus the caller-supplied
+//! principal-identity overlay.
+//!
+//! Cygnus resolves with the stock V2.1 algorithm; only room-version recognition
+//! (the experimental registry row and its required overlay) differs, so this
+//! rules type overrides nothing but [`Rules::lookup`](crate::basespec::rules::Rules::lookup).
+
+use crate::basespec::rezzy_types::StateResVersion;
+use crate::basespec::rules::Rules;
+
+/// Cygnus rules: stock V2.1 behavior, plus recognition of the Cygnus rows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Cygnus;
+
+impl Rules for Cygnus {
+    fn admits(version: StateResVersion) -> bool {
+        version == StateResVersion::V2_1
+    }
+
+    fn lookup(
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        crate::unstable::room_versions::lookup_any(room_version)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::{check_auth_with_overlays_with_rules, AuthError, RoomState};
+    use crate::basespec::event_types::M_ROOM_CREATE;
+    use crate::basespec::room_versions::Overlays;
+    use crate::json::json;
+
+    fn create(sender: &str) -> crate::LeanEvent {
+        crate::LeanEvent {
+            event_id: "$create".into(),
+            event_type: M_ROOM_CREATE.into(),
+            sender: sender.into(),
+            content: json!({ "room_version": "tk.nutra.cygnus.12" }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_accepts_principal_sender() {
+        let principal = alloc::format!("@{}", "A".repeat(43));
+        let result = check_auth_with_overlays_with_rules::<Cygnus, _>(
+            &create(&principal),
+            &RoomState::new(),
+            StateResVersion::V2_1,
+            None,
+            Overlays::CYGNUS_IDENTITY,
+        );
+        assert!(
+            result.is_ok(),
+            "Cygnus principals are not MXIDs but are valid senders: {result:?}"
+        );
+    }
+
+    #[test]
+    fn create_requires_declared_overlay_support() {
+        let principal = alloc::format!("@{}", "A".repeat(43));
+        let result = check_auth_with_overlays_with_rules::<Cygnus, _>(
+            &create(&principal),
+            &RoomState::new(),
+            StateResVersion::V2_1,
+            None,
+            Overlays::NONE,
+        );
+        assert!(
+            matches!(result, Err(AuthError::UnsupportedOverlays { .. })),
+            "ordinary auth must reject an undeclared Cygnus overlay: {result:?}"
+        );
+    }
+
+    #[test]
+    fn stable_auth_does_not_recognise_cygnus() {
+        let principal = alloc::format!("@{}", "A".repeat(43));
+        let result = crate::auth::check_auth(
+            &create(&principal),
+            &RoomState::new(),
+            StateResVersion::V2_1,
+            None,
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+}

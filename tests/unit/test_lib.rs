@@ -2487,7 +2487,7 @@ pub(crate) fn admin_create_12_1(origin_server_ts: u64) -> LeanEvent {
         state_key: Some(String::new()),
         sender: "@admin:x".into(),
         origin_server_ts,
-        content: rezzy::json!({ "room_version": "12.1", "creator": "@admin:x" }),
+        content: rezzy::json!({ "room_version": "12", "creator": "@admin:x" }),
         ..Default::default()
     }
 }
@@ -5935,10 +5935,16 @@ fn test_state_res_version_from_room_version() {
     );
     assert_eq!(
         StateResVersion::from_room_version("12.1"),
+        None,
+        "stable lookup must not recognise experimental ids"
+    );
+    assert_eq!(
+        rezzy::unstable::room_versions::lookup_any("12.1").map(|spec| spec.resolver),
         Some(rezzy::unstable::v2_1_1::VERSION)
     );
     assert_eq!(
-        StateResVersion::from_room_version("org.matrix.msc4242.12"),
+        rezzy::unstable::room_versions::lookup_any("org.matrix.msc4242.12")
+            .map(|spec| spec.resolver),
         Some(rezzy::unstable::msc4242::VERSION)
     );
     assert_eq!(
@@ -7789,26 +7795,33 @@ fn cygnus_validate_syntactic_accepts_principals_and_rejects_base_reference_hash(
         content: create["content"].clone(),
         ..Default::default()
     };
-    assert!(event.validate_syntactic("tk.nutra.cygnus.12").is_ok());
+    assert!(event
+        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
+        .is_ok());
 
     event.content = rezzy::json!({
         "room_version": "tk.nutra.cygnus.12", "additional_creators": ["@alice:example.com"]
     });
-    assert!(event.validate_syntactic("tk.nutra.cygnus.12").is_err());
+    assert!(event
+        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
+        .is_err());
     event.sender = "@alice:example.com".into();
-    assert!(event.validate_syntactic("tk.nutra.cygnus.12").is_err());
+    assert!(event
+        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
+        .is_err());
     assert!(reference_hash(&create, "tk.nutra.cygnus.12").is_err());
 }
 
-/// Syntactic validation under whichever rules the room version selects.
+/// Syntactic validation under whichever rules the room version selects
+/// (experimental ids are looked up through the explicit unstable registry).
 fn validate_any(
     ev: &LeanEvent,
     room_version: &str,
 ) -> Result<rezzy::basespec::warnings::Outcome<(), String>, &'static str> {
-    let Some(v) = rezzy::StateResVersion::from_room_version(room_version) else {
-        return validate_any(ev, room_version);
+    let Some(spec) = rezzy::unstable::room_versions::lookup_any(room_version) else {
+        return ev.validate_syntactic(room_version);
     };
-    rezzy::with_rules!(v, r => {
+    rezzy::with_rules!(spec.resolver, r => {
         fn run<R: rezzy::basespec::rules::Rules>(
             _: R,
             ev: &LeanEvent,

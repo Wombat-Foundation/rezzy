@@ -721,7 +721,15 @@ fn test_cygnus_create_sender_must_be_principal_identifier() {
         "@alice:example.com",
         json!({"room_version": "tk.nutra.cygnus.12"}),
     );
-    assert!(check_auth(&mxid_sender, &state, version, None).is_err());
+    assert!(
+        rezzy::auth::check_auth_with_rules::<rezzy::unstable::cygnus::Cygnus, _>(
+            &mxid_sender,
+            &state,
+            version,
+            None
+        )
+        .is_err()
+    );
 
     let principal_sender = make_create(
         "$create",
@@ -729,17 +737,25 @@ fn test_cygnus_create_sender_must_be_principal_identifier() {
         json!({"room_version": "tk.nutra.cygnus.12"}),
     );
     assert!(matches!(
-        check_auth(&principal_sender, &state, version, None),
+        rezzy::auth::check_auth_with_overlays_with_rules::<rezzy::unstable::cygnus::Cygnus, _>(
+            &principal_sender,
+            &state,
+            version,
+            None,
+            rezzy::basespec::room_versions::Overlays::NONE,
+        ),
         Err(rezzy::auth::AuthError::UnsupportedOverlays { .. })
     ));
-    assert!(rezzy::auth::check_auth_with_overlays(
-        &principal_sender,
-        &state,
-        version,
-        None,
-        rezzy::basespec::room_versions::Overlays::CYGNUS_IDENTITY,
-    )
-    .is_ok());
+    assert!(
+        rezzy::auth::check_auth_with_overlays_with_rules::<rezzy::unstable::cygnus::Cygnus, _>(
+            &principal_sender,
+            &state,
+            version,
+            None,
+            rezzy::basespec::room_versions::Overlays::CYGNUS_IDENTITY,
+        )
+        .is_ok()
+    );
 }
 
 #[test]

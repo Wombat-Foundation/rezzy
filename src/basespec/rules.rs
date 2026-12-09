@@ -41,6 +41,16 @@ pub trait Rules: Copy {
         version.is_stable()
     }
 
+    /// Resolves a wire room-version id to its registry row. Stock rules see
+    /// only the stable table; unstable rules override this to also see their
+    /// experimental rows, so stable code never reaches unstable rows.
+    #[must_use]
+    fn lookup(
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        crate::basespec::room_versions::lookup(room_version)
+    }
+
     /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
     /// resolution inputs. State-DAG rules override the complete operation by
     /// returning false.

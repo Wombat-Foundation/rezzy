@@ -69,6 +69,15 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     ),
 ];
 
+/// Looks up a wire room-version string in the stable table first, then the
+/// experimental rows. This is the explicit opt-in for callers (CLI, harnesses,
+/// Complement) that must recognise experimental ids; the stable
+/// [`crate::basespec::room_versions::lookup`] never returns them.
+#[must_use]
+pub fn lookup_any(room_version: &str) -> Option<&'static RoomVersionSpec> {
+    crate::basespec::room_versions::lookup(room_version).or_else(|| lookup(room_version))
+}
+
 /// Looks up an experimental wire room-version string.
 #[must_use]
 pub(crate) fn lookup(room_version: &str) -> Option<&'static RoomVersionSpec> {
@@ -90,5 +99,71 @@ mod tests {
     fn cygnus_requires_its_overlay() {
         let cygnus = lookup("tk.nutra.cygnus.12").expect("cygnus");
         assert!(cygnus.required_overlays.contains(Overlays::CYGNUS_IDENTITY));
+    }
+
+    #[test]
+    fn stable_lookup_never_returns_experimental_rows() {
+        for spec in EXPERIMENTAL {
+            assert!(
+                crate::basespec::room_versions::lookup(spec.id).is_none(),
+                "{}",
+                spec.id
+            );
+            assert_eq!(lookup_any(spec.id).map(|s| s.id), Some(spec.id));
+        }
+    }
+
+    #[test]
+    fn experimental_capability_rows_are_pinned() {
+        use crate::basespec::room_versions::{EventIds, RedactionProfile};
+        // (id, resolver, principal_identifiers, overlays)
+        let rows = [
+            (
+                "12.1",
+                crate::unstable::v2_1_1::VERSION,
+                false,
+                Overlays::NONE,
+            ),
+            (
+                "org.matrix.msc4242.12",
+                crate::unstable::msc4242::VERSION,
+                false,
+                Overlays::NONE,
+            ),
+            (
+                "tk.nutra.cygnus.12",
+                StateResVersion::V2_1,
+                true,
+                Overlays::CYGNUS_IDENTITY,
+            ),
+            (
+                "tk.nutra.cdo.12",
+                crate::unstable::v2_1_1::cdo::VERSION,
+                false,
+                Overlays::NONE,
+            ),
+        ];
+        for (id, resolver, principal, overlays) in rows {
+            let spec = lookup(id).unwrap_or_else(|| panic!("{id} must be recognised"));
+            assert_eq!(spec.stability, Stability::Experimental, "{id}");
+            assert_eq!(spec.resolver, resolver, "{id}");
+            assert!(spec.rules.strict_canonical_numbers, "{id}");
+            assert_eq!(spec.rules.redaction, RedactionProfile::V11, "{id}");
+            assert_eq!(spec.rules.event_ids, EventIds::ReferenceHash, "{id}");
+            assert!(spec.rules.create_rules_v12, "{id}");
+            assert_eq!(spec.rules.principal_identifiers, principal, "{id}");
+            assert_eq!(spec.required_overlays, overlays, "{id}");
+        }
+    }
+
+    #[test]
+    fn overlay_admission_requires_declared_support() {
+        use crate::basespec::room_versions::MissingOverlays;
+        let cygnus = lookup("tk.nutra.cygnus.12").expect("cygnus");
+        assert_eq!(
+            cygnus.require_overlays(Overlays::NONE),
+            Err(MissingOverlays(Overlays::CYGNUS_IDENTITY))
+        );
+        assert_eq!(cygnus.require_overlays(Overlays::CYGNUS_IDENTITY), Ok(()));
     }
 }

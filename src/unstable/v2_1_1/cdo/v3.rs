@@ -296,7 +296,7 @@ where
         V3Rank {
             authority: crate::auth::user::get_sender_power_level(
                 &event.sender,
-                branch_auth,
+                &crate::auth::WithRules::<crate::unstable::v2_1_1::cdo::V3, _>::new(branch_auth),
                 crate::unstable::v2_1_1::cdo::VERSION,
             ),
             safety: polarity as i8,
@@ -461,7 +461,7 @@ where
     // target above their own authority.
     let sender_power_level = crate::auth::user::get_sender_power_level(
         &grant.sender,
-        branch_auth,
+        &crate::auth::WithRules::<crate::unstable::v2_1_1::cdo::V3, _>::new(branch_auth),
         crate::unstable::v2_1_1::cdo::VERSION,
     );
     if sender_power_level < target_power_level {

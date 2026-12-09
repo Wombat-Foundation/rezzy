@@ -32,7 +32,7 @@ pub fn get_sender_power_level<Id, C: EventContent, E: EventLike<Id = Id, Content
     let declared_v12_plus = state
         .get_event(M_ROOM_CREATE, "")
         .and_then(|create| create.content().get_room_version())
-        .and_then(crate::basespec::room_versions::lookup)
+        .and_then(|id| state.room_version_spec(id))
         .is_some_and(|spec| spec.rules.creator_infinite_power);
     if declared_v12_plus {
         if let Some(create_event) = state.get_event(M_ROOM_CREATE, "") {

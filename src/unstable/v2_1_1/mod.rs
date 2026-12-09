@@ -30,6 +30,12 @@ pub const VERSION: StateResVersion = StateResVersion::V2_1.derive("V2_1_1");
 pub struct V2_1_1;
 
 impl Rules for V2_1_1 {
+    fn lookup(
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        crate::unstable::room_versions::lookup_any(room_version)
+    }
+
     fn admits(version: StateResVersion) -> bool {
         version.name() == VERSION.name()
     }

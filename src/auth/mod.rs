@@ -291,6 +291,50 @@ impl Ord for dyn StateKeyDyn + '_ {
 pub trait StateProvider<Id = String, C = crate::json::Value, E = LeanEvent<Id, C>> {
     /// Look up a state event by its type and state key.
     fn get_event(&self, event_type: &str, state_key: &str) -> Option<&E>;
+
+    /// Resolves a wire room-version id to its registry row. Stock providers
+    /// see only the stable table; [`WithRules`] substitutes the active rules'
+    /// view so rules-aware entry points can see their own experimental rows.
+    fn room_version_spec(
+        &self,
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        crate::basespec::room_versions::lookup(room_version)
+    }
+}
+
+/// Adapter that makes a [`StateProvider`] resolve room versions through the
+/// rules `R`. Constructed once at a rules-aware entry point; every helper
+/// below it then reads declared rules through the provider.
+pub struct WithRules<'a, R, S: ?Sized> {
+    inner: &'a S,
+    _rules: core::marker::PhantomData<R>,
+}
+
+impl<'a, R, S: ?Sized> WithRules<'a, R, S> {
+    /// Wraps `inner` so room-version lookups go through `R`.
+    #[must_use]
+    pub const fn new(inner: &'a S) -> Self {
+        Self {
+            inner,
+            _rules: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<R: Rules, Id, C, E, S: StateProvider<Id, C, E> + ?Sized> StateProvider<Id, C, E>
+    for WithRules<'_, R, S>
+{
+    fn get_event(&self, event_type: &str, state_key: &str) -> Option<&E> {
+        self.inner.get_event(event_type, state_key)
+    }
+
+    fn room_version_spec(
+        &self,
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        R::lookup(room_version)
+    }
 }
 
 /// The room state at a specific point in the DAG (keyed by (type, `state_key`) -> event).
@@ -322,7 +366,8 @@ where
     S: StateProvider<Id, C, E>,
 {
     let id = room_version_str_or_v1(state)?;
-    crate::basespec::room_versions::lookup(id)
+    state
+        .room_version_spec(id)
         .map(|spec| &spec.rules)
         .ok_or_else(|| {
             AuthError::InvalidSyntax(
@@ -356,7 +401,8 @@ where
         // A create event without `room_version` is the historical v1 default.
         return Ok(crate::basespec::room_versions::v1_default_rules());
     };
-    crate::basespec::room_versions::lookup(id)
+    state
+        .room_version_spec(id)
         .map(|spec| &spec.rules)
         .ok_or_else(|| {
             AuthError::InvalidSyntax(
@@ -394,7 +440,7 @@ where
         }
         return Ok(None);
     };
-    if StateResVersion::from_room_version(version).is_none() {
+    if state.room_version_spec(version).is_none() {
         return Err(AuthError::InvalidSyntax(
             "m.room.create content.room_version is not a recognised room version".into(),
         ));
@@ -737,6 +783,8 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             "resolver version is not admitted by the selected rules".into(),
         ));
     }
+    let rules_state = WithRules::<R, _>::new(state);
+    let state = &rules_state;
     // Rule 0: Basic syntactic validation
     if event.prev_events().len() > 20 {
         return Err(AuthError::InvalidSyntax(
@@ -767,7 +815,7 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             .and_then(|create| create.content().get_room_version())
     };
     if let Some(room_version) = declared_room_version {
-        if let Some(spec) = crate::basespec::room_versions::lookup(room_version) {
+        if let Some(spec) = state.room_version_spec(room_version) {
             if let Err(missing) = spec.require_overlays(supported_overlays) {
                 return Err(AuthError::UnsupportedOverlays {
                     room_version: room_version.into(),
@@ -813,7 +861,8 @@ pub fn check_auth_with_context_and_overlays_with_rules<
         let principal_ids = event
             .content()
             .get_room_version()
-            .is_some_and(crate::basespec::rezzy_types::uses_principal_identifiers);
+            .and_then(|id| state.room_version_spec(id))
+            .is_some_and(|spec| spec.rules.principal_identifiers);
         if principal_ids {
             // Cygnus and later principal-identifier rooms use opaque creators;
             // an MXID-shaped sender is not a valid principal identifier.
@@ -831,9 +880,7 @@ pub fn check_auth_with_context_and_overlays_with_rules<
             || event
                 .content()
                 .get_room_version()
-                .is_some_and(|room_version| {
-                    StateResVersion::from_room_version(room_version).is_none()
-                })
+                .is_some_and(|room_version| state.room_version_spec(room_version).is_none())
         {
             return Err(AuthError::InvalidSyntax(
                 "m.room.create content.room_version is not a recognised room version".into(),
@@ -981,7 +1028,8 @@ pub fn check_auth_with_context_and_overlays_with_rules<
         // authorising member), so read the actual version from the create
         // event rather than the collapsed `StateResVersion` enum.
         let room_version = room_version_str_or_v1(state)?;
-        for (req_type, req_key) in required_auth_types_for(event, event_type, version, room_version)
+        for (req_type, req_key) in
+            required_auth_types_for::<R, _, _, _>(event, event_type, version, room_version)
         {
             let Some(state_ev) = state.get_event(req_type, req_key) else {
                 continue;
@@ -2264,7 +2312,7 @@ where
 
 /// Rules for an event's room, using its own declared version for create and
 /// the accepted create event in state for all other events.
-fn rules_for_auth_chain_event<Id, C, K>(
+fn rules_for_auth_chain_event<R: Rules, Id, C, K>(
     event: &LeanEvent<Id, C, K>,
     state: &RoomState<Id, C, K>,
 ) -> Result<Option<&'static crate::basespec::room_versions::Rules>, AuthError<Id>>
@@ -2291,13 +2339,11 @@ where
         }
         return Ok(Some(crate::basespec::room_versions::v1_default_rules()));
     };
-    crate::basespec::room_versions::lookup(id)
-        .map(|spec| Some(&spec.rules))
-        .ok_or_else(|| {
-            AuthError::InvalidSyntax(
-                "m.room.create content.room_version is not a recognised room version".into(),
-            )
-        })
+    R::lookup(id).map(|spec| Some(&spec.rules)).ok_or_else(|| {
+        AuthError::InvalidSyntax(
+            "m.room.create content.room_version is not a recognised room version".into(),
+        )
+    })
 }
 
 /// Rule 2 (V12+, `spec/rooms/v12.txt:98`): an event's `room_id` must be the
@@ -2485,7 +2531,7 @@ where
     let mut rejected_ids = crate::HashSet::new();
 
     for event in sorted_events {
-        let rules = match rules_for_auth_chain_event(event, &state) {
+        let rules = match rules_for_auth_chain_event::<R, _, _, _>(event, &state) {
             Ok(rules) => rules,
             Err(error) => {
                 rejected.push((event.event_id.clone(), error));
@@ -2594,6 +2640,7 @@ pub fn warn_unexpected_auth_events<
 /// cannot drift from [`auth_types_for_event`].
 fn required_auth_types_for<
     'a,
+    R: Rules,
     Id: EventId,
     C: EventContent + 'a,
     E: EventLike<Id = Id, Content = C>,
@@ -2603,7 +2650,7 @@ fn required_auth_types_for<
     version: StateResVersion,
     room_version: &'a str,
 ) -> Vec<(&'a str, &'a str)> {
-    auth_types_for_event_core(
+    auth_types_for_event_core::<R>(
         event_type,
         event.sender(),
         event.state_key(),
@@ -2623,7 +2670,7 @@ fn required_auth_types_for<
 /// route through [`StateResVersion::is_v2_1_plus`] so there is one place the
 /// V2.1 create-omission rule is expressed.
 #[allow(clippy::too_many_arguments)]
-fn auth_types_for_event_core<'a>(
+fn auth_types_for_event_core<'a, R: Rules>(
     event_type: &str,
     sender: &'a str,
     state_key: Option<&'a str>,
@@ -2642,7 +2689,7 @@ fn auth_types_for_event_core<'a>(
     // v12+ omits m.room.create from auth events. Follow the declared version
     // only: an unregistered label is not a licence to fall back to the
     // caller's resolver choice.
-    let declared = crate::basespec::room_versions::lookup(room_version);
+    let declared = R::lookup(room_version);
     let create_citation_forbidden =
         declared.is_some_and(|spec| spec.rules.create_citation_forbidden);
     if !create_citation_forbidden {
@@ -2715,7 +2762,7 @@ pub fn auth_types_for_event_ref<'a>(
         .get(crate::basespec::event_types::FIELD_JOIN_AUTHORISED_VIA_USERS_SERVER)
         .and_then(|v| v.as_str());
 
-    auth_types_for_event_core(
+    auth_types_for_event_core::<Stable>(
         event_type,
         sender,
         state_key,
@@ -2760,7 +2807,7 @@ pub fn auth_types_for_event_like<'a, E: EventLike + ?Sized>(
     version: StateResVersion,
     room_version: &str,
 ) -> Vec<(&'static str, &'a str)> {
-    auth_types_for_event_core(
+    auth_types_for_event_core::<Stable>(
         event.event_type().as_ref(),
         event.sender(),
         event.state_key(),
@@ -3134,8 +3181,12 @@ mod tests {
             "@creator:x",
             json!({"room_version": "11"}),
         );
-        let required =
-            required_auth_types_for(&create_ev, M_ROOM_CREATE, StateResVersion::V2, "11");
+        let required = required_auth_types_for::<Stable, _, _, _>(
+            &create_ev,
+            M_ROOM_CREATE,
+            StateResVersion::V2,
+            "11",
+        );
         assert!(
             required.is_empty(),
             "m.room.create has no required auth types of its own: {required:?}"
@@ -3159,8 +3210,12 @@ mod tests {
                 "third_party_invite": { "signed": { "token": "abc123" } }
             }),
         );
-        let required =
-            required_auth_types_for(&invite_ev, M_ROOM_MEMBER, StateResVersion::V2_1, "11");
+        let required = required_auth_types_for::<Stable, _, _, _>(
+            &invite_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V2_1,
+            "11",
+        );
         assert!(
             required.contains(&(M_ROOM_THIRD_PARTY_INVITE, "abc123")),
             "expected an (m.room.third_party_invite, \"abc123\") entry: {required:?}"
@@ -3182,8 +3237,12 @@ mod tests {
                 "join_authorised_via_users_server": "@authoriser:x"
             }),
         );
-        let required =
-            required_auth_types_for(&join_ev, M_ROOM_MEMBER, StateResVersion::V2_1, "11");
+        let required = required_auth_types_for::<Stable, _, _, _>(
+            &join_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V2_1,
+            "11",
+        );
         assert!(
             required.contains(&(M_ROOM_MEMBER, "@authoriser:x")),
             "expected an (m.room.member, \"@authoriser:x\") entry: {required:?}"
@@ -3205,7 +3264,12 @@ mod tests {
                 "join_authorised_via_users_server": "@authoriser:x"
             }),
         );
-        let required = required_auth_types_for(&join_ev, M_ROOM_MEMBER, StateResVersion::V1, "1");
+        let required = required_auth_types_for::<Stable, _, _, _>(
+            &join_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V1,
+            "1",
+        );
         assert!(
             !required.contains(&(M_ROOM_MEMBER, "@authoriser:x")),
             "a pre-v8 join must not require the authorising member as an auth event: {required:?}"
@@ -3229,13 +3293,23 @@ mod tests {
             }),
         );
 
-        let pre_v8 = required_auth_types_for(&join_ev, M_ROOM_MEMBER, StateResVersion::V2, "6");
+        let pre_v8 = required_auth_types_for::<Stable, _, _, _>(
+            &join_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V2,
+            "6",
+        );
         assert!(
             !pre_v8.contains(&(M_ROOM_MEMBER, "@authoriser:x")),
             "a v6 join must not require the authorising member: {pre_v8:?}"
         );
 
-        let v8 = required_auth_types_for(&join_ev, M_ROOM_MEMBER, StateResVersion::V2, "8");
+        let v8 = required_auth_types_for::<Stable, _, _, _>(
+            &join_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V2,
+            "8",
+        );
         assert!(
             v8.contains(&(M_ROOM_MEMBER, "@authoriser:x")),
             "a v8+ join with the field must require the authorising member: {v8:?}"
@@ -3256,8 +3330,12 @@ mod tests {
                 "third_party_invite": { "signed": { "token": "abc123" } }
             }),
         );
-        let required =
-            required_auth_types_for(&join_ev, M_ROOM_MEMBER, StateResVersion::V2_1, "11");
+        let required = required_auth_types_for::<Stable, _, _, _>(
+            &join_ev,
+            M_ROOM_MEMBER,
+            StateResVersion::V2_1,
+            "11",
+        );
         assert!(
             !required.contains(&(M_ROOM_THIRD_PARTY_INVITE, "abc123")),
             "a non-invite membership's token must not require the third-party invite auth event: {required:?}"
@@ -3353,44 +3431,6 @@ mod tests {
         assert!(
             result.is_ok(),
             "historical uppercase localparts must be accepted on create: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_cygnus_create_accepts_principal_sender() {
-        let principal = format!("@{}", "A".repeat(43));
-        let create = make_test_event(
-            "$create",
-            M_ROOM_CREATE,
-            &principal,
-            json!({ "room_version": "tk.nutra.cygnus.12" }),
-        );
-        let result = check_auth_with_overlays(
-            &create,
-            &RoomState::new(),
-            StateResVersion::V2_1,
-            None,
-            crate::basespec::room_versions::Overlays::CYGNUS_IDENTITY,
-        );
-        assert!(
-            result.is_ok(),
-            "Cygnus principals are not MXIDs but are valid senders: {result:?}"
-        );
-    }
-
-    #[test]
-    fn test_cygnus_create_requires_declared_overlay_support() {
-        let principal = format!("@{}", "A".repeat(43));
-        let create = make_test_event(
-            "$create",
-            M_ROOM_CREATE,
-            &principal,
-            json!({ "room_version": "tk.nutra.cygnus.12" }),
-        );
-        let result = check_auth(&create, &RoomState::new(), StateResVersion::V2_1, None);
-        assert!(
-            matches!(result, Err(AuthError::UnsupportedOverlays { .. })),
-            "ordinary auth must reject an undeclared Cygnus overlay: {result:?}"
         );
     }
 
