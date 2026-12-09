@@ -29,6 +29,7 @@
 
 #[cfg(feature = "cli")]
 mod cli;
+pub mod cuckoo_verify;
 pub mod msc4511;
 pub mod room_versions;
 pub mod v2_1_1;
