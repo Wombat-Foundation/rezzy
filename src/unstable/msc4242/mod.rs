@@ -26,6 +26,27 @@ impl crate::basespec::rules::Rules for V2_2 {
         version.name() == VERSION.name()
     }
 
+    /// The State DAG wire format replaces `auth_events` with
+    /// `prev_state_events`; redaction must keep it so signed events survive
+    /// with their hashes/signatures intact.
+    fn redact_top_level(value: &crate::json::Value, room_version: &str) -> crate::json::Object {
+        let Some(spec) = Self::lookup(room_version) else {
+            return crate::json::Object::new();
+        };
+        let mut out = crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec);
+        if let Some(prev_state_events) = value.get("prev_state_events") {
+            out.insert(
+                alloc::string::String::from("prev_state_events"),
+                prev_state_events.clone(),
+            );
+        }
+        out
+    }
+
+    fn preserves_state_dag_edges(_room_version: &str) -> bool {
+        true
+    }
+
     fn includes_msc4297_conflicted_subgraph() -> bool {
         false
     }
@@ -134,17 +155,14 @@ where
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::resolve_v2_2;
+    use super::{resolve_v2_2, V2_2};
     use crate::basespec::rezzy_types::{
-        compute_content_hash_for_spec, redact_json_for_spec, redaction_rule_for_spec, RedactionRule,
+        compute_content_hash_with_rules, redact_json_with_rules,
+        redaction_preserved_keys_with_rules, RedactionRule,
     };
     use alloc::string::String;
 
     const V: &str = "org.matrix.msc4242.12";
-
-    fn spec() -> &'static crate::basespec::room_versions::RoomVersionSpec {
-        crate::unstable::room_versions::lookup_any(V).expect("msc4242 row")
-    }
 
     #[test]
     fn resolve_v2_2_create_has_empty_before_state() {
@@ -169,7 +187,10 @@ mod tests {
     #[test]
     fn redaction_uses_the_v11_table() {
         assert_eq!(
-            redaction_rule_for_spec(spec(), crate::basespec::event_types::M_ROOM_CREATE),
+            redaction_preserved_keys_with_rules::<V2_2>(
+                crate::basespec::event_types::M_ROOM_CREATE,
+                V,
+            ),
             RedactionRule::All
         );
     }
@@ -184,7 +205,7 @@ mod tests {
             "depth": 5,
             "foo": "dropped",
         });
-        let redacted = redact_json_for_spec(&ev, spec());
+        let redacted = redact_json_with_rules::<V2_2>(&ev, V);
         assert_eq!(
             redacted.get("prev_state_events"),
             Some(&crate::json::json!(["$B"]))
@@ -202,12 +223,12 @@ mod tests {
             "type": "m.room.message",
             "content": {"value": 1.5}
         });
-        assert!(compute_content_hash_for_spec(&fractional, spec()).is_err());
+        assert!(compute_content_hash_with_rules::<V2_2>(&fractional, V).is_err());
 
         let valid = crate::json::json!({
             "type": "m.room.message",
             "content": {"value": 42}
         });
-        assert!(compute_content_hash_for_spec(&valid, spec()).is_ok());
+        assert!(compute_content_hash_with_rules::<V2_2>(&valid, V).is_ok());
     }
 }

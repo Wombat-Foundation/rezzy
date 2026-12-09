@@ -1,9 +1,28 @@
 //! MSC3389 relation-preserving redaction (`org.matrix.msc3389.10`).
 //!
-//! The registry row installs [`msc3389_redaction_rule`] as its redaction hook,
-//! so the stable redaction table never names or branches on this format.
+//! [`Msc3389`] is the version-owned rules type: it overrides the whole
+//! redaction-table operation with [`msc3389_redaction_rule`], so the stock
+//! redaction code never names or branches on this format. The registry row
+//! only records the declarative v10 profile.
 
 use crate::basespec::rezzy_types::RedactionRule;
+
+/// The MSC3389 rules type. It sees this format's registry row and owns its
+/// relation-preserving redaction table.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Msc3389;
+
+impl crate::basespec::rules::Rules for Msc3389 {
+    fn lookup(
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        crate::unstable::room_versions::lookup_any(room_version)
+    }
+
+    fn redaction_rule(_room_version: &str, event_type: &str) -> RedactionRule {
+        msc3389_redaction_rule(event_type)
+    }
+}
 
 /// Redaction rules for `org.matrix.msc3389.10`: exactly room v10's per-type
 /// tables, each extended with `m.relates_to.rel_type` and
@@ -54,13 +73,32 @@ pub fn msc3389_redaction_rule(event_type: &str) -> RedactionRule {
     }
 }
 
+/// The MSC3389 wire room-version id.
+pub const VERSION: &str = "org.matrix.msc3389.10";
+
+/// Applies MSC3389 redaction to a raw PDU `Value`.
+#[must_use]
+pub fn redact_json(value: &crate::json::Value) -> crate::json::Value {
+    crate::basespec::rezzy_types::redact_json_with_rules::<Msc3389>(value, VERSION)
+}
+
+/// Splits content into the MSC3389-redacted and redactable halves.
+#[must_use]
+pub fn split_redaction_content(
+    content: &crate::json::Value,
+    event_type: &str,
+) -> (crate::json::Value, crate::json::Value) {
+    crate::basespec::rezzy_types::split_redaction_content_with_rules::<Msc3389>(
+        content, event_type, VERSION,
+    )
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::msc3389_redaction_rule;
+    use super::{msc3389_redaction_rule, redact_json, split_redaction_content};
     use crate::basespec::rezzy_types::{
-        redact_json_for_spec, redaction_rule_for_spec, split_redaction_content_for_spec,
-        RedactionRule, StateResVersion,
+        redaction_preserved_keys_with_rules, RedactionRule, StateResVersion,
     };
     use crate::json::json;
 
@@ -76,7 +114,7 @@ mod tests {
             "body": "hi",
             "m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": "x"}
         });
-        let (kept, rest) = split_redaction_content_for_spec(&content, "m.room.message", spec());
+        let (kept, rest) = split_redaction_content(&content, "m.room.message");
         assert_eq!(
             kept,
             json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$t"}})
@@ -86,8 +124,7 @@ mod tests {
 
     #[test]
     fn plain_event_without_relation_redacts_to_empty() {
-        let (kept, _) =
-            split_redaction_content_for_spec(&json!({"body": "hi"}), "m.room.message", spec());
+        let (kept, _) = split_redaction_content(&json!({"body": "hi"}), "m.room.message");
         assert_eq!(kept, json!({}));
     }
 
@@ -98,7 +135,7 @@ mod tests {
             "third_party_invite": {"signed": {"a": 1}},
             "m.relates_to": {"rel_type": "r", "event_id": "$e"}
         });
-        let (kept, _) = split_redaction_content_for_spec(&content, "m.room.member", spec());
+        let (kept, _) = split_redaction_content(&content, "m.room.member");
         assert_eq!(
             kept,
             json!({"membership": "join", "m.relates_to": {"rel_type": "r", "event_id": "$e"}})
@@ -107,7 +144,6 @@ mod tests {
 
     #[test]
     fn older_versions_do_not_preserve_relations() {
-        let content = json!({"m.relates_to": {"rel_type": "r", "event_id": "$e"}});
         for v in ["10", "11"] {
             assert_eq!(
                 crate::basespec::rezzy_types::redaction_preserved_keys("m.room.message", v),
@@ -115,7 +151,7 @@ mod tests {
             );
             assert_eq!(
                 crate::basespec::rezzy_types::redact_json(
-                    &json!({"type":"m.room.message","content":content.clone()}),
+                    &json!({"type":"m.room.message","content":{"m.relates_to":{"rel_type":"r","event_id":"$e"}}}),
                     v
                 )["content"],
                 json!({})
@@ -127,12 +163,14 @@ mod tests {
     fn uses_v2_state_res_and_v10_top_level() {
         assert_eq!(spec().resolver, StateResVersion::V2);
         let ev = json!({"type":"m.room.message","origin":"o","content":{}});
-        assert!(redact_json_for_spec(&ev, spec()).get("origin").is_some());
+        assert!(redact_json(&ev).get("origin").is_some());
     }
 
     #[test]
-    fn hook_is_installed_on_the_row() {
-        let rule = redaction_rule_for_spec(spec(), "m.room.message");
-        assert_eq!(rule, msc3389_redaction_rule("m.room.message"));
+    fn rules_own_the_redaction_table() {
+        assert_eq!(
+            redaction_preserved_keys_with_rules::<super::Msc3389>("m.room.message", V),
+            msc3389_redaction_rule("m.room.message")
+        );
     }
 }

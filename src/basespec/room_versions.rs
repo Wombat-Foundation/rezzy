@@ -169,7 +169,7 @@
 //! - Scope of the first cut: `versions/` and `capabilities.h` only, or
 //!   redaction and edges from the start.
 
-use super::rezzy_types::{RedactionRule, StateResVersion};
+use super::rezzy_types::StateResVersion;
 
 /// Stability tier of a room version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,19 +321,12 @@ pub struct RoomVersionSpec {
     pub rules: Rules,
     /// Overlays the caller must implement.
     pub required_overlays: Overlays,
-    /// Experimental content-redaction table. `None` uses `rules.redaction`;
-    /// only unstable registry rows install a hook here, so the stable table
-    /// never carries non-production redaction behavior.
-    pub redaction_rule: Option<fn(&str) -> RedactionRule>,
-    /// Preserve the State DAG's `prev_state_events` field at the top level of
-    /// a redacted event. Set only by experimental State DAG rows.
-    pub preserves_state_dag_edges: bool,
-    /// Reject the base reference hash because an overlay owns the hashing
-    /// rules. Set only by experimental overlay rows (Cygnus).
-    pub base_reference_hash_forbidden: bool,
     /// Extra event types an overlay adds to the auth-event whitelist. Empty
     /// for every stock row; unstable overlay rows fill it from their own
     /// module.
+    ///
+    /// This is declarative data (a whitelist), not a behavior switch: auth
+    /// unions it into the allowed set and never branches on a version id.
     pub extra_auth_event_types: &'static [&'static str],
 }
 
@@ -460,9 +453,6 @@ const fn spec(
         resolver,
         rules,
         required_overlays,
-        redaction_rule: None,
-        preserves_state_dag_edges: false,
-        base_reference_hash_forbidden: false,
         extra_auth_event_types: &[],
     }
 }

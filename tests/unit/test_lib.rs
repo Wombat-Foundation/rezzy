@@ -7809,6 +7809,12 @@ fn cygnus_validate_syntactic_accepts_principals_and_rejects_base_reference_hash(
     assert!(event
         .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
         .is_err());
+    // The overlay owns the hashing rules: the version-owned rules type refuses
+    // the base pipeline, and the stable string API never recognises the id.
+    assert!(rezzy::basespec::rezzy_types::reference_hash_with_rules::<
+        rezzy::unstable::cygnus::Cygnus,
+    >(&create, "tk.nutra.cygnus.12")
+    .is_err());
     assert!(reference_hash(&create, "tk.nutra.cygnus.12").is_err());
 }
 

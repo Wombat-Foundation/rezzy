@@ -59,6 +59,58 @@ pub trait Rules: Copy {
         crate::basespec::room_versions::Overlays::NONE
     }
 
+    /// The content-redaction table for `event_type` under `room_version`.
+    ///
+    /// The stock implementation derives the table from the row's declarative
+    /// redaction profile. A version whose redaction differs from its declared
+    /// profile overrides this whole operation, so no stock redaction code
+    /// branches on that version.
+    #[must_use]
+    fn redaction_rule(
+        room_version: &str,
+        event_type: &str,
+    ) -> crate::basespec::rezzy_types::RedactionRule {
+        Self::lookup(room_version).map_or(
+            crate::basespec::rezzy_types::RedactionRule::None,
+            |spec| {
+                crate::basespec::rezzy_types::redaction_rule_for_profile(
+                    spec.rules.redaction,
+                    event_type,
+                )
+            },
+        )
+    }
+
+    /// Rebuilds the preserved top-level fields of a redacted event.
+    ///
+    /// The stock implementation implements the spec's top-level whitelist. A
+    /// version that carries extra top-level fields on the wire overrides the
+    /// whole operation and adds them to the stock result.
+    #[must_use]
+    fn redact_top_level(value: &crate::json::Value, room_version: &str) -> crate::json::Object {
+        Self::lookup(room_version).map_or_else(crate::json::Object::new, |spec| {
+            crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec)
+        })
+    }
+
+    /// Whether a redacted event keeps the State DAG's `prev_state_events`.
+    ///
+    /// State-DAG rules override this; every other version inherits `false`.
+    #[must_use]
+    fn preserves_state_dag_edges(_room_version: &str) -> bool {
+        false
+    }
+
+    /// Whether the base reference-hash pipeline may be used.
+    ///
+    /// An overlay that owns the redaction whitelist for hashing overrides this
+    /// whole operation and returns `false`, so the stock hash never runs on
+    /// its events.
+    #[must_use]
+    fn base_reference_hash_allowed(_room_version: &str) -> bool {
+        true
+    }
+
     /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
     /// resolution inputs. State-DAG rules override the complete operation by
     /// returning false.

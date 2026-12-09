@@ -378,28 +378,31 @@ pub enum RedactionRule {
 /// Unknown/malformed versions fail closed.
 #[must_use]
 pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> RedactionRule {
-    // The registry is the single source of truth for which room versions are
-    // supported. Failing closed (preserving nothing) is safer than guessing a
-    // permissive rule set.
-    crate::basespec::room_versions::lookup(room_version).map_or(RedactionRule::None, |spec| {
-        redaction_rule_for_spec(spec, event_type)
-    })
+    redaction_preserved_keys_with_rules::<crate::basespec::rules::Stable>(event_type, room_version)
 }
 
-/// Returns the redaction rule for `event_type` under `spec`.
+/// [`redaction_preserved_keys`] under explicitly selected compile-time rules.
 ///
-/// Experimental rows may install their own redaction table via
-/// [`RoomVersionSpec::redaction_rule`]; stock rows fall back to the
-/// declared-version redaction profile.
+/// A version whose redaction differs from its declarative profile supplies a
+/// [`Rules::redaction_rule`](crate::basespec::rules::Rules::redaction_rule)
+/// override; this generic wrapper is how callers reach it without naming an
+/// experimental id in stable code.
 #[must_use]
-pub fn redaction_rule_for_spec(
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+pub fn redaction_preserved_keys_with_rules<R: crate::basespec::rules::Rules>(
+    event_type: &str,
+    room_version: &str,
+) -> RedactionRule {
+    R::redaction_rule(room_version, event_type)
+}
+
+/// Derives the redaction rule for `event_type` from a declarative redaction
+/// profile. This is the stock table; version-specific overrides live on their
+/// [`Rules`](crate::basespec::rules::Rules) types.
+#[must_use]
+pub(crate) fn redaction_rule_for_profile(
+    profile: crate::basespec::room_versions::RedactionProfile,
     event_type: &str,
 ) -> RedactionRule {
-    if let Some(hook) = spec.redaction_rule {
-        return hook(event_type);
-    }
-    let profile = spec.rules.redaction;
     match event_type {
         crate::basespec::event_types::M_ROOM_CREATE => {
             if profile.is_v11_plus() {
@@ -488,17 +491,21 @@ pub fn split_redaction_content(
     event_type: &str,
     room_version: &str,
 ) -> (Value, Value) {
-    split_redaction_content_with_rule(content, redaction_preserved_keys(event_type, room_version))
+    split_redaction_content_with_rules::<crate::basespec::rules::Stable>(
+        content,
+        event_type,
+        room_version,
+    )
 }
 
-/// [`split_redaction_content`] for an already-resolved registry row.
+/// [`split_redaction_content`] under explicitly selected compile-time rules.
 #[must_use]
-pub fn split_redaction_content_for_spec(
+pub fn split_redaction_content_with_rules<R: crate::basespec::rules::Rules>(
     content: &Value,
     event_type: &str,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+    room_version: &str,
 ) -> (Value, Value) {
-    split_redaction_content_with_rule(content, redaction_rule_for_spec(spec, event_type))
+    split_redaction_content_with_rule(content, R::redaction_rule(room_version, event_type))
 }
 
 fn split_redaction_content_with_rule(content: &Value, rule: RedactionRule) -> (Value, Value) {
@@ -584,23 +591,29 @@ fn redact_content(content: &Value, rule: RedactionRule) -> Value {
 /// them. v12+ (MSC4291) drops `room_id` on `m.room.create` (the room ID is
 /// derived from the event ID, so the create carries none).
 ///
-/// `org.matrix.msc3389.10`'s relation-preserving redaction is a content-level
-/// rule, modeled in [`redaction_preserved_keys`]; it needs no top-level change
-/// beyond v10's. `org.matrix.msc4242.12`'s swap of
-/// `auth_events` for `prev_state_events` is modeled in `redact_top_level`:
-/// the swapped-in field is preserved alongside `auth_events`.
+/// This is the stock algorithm only. A version that carries extra wire-level
+/// fields overrides
+/// [`Rules::redact_top_level`](crate::basespec::rules::Rules::redact_top_level)
+/// (for example MSC4242 keeping `prev_state_events`); a version with a
+/// different content table overrides
+/// [`Rules::redaction_rule`](crate::basespec::rules::Rules::redaction_rule)
+/// (for example MSC3389). Neither decision is stored on the registry row.
 #[cfg(test)]
 #[must_use]
 fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
-    crate::basespec::room_versions::lookup(room_version)
-        .map_or_else(crate::json::Object::new, |spec| {
-            redact_top_level_for_spec(value, spec)
-        })
+    <crate::basespec::rules::Stable as crate::basespec::rules::Rules>::redact_top_level(
+        value,
+        room_version,
+    )
 }
 
-/// [`redact_top_level`] for an already-resolved registry row.
+/// Stock top-level redaction for an already-resolved registry row.
+///
+/// A version that carries extra wire-level fields overrides
+/// [`Rules::redact_top_level`](crate::basespec::rules::Rules::redact_top_level)
+/// and builds on this result; the stock implementation has no version flags.
 #[must_use]
-fn redact_top_level_for_spec(
+pub(crate) fn redact_top_level_for_spec(
     value: &Value,
     spec: &crate::basespec::room_versions::RoomVersionSpec,
 ) -> crate::json::Object {
@@ -637,13 +650,6 @@ fn redact_top_level_for_spec(
     take(FIELD_PREV_EVENTS, &mut out);
     take(FIELD_AUTH_EVENTS, &mut out);
     take(FIELD_ORIGIN_SERVER_TS, &mut out);
-    // The State DAG wire format swaps `auth_events` for `prev_state_events`.
-    // Preserve the swapped-in field so events signed under it survive
-    // redaction with their hashes/signatures intact. `take` is a no-op when
-    // the field is absent, so ordinary rows are unaffected.
-    if spec.preserves_state_dag_edges {
-        take("prev_state_events", &mut out);
-    }
     if !spec_is_v11_or_later(spec) {
         take("origin", &mut out);
         take("membership", &mut out);
@@ -678,24 +684,25 @@ fn hash_base64_engine_for_spec(
 /// the lean-model [`LeanEvent::redacted`] both build on.
 #[must_use]
 pub fn redact_json(value: &Value, room_version: &str) -> Value {
-    crate::basespec::room_versions::lookup(room_version).map_or_else(
-        || Value::Object(crate::json::Object::new()),
-        |spec| redact_json_for_spec(value, spec),
-    )
+    redact_json_with_rules::<crate::basespec::rules::Stable>(value, room_version)
 }
 
-/// [`redact_json`] for an already-resolved registry row.
+/// [`redact_json`] under explicitly selected compile-time rules.
+///
+/// The version's [`Rules`](crate::basespec::rules::Rules) type owns the
+/// top-level field set and the content-redaction table; this function has no
+/// version hook or flag of its own.
 #[must_use]
-pub fn redact_json_for_spec(
+pub fn redact_json_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+    room_version: &str,
 ) -> Value {
     let event_type = value
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let rule = redaction_rule_for_spec(spec, event_type);
-    let mut out = redact_top_level_for_spec(value, spec);
+    let rule = R::redaction_rule(room_version, event_type);
+    let mut out = R::redact_top_level(value, room_version);
     let content = out
         .get(crate::basespec::event_types::FIELD_CONTENT)
         .map_or_else(
@@ -732,24 +739,39 @@ pub fn reference_hash(
     value: &Value,
     room_version: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
-    let Some(spec) = crate::basespec::room_versions::lookup(room_version) else {
+    reference_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// [`reference_hash`] under explicitly selected compile-time rules.
+///
+/// The version's [`Rules`](crate::basespec::rules::Rules) type decides whether
+/// the base pipeline applies at all; stock code has no overlay flag.
+///
+/// # Errors
+/// Returns `Err` when the rules do not recognise the version, when the version
+/// has opaque event IDs, when an overlay owns the hashing rules, or when
+/// canonical JSON serialization fails.
+pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> Result<alloc::string::String, alloc::string::String> {
+    let Some(spec) = R::lookup(room_version) else {
         return Err(alloc::format!(
             "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
         ));
     };
-    reference_hash_for_spec(value, spec)
-}
+    if spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque {
+        return Err(alloc::format!(
+            "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
+        ));
+    }
+    if !R::base_reference_hash_allowed(room_version) {
+        return Err(alloc::format!(
+            "no base reference hash for room version {room_version}: the room's overlay owns the hashing rules"
+        ));
+    }
 
-/// [`reference_hash`] for an already-resolved registry row.
-///
-/// # Errors
-/// Returns `Err` when the row forbids the base reference hash (opaque IDs or
-/// an overlay-owned hash) or when canonical JSON serialization fails.
-pub fn reference_hash_for_spec(
-    value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
-) -> Result<alloc::string::String, alloc::string::String> {
-    let digest = reference_hash_digest(value, spec)?;
+    let digest = reference_hash_digest_with_rules::<R>(value, room_version)?;
     let mut encoded = [0_u8; 43];
     let length = hash_base64_engine_for_spec(spec)
         .encode_slice(digest, &mut encoded)
@@ -773,32 +795,16 @@ pub fn has_opaque_event_ids(room_version: &str) -> bool {
     })
 }
 
-/// Computes the reference-hash digest after validating the room version.
-/// Returns an error for opaque-ID or unsupported versions and canonical JSON
-/// serialization failures.
-fn reference_hash_digest(
+/// Computes the reference-hash digest after the caller has validated the
+/// version and its overlay ownership.
+fn reference_hash_digest_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+    room_version: &str,
 ) -> Result<[u8; 32], alloc::string::String> {
-    let room_version = spec.id;
-    if spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque {
-        return Err(alloc::format!(
-            "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
-        ));
-    }
-
-    // An overlay may own the redaction whitelist for reference hashes; the
-    // base v11 table would omit its extra fields.
-    if spec.base_reference_hash_forbidden {
-        return Err(alloc::format!(
-            "no base reference hash for room version {room_version}: the room's overlay owns the hashing rules"
-        ));
-    }
-
     let mut hasher = Sha256::new();
     {
         let mut w = ShaWriter(&mut hasher);
-        write_redacted_canonical_for_spec(&mut w, value, spec)
+        write_redacted_canonical_with_rules::<R, _>(&mut w, value, room_version)
             .map_err(|e| alloc::format!("failed to write canonical JSON: {e}"))?;
     }
     Ok(hasher.finalize().into())
@@ -817,23 +823,24 @@ pub fn compute_content_hash(
     value: &Value,
     room_version: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
-    let Some(spec) = crate::basespec::room_versions::lookup(room_version) else {
+    compute_content_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// [`compute_content_hash`] under explicitly selected compile-time rules.
+///
+/// # Errors
+/// Returns `Err` when the rules do not recognise the version, or when the
+/// canonical JSON writer fails (e.g. strict-number validation rejects a
+/// fractional value in a v6+ room).
+pub fn compute_content_hash_with_rules<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> Result<alloc::string::String, alloc::string::String> {
+    let Some(spec) = R::lookup(room_version) else {
         return Err(alloc::format!(
             "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
         ));
     };
-    compute_content_hash_for_spec(value, spec)
-}
-
-/// [`compute_content_hash`] for an already-resolved registry row.
-///
-/// # Errors
-/// Returns `Err` when the canonical JSON writer fails (e.g. strict-number
-/// validation rejects a fractional value in a v6+ room).
-pub fn compute_content_hash_for_spec(
-    value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
-) -> Result<alloc::string::String, alloc::string::String> {
     let strict_numbers = spec_is_v6_or_later(spec);
     let mut hasher = Sha256::new();
     {
@@ -856,22 +863,18 @@ pub fn compute_content_hash_for_spec(
 /// Returns `Err` when `hashes.sha256` is missing/not a string, or when the
 /// recomputed content hash does not match.
 pub fn verify_content_hash(value: &Value, room_version: &str) -> Result<(), alloc::string::String> {
-    let Some(spec) = crate::basespec::room_versions::lookup(room_version) else {
-        return Err(alloc::format!(
-            "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
-        ));
-    };
-    verify_content_hash_for_spec(value, spec)
+    verify_content_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
 }
 
-/// [`verify_content_hash`] for an already-resolved registry row.
+/// [`verify_content_hash`] under explicitly selected compile-time rules.
 ///
 /// # Errors
-/// Returns `Err` when `hashes.sha256` is missing/not a string, or when the
-/// recomputed content hash does not match.
-pub fn verify_content_hash_for_spec(
+/// Returns `Err` when the rules do not recognise the version, when
+/// `hashes.sha256` is missing/not a string, or when the recomputed content
+/// hash does not match.
+pub fn verify_content_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+    room_version: &str,
 ) -> Result<(), alloc::string::String> {
     let Some(expected) = value
         .get(crate::basespec::event_types::FIELD_HASHES)
@@ -882,7 +885,7 @@ pub fn verify_content_hash_for_spec(
             "hashes.sha256 is missing or not a string",
         ));
     };
-    let computed = compute_content_hash_for_spec(value, spec)?;
+    let computed = compute_content_hash_with_rules::<R>(value, room_version)?;
     if computed != expected {
         return Err(alloc::format!(
             "content hash mismatch: hashes.sha256={expected}, computed={computed}"
@@ -1130,43 +1133,49 @@ fn write_redacted_canonical<W: core::fmt::Write>(
     value: &Value,
     room_version: &str,
 ) -> Result<(), CanonicalizationError> {
-    if let Some(spec) = crate::basespec::room_versions::lookup(room_version) {
-        write_redacted_canonical_for_spec(out, value, spec)
-    } else {
-        let event_type = value
-            .get(crate::basespec::event_types::FIELD_TYPE)
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        write_redacted_canonical_impl(
-            out,
-            value,
-            redaction_preserved_keys(event_type, room_version),
-            false,
-            false,
-            false,
-            false,
-        )
-    }
+    write_redacted_canonical_with_rules::<crate::basespec::rules::Stable, W>(
+        out,
+        value,
+        room_version,
+    )
 }
 
-fn write_redacted_canonical_for_spec<W: core::fmt::Write>(
+/// [`write_redacted_canonical`] under explicitly selected compile-time rules.
+///
+/// The redaction table, top-level layout, and any extra preserved field all
+/// come from the version's [`Rules`](crate::basespec::rules::Rules) type; this
+/// writer holds no version flags of its own.
+fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core::fmt::Write>(
     out: &mut W,
     value: &Value,
-    spec: &crate::basespec::room_versions::RoomVersionSpec,
+    room_version: &str,
 ) -> Result<(), CanonicalizationError> {
     let event_type = value
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    write_redacted_canonical_impl(
-        out,
-        value,
-        redaction_rule_for_spec(spec, event_type),
-        spec_is_v12_or_later(spec),
-        spec.preserves_state_dag_edges,
-        spec_is_v11_or_later(spec),
-        spec_is_v6_or_later(spec),
-    )
+    let rule = R::redaction_rule(room_version, event_type);
+    let preserves_state_dag_edges = R::preserves_state_dag_edges(room_version);
+    match R::lookup(room_version) {
+        Some(spec) => write_redacted_canonical_impl(
+            out,
+            value,
+            rule,
+            spec_is_v12_or_later(spec),
+            preserves_state_dag_edges,
+            spec_is_v11_or_later(spec),
+            spec_is_v6_or_later(spec),
+        ),
+        None => write_redacted_canonical_impl(
+            out,
+            value,
+            rule,
+            false,
+            preserves_state_dag_edges,
+            false,
+            false,
+        ),
+    }
 }
 
 #[allow(clippy::fn_params_excessive_bools)]
@@ -1404,7 +1413,7 @@ pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
             .get(crate::basespec::event_types::FIELD_HASHES)
             .is_some()
         {
-            verify_content_hash_for_spec(pdu, spec)?;
+            verify_content_hash_with_rules::<R>(pdu, room_version)?;
         }
         event.room_id.clone_from(&shared_room_id);
         // TODO: `?` is reachable above for malformed PDU; callers currently
@@ -3483,8 +3492,7 @@ impl LeanEvent<String, Value, String> {
             M_ROOM_REDACTION,
         };
 
-        let spec = room_version.and_then(R::lookup);
-        let preserves_state_dag_edges = spec.is_some_and(|spec| spec.preserves_state_dag_edges);
+        let preserves_state_dag_edges = room_version.is_some_and(R::preserves_state_dag_edges);
         if preserves_state_dag_edges && value.get(FIELD_AUTH_EVENTS).is_some() {
             return Err(String::from(
                 "auth_events is not permitted in MSC4242 events; use prev_state_events",
@@ -3494,12 +3502,7 @@ impl LeanEvent<String, Value, String> {
         let event_id = if let Some(id) = value.get(FIELD_EVENT_ID).and_then(|v| v.as_str()) {
             String::from(id)
         } else if let Some(ver) = room_version {
-            let Some(spec) = spec else {
-                return Err(alloc::format!(
-                    "no reference hash for unsupported room version {ver}"
-                ));
-            };
-            let mut hash = reference_hash_for_spec(value, spec)?;
+            let mut hash = reference_hash_with_rules::<R>(value, ver)?;
             hash.insert(0, '$');
             hash
         } else {

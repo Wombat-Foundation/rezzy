@@ -5,22 +5,24 @@
 //! never returns them; callers that must recognise experimental ids opt in
 //! explicitly through [`lookup_any`].
 //!
+//! Behavior that differs from a row's declarative profile (MSC3389 redaction,
+//! MSC4242 State-DAG edges, the Cygnus hash owner) is not stored here. It is
+//! overridden as a whole function by each version's zero-sized
+//! [`crate::basespec::rules::Rules`] type, so stock redaction/hash code never
+//! branches on an experimental row.
+//!
 //! `tk.nutra.msc4511.12` is intentionally absent: it is an opt-in checkpoint
 //! overlay on v12 and must not be recognised until the overlay admission path
 //! and its redaction behavior ship together.
 
-use crate::basespec::rezzy_types::{RedactionRule, StateResVersion};
+use crate::basespec::rezzy_types::StateResVersion;
 use crate::basespec::room_versions::{rules_v10, rules_v12, Overlays, RoomVersionSpec, Stability};
 
-#[allow(clippy::too_many_arguments)]
 const fn experimental(
     id: &'static str,
     resolver: StateResVersion,
     rules: crate::basespec::room_versions::Rules,
     required_overlays: Overlays,
-    redaction_rule: Option<fn(&str) -> RedactionRule>,
-    preserves_state_dag_edges: bool,
-    base_reference_hash_forbidden: bool,
     extra_auth_event_types: &'static [&'static str],
 ) -> RoomVersionSpec {
     RoomVersionSpec {
@@ -29,9 +31,6 @@ const fn experimental(
         resolver,
         rules,
         required_overlays,
-        redaction_rule,
-        preserves_state_dag_edges,
-        base_reference_hash_forbidden,
         extra_auth_event_types,
     }
 }
@@ -43,9 +42,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::VERSION,
         rules_v12(),
         Overlays::NONE,
-        None,
-        false,
-        false,
         &[],
     ),
     // MSC4242 State DAGs.
@@ -54,23 +50,20 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
-        None,
-        true,
-        false,
         &[],
     ),
-    // MSC3389 relation-preserving redaction (v10 base).
+    // MSC3389 relation-preserving redaction (v10 base). Its redaction table is
+    // a whole-function override on `unstable::msc3389::Msc3389`.
     experimental(
         "org.matrix.msc3389.10",
         StateResVersion::V2,
         rules_v10(),
         Overlays::NONE,
-        Some(crate::unstable::msc3389::msc3389_redaction_rule),
-        false,
-        false,
         &[],
     ),
     // MSC00FC Cygnus: v12 rules plus the caller-supplied identity overlay.
+    // Its hash-ownership refusal is a whole-function override on
+    // `unstable::cygnus::Cygnus`.
     experimental(
         "tk.nutra.cygnus.12",
         StateResVersion::V2_1,
@@ -79,9 +72,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
             ..rules_v12()
         },
         Overlays::CYGNUS_IDENTITY,
-        None,
-        false,
-        true,
         crate::unstable::cygnus::EXTRA_AUTH_EVENT_TYPES,
     ),
     // Rezzy V3 certified causal governance.
@@ -90,9 +80,6 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
         crate::unstable::v2_1_1::cdo::VERSION,
         rules_v12(),
         Overlays::NONE,
-        None,
-        false,
-        false,
         &[],
     ),
 ];
@@ -182,6 +169,23 @@ mod tests {
             assert_eq!(spec.rules.principal_identifiers, principal, "{id}");
             assert_eq!(spec.required_overlays, overlays, "{id}");
         }
+    }
+
+    #[test]
+    fn msc3389_keeps_the_v10_declared_profile() {
+        use crate::basespec::room_versions::RedactionProfile;
+        let spec = lookup("org.matrix.msc3389.10").expect("msc3389");
+        assert_eq!(spec.rules.redaction, RedactionProfile::V9);
+        // Its relation-preserving table is a rules override, not row data.
+        assert_eq!(
+            <crate::unstable::msc3389::Msc3389 as crate::basespec::rules::Rules>::redaction_rule(
+                "org.matrix.msc3389.10",
+                crate::basespec::event_types::M_ROOM_MESSAGE,
+            ),
+            crate::unstable::msc3389::msc3389_redaction_rule(
+                crate::basespec::event_types::M_ROOM_MESSAGE
+            ),
+        );
     }
 
     #[test]

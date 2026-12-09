@@ -2,8 +2,9 @@
 //! principal-identity overlay.
 //!
 //! Cygnus resolves with the stock V2.1 algorithm; only room-version recognition
-//! (the experimental registry row and its required overlay) differs, so this
-//! rules type overrides nothing but [`Rules::lookup`](crate::basespec::rules::Rules::lookup).
+//! (the experimental registry row, its required overlay, and the overlay-owned
+//! reference hash) differs, so this rules type overrides those whole
+//! operations.
 
 use crate::basespec::rezzy_types::StateResVersion;
 use crate::basespec::rules::Rules;
@@ -33,6 +34,12 @@ impl Rules for Cygnus {
 
     fn implemented_overlays() -> crate::basespec::room_versions::Overlays {
         crate::basespec::room_versions::Overlays::CYGNUS_IDENTITY
+    }
+
+    /// Cygnus's overlay owns the redaction whitelist for hashing, so the stock
+    /// reference-hash pipeline must not run on its events.
+    fn base_reference_hash_allowed(_room_version: &str) -> bool {
+        false
     }
 }
 
