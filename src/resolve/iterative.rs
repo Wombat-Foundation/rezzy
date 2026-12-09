@@ -1790,6 +1790,142 @@ mod tests {
         );
     }
 
+    /// The delta path must record a screened event's rejected delta at its
+    /// mainline position, not append it after the survivors, and the
+    /// screen-once main path must agree with it. Both non-power events share a
+    /// state key, so the screened event's `replaced` value reveals whether it
+    /// was recorded before or after the surviving event.
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn screened_delta_keeps_mainline_position_and_matches_main_path() {
+        let (unconflicted, ac) = screening_room_fixture();
+        // An admin (power 100) can set the topic; bob cannot, and is screened
+        // anyway. Sharing `(m.room.topic, "")` makes `replaced` reveal order.
+        let topic = |id: &str, sender: &str, join: &str, ts: u64| LeanEvent {
+            event_id: id.into(),
+            event_type: "m.room.topic".into(),
+            state_key: Some(String::new()),
+            sender: sender.into(),
+            origin_server_ts: ts,
+            content: crate::json!({ "topic": id }),
+            auth_events: alloc::vec!["$create".to_string(), join.to_string(), "$pl".to_string()],
+            ..Default::default()
+        };
+        let conflicted = |bob_ts: u64, admin_ts: u64| {
+            let mut events = HashMap::new();
+            events.insert("$ban_bob".to_string(), ac["$ban_bob"].clone());
+            events.insert(
+                "$bob_topic".to_string(),
+                topic("$bob_topic", "@bob:example.com", "$bob_join", bob_ts),
+            );
+            events.insert(
+                "$admin_topic".to_string(),
+                topic(
+                    "$admin_topic",
+                    "@admin:example.com",
+                    "$admin_join",
+                    admin_ts,
+                ),
+            );
+            events
+        };
+
+        // Bob sorts first (earlier timestamp): his screened delta records the
+        // key before the admin's accepted event lands.
+        let first = conflicted(10, 20);
+        let deltas = deltas_for(
+            crate::unstable::v2_1_1::V2_1_1,
+            &unconflicted,
+            &first,
+            &ac,
+            crate::unstable::v2_1_1::VERSION,
+        );
+        let bob = deltas
+            .iter()
+            .find(|d| d.event_id == "$bob_topic")
+            .expect("screened event must surface a delta");
+        let admin = deltas
+            .iter()
+            .find(|d| d.event_id == "$admin_topic")
+            .expect("surviving event must surface a delta");
+        assert!(!bob.accepted);
+        assert!(admin.accepted);
+        assert!(
+            bob.replaced.is_none(),
+            "bob sorts before the admin, so nothing had replaced the key yet"
+        );
+        let bob_pos = deltas
+            .iter()
+            .position(|d| d.event_id == "$bob_topic")
+            .unwrap();
+        let admin_pos = deltas
+            .iter()
+            .position(|d| d.event_id == "$admin_topic")
+            .unwrap();
+        assert!(
+            bob_pos < admin_pos,
+            "screened delta must keep mainline order"
+        );
+
+        // Flipped timestamps: the admin first, so bob's rejected delta records
+        // the admin's event as the value it would have replaced.
+        let second = conflicted(20, 10);
+        let deltas = deltas_for(
+            crate::unstable::v2_1_1::V2_1_1,
+            &unconflicted,
+            &second,
+            &ac,
+            crate::unstable::v2_1_1::VERSION,
+        );
+        let bob = deltas
+            .iter()
+            .find(|d| d.event_id == "$bob_topic")
+            .expect("screened event must surface a delta");
+        assert_eq!(bob.replaced.as_deref(), Some("$admin_topic"));
+        let bob_pos = deltas
+            .iter()
+            .position(|d| d.event_id == "$bob_topic")
+            .unwrap();
+        let admin_pos = deltas
+            .iter()
+            .position(|d| d.event_id == "$admin_topic")
+            .unwrap();
+        assert!(
+            admin_pos < bob_pos,
+            "screened delta must keep mainline order"
+        );
+
+        // The screen-once main path and the delta path must agree.
+        for conflicted in [&first, &second] {
+            let mut pl_cache = HashMap::new();
+            let main = resolve_iterative_sort_rules(
+                crate::unstable::v2_1_1::V2_1_1,
+                IterativeInputs::new(
+                    &unconflicted,
+                    conflicted,
+                    &ac,
+                    crate::unstable::v2_1_1::VERSION,
+                    &mut pl_cache,
+                    &String::new(),
+                ),
+            );
+            let mut pl_cache = HashMap::new();
+            let (delta_state, _) = resolve_iterative_sort_with_cache_and_deltas_rules(
+                crate::unstable::v2_1_1::V2_1_1,
+                IterativeInputs::new(
+                    &unconflicted,
+                    conflicted,
+                    &ac,
+                    crate::unstable::v2_1_1::VERSION,
+                    &mut pl_cache,
+                    &String::new(),
+                ),
+                ResolveOptions::new(None, None),
+            );
+            assert_eq!(main, delta_state, "main and delta paths must agree");
+        }
+    }
+
     /// Covers the `let Some(sk) = &ev.state_key else { continue }` guard in the
     /// delta path: a non-power event with no `state_key` is skipped (no delta,
     /// no insert) rather than panicking or polluting the resolved state.
