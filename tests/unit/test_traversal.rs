@@ -26,7 +26,7 @@ fn resolve(
         version,
         &mut HashMap::new(),
         &String::new(),
-    ))).expect("supported resolver version")
+    )))
 }
 
 fn create_for(sender: &str) -> LeanEvent {
@@ -1402,7 +1402,7 @@ fn test_missing_auth_diff_mainline_distortion() {
             &String::new(),
         ),
         rezzy::ResolveOptions::new(None, None),
-    )).expect("supported resolver version");
+    ));
 
     // Test the "correct auth diff" scenario (FIXED)
     let mut conflicted_fixed = HashMap::new();
@@ -1422,7 +1422,7 @@ fn test_missing_auth_diff_mainline_distortion() {
             &String::new(),
         ),
         rezzy::ResolveOptions::new(None, None),
-    )).expect("supported resolver version");
+    ));
 
     // Both scenarios resolve to the same winner because the mainline ordering is
     // dominated by PL0 (the unconflicted power-levels event).
@@ -1745,7 +1745,7 @@ fn test_process_pulled_event_with_rejected_missing_state() {
         state_map_with_member("$kick"),
     ];
 
-    let result = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,&state_maps, &auth_context, rezzy::unstable::v2_1_1::VERSION)).expect("supported resolver version");
+    let result = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,&state_maps, &auth_context, rezzy::unstable::v2_1_1::VERSION));
 
     let member_key = (
         rezzy::basespec::event_types::EventType::from("m.room.member"),
@@ -1925,8 +1925,7 @@ fn auth_diff_context_event_scenario(version: StateResVersion) -> Option<String> 
         }
         Ok(())
     })
-    .is_ok())
-    .expect("supported resolver version");
+    .is_ok());
     assert!(completed, "StreamingInputs traversal detected a cycle");
 
     let final_state = final_state.expect("$merge must resolve to a New state update");

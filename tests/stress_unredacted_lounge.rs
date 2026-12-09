@@ -87,7 +87,7 @@ fn resolve_v2_1_from_subgraph(
         StateResVersion::V2_1,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    ))).expect("supported resolver version")
+    )))
 }
 
 /// Find all m.room.member events for a given `state_key`, return them sorted by
@@ -383,7 +383,7 @@ fn test_checkpoint_partial_join_resolution() {
         StateResVersion::V2_1,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    ))).expect("supported resolver version");
+    )));
     println!(
         "Checkpoint resolution: {} entries",
         checkpoint_resolved.len()

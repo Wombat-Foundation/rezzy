@@ -20,7 +20,6 @@ fn resolve_v(
             &String::new(),
         ),
     ))
-    .expect("supported resolver version")
 }
 
 /// Like [`resolve_v`], but threads a caller-owned local-auth `cache`.
@@ -43,7 +42,6 @@ fn resolve_v_with_cache(
         ),
         rezzy::ResolveOptions::new(Some(cache), None),
     ))
-    .expect("supported resolver version")
 }
 
 #[test]

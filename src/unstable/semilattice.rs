@@ -300,7 +300,7 @@ fn compute_lattice_coordinatized_winners<
 /// # Panics
 ///
 /// Panics if the resolved mainline does not begin with the resolved
-/// `m.room.power_levels` event.
+/// `m.room.power_levels` event, or if no rules type implements `version`.
 #[must_use]
 pub fn resolve_semilattice_fold<
     Id,
@@ -344,7 +344,7 @@ where
 /// internally.
 ///
 /// # Panics
-/// Panics if `inputs.version` is [`crate::unstable::v2_1_1::cdo::VERSION`].
+/// Panics if no rules type implements `inputs.version`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_semilattice_fold_with_conflicted_keys<Id, C, S1, S2>(
@@ -369,8 +369,7 @@ where
             r => crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys_rules(
                 r, inputs
             )
-        )
-        .expect("supported resolver version");
+        );
     }
 
     let original_conflicted_keys = crate::resolve::iterative::prepare_conflicted_and_keys(

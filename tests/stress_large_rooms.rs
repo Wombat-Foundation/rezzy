@@ -50,7 +50,6 @@ fn resolve_map(map: &HashMap<String, LeanEvent>, version: StateResVersion) -> Re
             &String::new(),
         ),
     ))
-    .expect("supported resolver version")
 }
 
 /// Builds the event map for `events` and resolves it at the given version.

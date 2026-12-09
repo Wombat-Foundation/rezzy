@@ -38,22 +38,15 @@ pub mod room_versions;
 pub mod semilattice;
 pub mod v2_1_1;
 
-/// A resolver version that has no rules type to dispatch to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnsupportedVersion(pub &'static str);
-
-impl core::fmt::Display for UnsupportedVersion {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "no rules type for resolver version {}", self.0)
-    }
-}
-
 /// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
-/// value for `$version` and returns `Ok(body)`; an unknown version is an `Err`.
+/// value for `$version`.
 ///
-/// Each arm is a separate instantiation of `$body`. This is the one place a
-/// runtime version value is mapped to a rules type; it belongs to callers at
-/// the edge (CLI, tests), never to resolver code.
+/// Panics if no rules type implements `$version`. Reject unsupported versions at
+/// the admission boundary before dispatching, so this panic is an invariant
+/// violation rather than input handling.
+///
+/// This is the one place a runtime version value is mapped to a rules type; it
+/// belongs to callers at the edge (CLI, tests), never to resolver code.
 #[macro_export]
 macro_rules! with_rules {
     ($version:expr, $r:ident => $body:expr) => {{
@@ -61,21 +54,21 @@ macro_rules! with_rules {
         match __version.name() {
             "V2_1_1" => {
                 let $r = $crate::unstable::v2_1_1::V2_1_1;
-                Ok($body)
+                $body
             }
             "V3" => {
                 let $r = $crate::unstable::v2_1_1::cdo::V3;
-                Ok($body)
+                $body
             }
             "V2_2" => {
                 let $r = $crate::unstable::msc4242::V2_2;
-                Ok($body)
+                $body
             }
             _ if __version.is_stable() => {
                 let $r = $crate::basespec::rules::Stable;
-                Ok($body)
+                $body
             }
-            other => Err($crate::unstable::UnsupportedVersion(other)),
+            other => panic!("with_rules!: no rules type for resolver version {other}"),
         }
     }};
 }
@@ -168,30 +161,5 @@ mod stable_hard_cut_tests {
                 "stable parsing must reject {id}"
             );
         }
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod with_rules_tests {
-    use crate::StateResVersion;
-
-    #[test]
-    fn known_versions_dispatch() {
-        for version in [
-            StateResVersion::V2_1,
-            crate::unstable::v2_1_1::VERSION,
-            crate::unstable::msc4242::VERSION,
-            crate::unstable::v2_1_1::cdo::VERSION,
-        ] {
-            assert!(crate::with_rules!(version, _r => ()).is_ok());
-        }
-    }
-
-    #[test]
-    fn unknown_version_is_an_error_not_a_panic() {
-        let version = StateResVersion::V2_1.derive("V9_9");
-        let result = crate::with_rules!(version, _r => ());
-        assert_eq!(result, Err(crate::unstable::UnsupportedVersion("V9_9")));
     }
 }

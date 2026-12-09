@@ -187,7 +187,7 @@ fn resolve_full(events: &[LeanEvent], version: StateResVersion) -> ResolvedState
         version,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    ))).expect("supported resolver version");
+    )));
 
     let mut full_state = HashMap::new();
     for (k, v) in unconflicted_state {
@@ -315,7 +315,7 @@ fn test_dueling_admins_backdated_kick(version: StateResVersion) {
         version,
         &mut HashMap::new(),
         &String::new(),
-    ))).expect("supported resolver version");
+    )));
 
     let b_membership = resolved.get(&("m.room.member".into(), "@b:example.com".into()));
     let power_levels = resolved.get(&("m.room.power_levels".into(), String::new()));
