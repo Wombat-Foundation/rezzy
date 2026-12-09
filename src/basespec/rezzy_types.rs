@@ -769,6 +769,17 @@ pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
+    R::reference_hash(value, room_version)
+}
+
+/// The stock reference-hash pipeline, the default body of `Rules::reference_hash`.
+///
+/// # Errors
+/// Same as [`reference_hash_with_rules`].
+pub fn base_reference_hash<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> Result<alloc::string::String, alloc::string::String> {
     let Some(spec) = R::lookup(room_version) else {
         return Err(alloc::format!(
             "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
@@ -779,12 +790,6 @@ pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
             "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
         ));
     }
-    if !R::base_reference_hash_allowed() {
-        return Err(alloc::format!(
-            "no base reference hash for room version {room_version}: the room's overlay owns the hashing rules"
-        ));
-    }
-
     let digest = reference_hash_digest_with_rules::<R>(value, room_version)?;
     let mut encoded = [0_u8; 43];
     let length = hash_base64_engine_for_spec(spec)

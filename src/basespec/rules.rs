@@ -96,14 +96,18 @@ pub trait Rules: Copy {
         false
     }
 
-    /// Whether the base reference-hash pipeline may be used.
+    /// Reference hash for `room_version`; an overlay that owns hashing overrides this whole function.
     ///
-    /// An overlay that owns the redaction whitelist for hashing overrides this
-    /// whole operation and returns `false`, so the stock hash never runs on
-    /// its events.
-    #[must_use]
-    fn base_reference_hash_allowed() -> bool {
-        true
+    /// # Errors
+    /// Returns `Err` when the version has no base reference hash.
+    fn reference_hash(
+        value: &crate::json::Value,
+        room_version: &str,
+    ) -> Result<alloc::string::String, alloc::string::String>
+    where
+        Self: Sized,
+    {
+        crate::basespec::rezzy_types::base_reference_hash::<Self>(value, room_version)
     }
 
     /// Event types an overlay adds to the auth-event whitelist beyond the

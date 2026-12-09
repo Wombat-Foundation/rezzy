@@ -38,8 +38,13 @@ impl Rules for Cygnus {
 
     /// Cygnus's overlay owns the redaction whitelist for hashing, so the stock
     /// reference-hash pipeline must not run on its events.
-    fn base_reference_hash_allowed() -> bool {
-        false
+    fn reference_hash(
+        _value: &crate::json::Value,
+        room_version: &str,
+    ) -> Result<alloc::string::String, alloc::string::String> {
+        Err(alloc::format!(
+            "no base reference hash for room version {room_version}: the room's overlay owns the hashing rules"
+        ))
     }
 
     fn extra_auth_event_types() -> &'static [&'static str] {
