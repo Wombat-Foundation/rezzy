@@ -44,9 +44,9 @@ pub(super) fn run(m: &ArgMatches) -> Result<JsonValue, AppError> {
     // A typo'd version should fail the run, not turn every event into an error record.
     crate::utils::parse_room_version(room_version)?;
     let text = super::read_input(path)?;
-    let records = rezzy::basespec::event_report::describe_jsonl(&text, room_version);
+    let records = rezzy_ffi::event_report::describe_jsonl(&text, room_version);
     if records.is_empty() {
         return Err(AppError::new(ErrorCode::EmptyInput, "no events in input"));
     }
-    Ok(rezzy::basespec::event_report::report(records, room_version))
+    Ok(rezzy_ffi::event_report::report(records, room_version))
 }

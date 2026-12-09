@@ -619,6 +619,7 @@ dependencies = [
  "ed25519-zebra",
  "mimalloc",
  "rezzy",
+ "rezzy-ffi",
  "rezzy-keyfile",
  "rpassword",
  "sha2",
