@@ -95,13 +95,17 @@ pub fn lookup_any(room_version: &str) -> Option<&'static RoomVersionSpec> {
 
 /// Stable rows plus the experimental rows that run on `resolver`; what a
 /// resolver-version rules type may see.
+///
+/// Stable rows stay visible so an experimental resolver can run over the
+/// stable wire format, as differential tests do. Only other experimental
+/// formats are hidden, since their overrides belong to a different rules type.
 #[must_use]
 pub(crate) fn lookup_for_resolver(
     room_version: &str,
     resolver: crate::StateResVersion,
 ) -> Option<&'static RoomVersionSpec> {
     lookup_any(room_version)
-        .filter(|s| s.stability == Stability::Stable || s.resolver.name() == resolver.name())
+        .filter(|spec| spec.stability == Stability::Stable || spec.resolver == resolver)
 }
 
 /// Looks up an experimental wire room-version string.
