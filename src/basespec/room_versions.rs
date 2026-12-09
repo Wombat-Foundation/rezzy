@@ -495,6 +495,18 @@ mod tests {
     /// comparing two functions derived from the same table. A changed row must
     /// be accompanied by a changed expectation here.
     #[test]
+    fn room_id_is_required_on_every_stable_version_before_v12() {
+        for spec in STABLE {
+            assert_eq!(
+                spec.rules.create_room_id_required,
+                spec.id != "12",
+                "{}",
+                spec.id
+            );
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines, clippy::struct_excessive_bools)]
     fn capability_matrix_is_pinned() {
         struct Row {
