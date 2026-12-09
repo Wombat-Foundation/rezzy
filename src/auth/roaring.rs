@@ -32,7 +32,7 @@ pub enum InsertError<Id> {
     /// An auth event has not been inserted yet.
     Missing(MissingEvents<Id>),
     /// The dense index could not be extended.
-    IndexTooLarge(crate::dense_index::IndexTooLarge),
+    IndexTooLarge(crate::bitmap::dense_index::IndexTooLarge),
 }
 
 /// Why building an [`AuthGraph`] failed.

@@ -5,11 +5,11 @@
 use crate::utils;
 use crate::utils::to_event_map;
 
+use rezzy::resolve::route_power_events;
 use rezzy::unstable::semilattice::{
     is_semilattice_winner_better, resolve_semilattice_fold,
     resolve_semilattice_fold_with_conflicted_keys,
 };
-use rezzy::resolve::route_power_events;
 use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 

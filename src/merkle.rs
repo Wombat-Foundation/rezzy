@@ -454,7 +454,7 @@ pub fn body_root(
 pub fn event_id(event_root: Hash) -> String {
     format!(
         "${}",
-        crate::base64_utils::encode(&URL_SAFE_NO_PAD, &event_root)
+        crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &event_root)
     )
 }
 

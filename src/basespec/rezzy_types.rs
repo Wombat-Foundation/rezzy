@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::basespec::event_types::{MAX_POWER_LEVEL_JSON, MAX_SAFE_JSON_INTEGER, M_ROOM_REDACTION};
 
-type SyntacticWarnings<Id> = Vec<crate::warnings::Warning<Id>>;
+type SyntacticWarnings<Id> = Vec<crate::basespec::warnings::Warning<Id>>;
 
 #[derive(Clone, Copy)]
 enum MxidField {
@@ -1018,7 +1018,7 @@ pub fn compute_content_hash(
         write_content_hash_canonical(&mut w, value, strict_numbers)
             .map_err(|e| alloc::format!("failed to write canonical JSON: {e}"))?;
     }
-    Ok(crate::base64_utils::encode(
+    Ok(crate::event::base64_utils::encode(
         &base64::engine::general_purpose::STANDARD_NO_PAD,
         &hasher.finalize(),
     ))
@@ -3107,7 +3107,7 @@ fn room_version_is_v12_or_later(room_version: &str) -> bool {
 ///
 /// This is the no-warning path for IDs found in room events; IDs which fail
 /// this but satisfy [`is_acceptable_historical_mxid`] are accepted with a
-/// [`crate::warnings::Warning::CompatibilityMxid`] instead of being rejected.
+/// [`crate::basespec::warnings::Warning::CompatibilityMxid`] instead of being rejected.
 /// It remains suitable for callers which create a new user ID. Exposed so
 /// downstream adapters can enforce the identical grammar without copying it.
 #[must_use]
@@ -3205,17 +3205,17 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     /// # Errors
     /// Returns an error if the event violates spec invariants (e.g. >20 `prev_events`).
     ///
-    /// The `Ok` side carries a [`crate::warnings::Outcome`] rather than a
+    /// The `Ok` side carries a [`crate::basespec::warnings::Outcome`] rather than a
     /// bare `()`: the pre-v11 byte-limit case below is not itself a spec
     /// violation (Synapse only warns pre-v11 too, deliberately, to avoid
     /// splitting the DAG against legacy oversized fields already baked into
     /// existing room history) -- it's a condition the caller may want to
     /// know about and apply its own policy to, not one rezzy hard-fails on.
-    /// See [`crate::warnings`]'s module docs for the full rationale.
+    /// See [`crate::basespec::warnings`]'s module docs for the full rationale.
     pub fn validate_syntactic(
         &self,
         room_version: &str,
-    ) -> Result<crate::warnings::Outcome<(), Id>, &'static str>
+    ) -> Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>
     where
         Id: core::fmt::Display + Clone,
         C: EventContent,
@@ -3230,7 +3230,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         }
         self.validate_field_lengths(&id_str, room_version, &mut warnings)?;
 
-        Ok(crate::warnings::Outcome::with_warnings((), warnings))
+        Ok(crate::basespec::warnings::Outcome::with_warnings((), warnings))
     }
 
     fn validate_structure(&self, room_version: &str) -> Result<(), &'static str>
@@ -3308,7 +3308,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             return Ok(());
         }
         if is_acceptable_historical_mxid(mxid) {
-            warnings.push(crate::warnings::Warning::CompatibilityMxid {
+            warnings.push(crate::basespec::warnings::Warning::CompatibilityMxid {
                 event_id: self.event_id.clone(),
                 field: field.as_str(),
                 mxid: mxid.to_string(),
@@ -3397,7 +3397,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
                 _ => unreachable!("only fixed PDU fields are length-checked"),
             };
         }
-        warnings.push(crate::warnings::Warning::OversizedFieldPreV11 {
+        warnings.push(crate::basespec::warnings::Warning::OversizedFieldPreV11 {
             event_id: self.event_id.clone(),
             field,
             len,

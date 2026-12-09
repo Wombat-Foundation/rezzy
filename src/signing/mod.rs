@@ -177,7 +177,7 @@ pub fn verify_event_signatures_from_server(
                 ));
             };
             let mut sig_bytes = [0_u8; 64];
-            let sig_len = crate::base64_utils::decode_into(
+            let sig_len = crate::event::base64_utils::decode_into(
                 &base64::engine::general_purpose::STANDARD_NO_PAD,
                 sig_str,
                 &mut sig_bytes,
@@ -299,7 +299,7 @@ mod consensus_tests {
     ) -> Value {
         let canonical = canonical_redacted_json(&value, room_version);
         let sig = sk.sign(canonical.as_bytes());
-        let sig_b64 = crate::base64_utils::encode(
+        let sig_b64 = crate::event::base64_utils::encode(
             &base64::engine::general_purpose::STANDARD_NO_PAD,
             &sig.to_bytes(),
         );
@@ -525,7 +525,7 @@ mod consensus_tests {
         );
 
         // Add a second known key on example.com with a corrupted signature
-        let corrupt_sig = crate::base64_utils::encode(
+        let corrupt_sig = crate::event::base64_utils::encode(
             &base64::engine::general_purpose::STANDARD_NO_PAD,
             &[99_u8; 64],
         );

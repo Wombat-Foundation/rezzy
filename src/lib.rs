@@ -72,32 +72,26 @@ pub use rezzy_log::{debug, error, info, trace, warn};
 pub use rezzy_json as json;
 pub use rezzy_json::json;
 
-mod base64_utils;
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod auth;
 pub mod basespec;
 pub mod bitmap;
-pub mod dense_index;
-#[cfg(feature = "std")]
-pub mod event_report;
+pub mod event;
 pub mod hamt;
 pub use rezzy_recon::incremental;
 pub mod merkle;
-pub mod raw_event;
 pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;
 pub mod state;
 pub mod unstable;
-pub mod warnings;
 
 pub use basespec::event_types::EventType;
 pub use basespec::rezzy_types::*;
-pub use dense_index::{DenseIndex, IndexTooLarge};
-pub use raw_event::*;
+pub use bitmap::dense_index::{DenseIndex, IndexTooLarge};
+pub use event::raw_event::*;
 pub use resolve::*;
 pub use rezzy_json::{
     to_canonical_bytes, to_canonical_string, to_canonical_string_filtered,
@@ -106,7 +100,7 @@ pub use rezzy_json::{
     TokenizerError, Value as JsonValue, ValueRef, ValueType as JsonValueType,
 };
 pub use state::*;
-pub use warnings::{Outcome, Warning};
+pub use basespec::warnings::{Outcome, Warning};
 
 /// Selects the presentation shape for resolved room data.
 ///

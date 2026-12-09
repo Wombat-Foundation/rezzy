@@ -140,7 +140,7 @@ pub fn verify_sequential(
                     ));
                 };
                 let mut raw = [0_u8; 64];
-                let raw_len = crate::base64_utils::decode_into(
+                let raw_len = crate::event::base64_utils::decode_into(
                     &base64::engine::general_purpose::STANDARD_NO_PAD,
                     sig_str,
                     &mut raw,

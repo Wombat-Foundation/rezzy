@@ -1532,11 +1532,8 @@ where
         return Ok(Vec::new());
     }
 
-    let auth_tuples = auth_types_for_event_like(
-        event,
-        crate::unstable::msc4242::VERSION,
-        room_version,
-    );
+    let auth_tuples =
+        auth_types_for_event_like(event, crate::unstable::msc4242::VERSION, room_version);
 
     let mut derived_auth = Vec::with_capacity(auth_tuples.len());
 
@@ -1591,7 +1588,7 @@ mod targeted_coverage_tests {
         struct ResetOnDrop;
         impl Drop for ResetOnDrop {
             fn drop(&mut self) {
-                crate::dense_index::set_force_allocation_failure(false);
+                crate::bitmap::dense_index::set_force_allocation_failure(false);
             }
         }
 
@@ -1600,7 +1597,7 @@ mod targeted_coverage_tests {
         events.insert(root.event_id.clone(), root);
         let target = "$root".to_string();
 
-        crate::dense_index::set_force_allocation_failure(true);
+        crate::bitmap::dense_index::set_force_allocation_failure(true);
         let _guard = ResetOnDrop;
         let result = collect_state_dag_ancestor_short_ids_batch(&[&target], &events);
 

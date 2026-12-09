@@ -3354,7 +3354,7 @@ fn test_types_validate_syntactic() {
         .expect("pre-v11 rooms only warn on oversized event_id, never hard-fail");
     assert_eq!(
         pre_v11.warnings,
-        vec![rezzy::warnings::Warning::OversizedFieldPreV11 {
+        vec![rezzy::basespec::warnings::Warning::OversizedFieldPreV11 {
             event_id: ev.event_id.clone(),
             field: "event_id",
             len: ev.event_id.len(),
@@ -3415,7 +3415,7 @@ fn test_types_validate_syntactic_accepts_historical_sender_localparts(room_versi
         .expect("uppercase sender must be accepted, not rejected");
     assert_eq!(
         outcome.warnings,
-        vec![rezzy::warnings::Warning::CompatibilityMxid {
+        vec![rezzy::basespec::warnings::Warning::CompatibilityMxid {
             event_id: "$valid_event_id:example.com".to_string(),
             field: "sender",
             mxid: "@Alice:example.com".to_string(),
@@ -3494,7 +3494,7 @@ fn test_types_validate_syntactic_create_rules() {
         .expect("compatibility creator must be accepted, not rejected");
     assert_eq!(
         outcome.warnings,
-        vec![rezzy::warnings::Warning::CompatibilityMxid {
+        vec![rezzy::basespec::warnings::Warning::CompatibilityMxid {
             event_id: "$valid_event_id:example.com".to_string(),
             field: "creator",
             mxid: "@Alice:example.com".to_string(),
@@ -5981,9 +5981,9 @@ fn test_msc4289_lean_event_get_redact_and_creator() {
 #[allow(clippy::too_many_lines)]
 fn test_coverage_sweeper_for_unreachable_edges() {
     use rezzy::basespec::rezzy_types::{EventProvider, SortPriority};
-    use rezzy::unstable::semilattice::resolve_semilattice_fold;
     use rezzy::state::at::StateComputationError;
     use rezzy::state::delta::{reconstruct_state_batch, CompactedCheckpoint};
+    use rezzy::unstable::semilattice::resolve_semilattice_fold;
     use rezzy::unstable::v2_1_1::cdo::filter::is_ancestor;
     use rezzy::StateResVersion;
     use std::collections::{BTreeMap, HashMap};

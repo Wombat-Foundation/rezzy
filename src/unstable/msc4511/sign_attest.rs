@@ -57,7 +57,7 @@ fn envelope_bytes(
     let value = json!({
         "algorithm": algorithm,
         "count": count,
-        "root": crate::base64_utils::encode(&URL_SAFE_NO_PAD, &root.into_inner()),
+        "root": crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &root.into_inner()),
         "signer": signer,
     });
     // `algorithm`/`root`/`signer` are always strings, and `count` fits

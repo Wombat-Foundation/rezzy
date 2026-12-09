@@ -3999,7 +3999,7 @@ fn test_universe_too_large_from_index_too_large_preserves_distinct_count() {
     // `bounded_allows_exactly_bound_distinct_items`). The only thing
     // `IndexedUniverse` adds on top is this error-type conversion, which is
     // what's actually worth a dedicated test.
-    use crate::dense_index::IndexTooLarge;
+    use crate::bitmap::dense_index::IndexTooLarge;
     use crate::hamt::audit::UniverseTooLarge;
 
     let err: UniverseTooLarge = IndexTooLarge {
