@@ -18,7 +18,7 @@
 //! ├── v2_1_1/            V2.1.1 hardening (room version 12.1), child of stable V2.1
 //! │   └── cdo/           V3 certified causal governance (tk.nutra.cdo.12), child of V2.1.1;
 //! │                      the retired CDO filter is kept as design history
-//! ├── msc4242/           V2.2 State DAGs (derives from V2.1.1)
+//! ├── msc4242/           V2.2 State DAGs (child of stable V2.1)
 //! ├── msc4511/           tk.nutra.msc4511.12 checkpoint overlay on v12 (experimental)
 //! ├── room_versions.rs   registry rows for the unstable room versions
 //! └── cli.rs             CLI parsing of the unstable resolver names
@@ -38,36 +38,58 @@ pub mod room_versions;
 pub mod semilattice;
 pub mod v2_1_1;
 
-/// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
-/// value for `$version`: the unstable rules for the unstable versions, stock
-/// rules otherwise. Each arm is a separate instantiation of `$body`.
+/// A resolver version that has no rules type to dispatch to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnsupportedVersion(pub &'static str);
+
+impl core::fmt::Display for UnsupportedVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "no rules type for resolver version {}", self.0)
+    }
+}
+
+/// Like [`with_rules!`], but an unknown version is an `Err` instead of a panic.
 ///
-/// This is the one place a runtime version value is mapped to a rules type; it
-/// belongs to callers at the edge (CLI, tests), never to resolver code.
+/// Each arm is a separate instantiation of `$body`; the value is wrapped in `Ok`.
 #[macro_export]
-macro_rules! with_rules {
+macro_rules! try_with_rules {
     ($version:expr, $r:ident => $body:expr) => {{
         let __version: $crate::StateResVersion = $version;
         match __version.name() {
             "V2_1_1" => {
                 let $r = $crate::unstable::v2_1_1::V2_1_1;
-                $body
+                Ok($body)
             }
             "V3" => {
                 let $r = $crate::unstable::v2_1_1::cdo::V3;
-                $body
+                Ok($body)
             }
             "V2_2" => {
                 let $r = $crate::unstable::msc4242::V2_2;
-                $body
+                Ok($body)
             }
             _ if __version.is_stable() => {
                 let $r = $crate::basespec::rules::Stable;
-                $body
+                Ok($body)
             }
-            other => panic!("with_rules!: no rules type for version {other}"),
+            other => Err($crate::unstable::UnsupportedVersion(other)),
         }
     }};
+}
+
+/// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
+/// value for `$version`; panics on an unknown version (see [`try_with_rules!`]).
+///
+/// This is the one place a runtime version value is mapped to a rules type; it
+/// belongs to callers at the edge (CLI, tests), never to resolver code.
+#[macro_export]
+macro_rules! with_rules {
+    ($version:expr, $r:ident => $body:expr) => {
+        match $crate::try_with_rules!($version, $r => $body) {
+            Ok(value) => value,
+            Err(error) => panic!("with_rules!: {error}"),
+        }
+    };
 }
 
 #[cfg(test)]
@@ -158,5 +180,30 @@ mod stable_hard_cut_tests {
                 "stable parsing must reject {id}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod try_with_rules_tests {
+    use crate::StateResVersion;
+
+    #[test]
+    fn known_versions_dispatch() {
+        for version in [
+            StateResVersion::V2_1,
+            crate::unstable::v2_1_1::VERSION,
+            crate::unstable::msc4242::VERSION,
+            crate::unstable::v2_1_1::cdo::VERSION,
+        ] {
+            assert!(crate::try_with_rules!(version, _r => ()).is_ok());
+        }
+    }
+
+    #[test]
+    fn unknown_version_is_an_error_not_a_panic() {
+        let version = StateResVersion::V2_1.derive("V9_9");
+        let result = crate::try_with_rules!(version, _r => ());
+        assert_eq!(result, Err(crate::unstable::UnsupportedVersion("V9_9")));
     }
 }

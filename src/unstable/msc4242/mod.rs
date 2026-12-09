@@ -47,7 +47,7 @@ impl crate::basespec::rules::Rules for V2_2 {
         true
     }
 
-    fn includes_msc4297_conflicted_subgraph() -> bool {
+    fn includes_msc4297_conflicted_subgraph(_version: StateResVersion) -> bool {
         false
     }
 

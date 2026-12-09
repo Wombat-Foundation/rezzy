@@ -121,11 +121,11 @@ pub trait Rules: Copy {
     }
 
     /// Whether this resolver adds the MSC4297 conflicted auth subgraph to
-    /// resolution inputs. State-DAG rules override the complete operation by
-    /// returning false.
+    /// resolution inputs. V2.1+ is the stock boundary; State-DAG rules
+    /// override the complete operation by returning false.
     #[must_use]
-    fn includes_msc4297_conflicted_subgraph() -> bool {
-        true
+    fn includes_msc4297_conflicted_subgraph(version: crate::StateResVersion) -> bool {
+        version.is_v2_1_plus()
     }
 
     /// Validate the two wire-level event-list limits used by auth. Stable

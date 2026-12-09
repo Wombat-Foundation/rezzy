@@ -3254,7 +3254,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             return Ok(());
         }
         let spec = R::lookup(room_version);
-        if spec.is_some_and(|spec| spec.resolver.is_v2_1_plus()) {
+        if spec.is_some_and(|spec| spec.rules.create_rules_v12) {
             let principal_identifiers = spec.is_some_and(|spec| spec.rules.principal_identifiers);
             return self
                 .content
