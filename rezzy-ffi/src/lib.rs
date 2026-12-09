@@ -27,8 +27,6 @@ use std::ffi::{c_char, CStr};
 use std::ptr;
 use std::sync::Arc;
 
-pub mod event_report;
-
 const OK: i32 = 0;
 const ERR: i32 = 1;
 const BAD_ARG: i32 = 2;
@@ -164,7 +162,7 @@ where
                 return ERR;
             }
         };
-        let wire = crate::event_report::wire_event(&event, version);
+        let wire = rezzy::format::event_report::wire_event(&event, version);
         match op(&wire, version) {
             Ok(Some(bytes)) => {
                 hand_over(bytes, out, out_len);
@@ -2091,12 +2089,12 @@ unsafe fn rezzy_hash_events_inner(
         hand_over(b"input is not valid UTF-8".to_vec(), out, out_len);
         return ERR;
     };
-    let records = crate::event_report::describe_jsonl(text, version);
+    let records = rezzy::format::event_report::describe_jsonl(text, version);
     if records.is_empty() {
         hand_over(b"no events in input".to_vec(), out, out_len);
         return ERR;
     }
-    let report = crate::event_report::report(records, version);
+    let report = rezzy::format::event_report::report(records, version);
     write_json_response(&report, out, out_len)
 }
 
@@ -2671,7 +2669,7 @@ mod tests {
         assert_eq!(status, OK);
         let actual = JsonValue::parse(&text).unwrap();
         let expected =
-            crate::event_report::report(crate::event_report::describe_jsonl(&jsonl, "12"), "12");
+            rezzy::format::event_report::report(rezzy::format::event_report::describe_jsonl(&jsonl, "12"), "12");
         assert_eq!(actual, expected);
         let events = actual.get("events").unwrap().as_array().unwrap();
         assert_eq!(events.len(), 2);

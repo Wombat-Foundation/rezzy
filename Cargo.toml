@@ -83,7 +83,6 @@ repository = "https://github.com/gamesguru/rezzy"
 
 [workspace.dependencies]
 rezzy = { path = ".", version = "0.6.0-rc.1", default-features = false }
-rezzy_ffi = { package = "rezzy-ffi", path = "rezzy-ffi", version = "0.6.0-rc.1" }
 rezzy-json = { path = "rezzy-json", version = "0.6.0-rc.1" }
 rezzy-keyfile = { path = "rezzy-keyfile", version = "0.6.0-rc.1" }
 rezzy-log = { path = "rezzy-log", version = "0.6.0-rc.1", default-features = false }

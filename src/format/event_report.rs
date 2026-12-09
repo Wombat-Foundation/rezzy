@@ -7,7 +7,7 @@
 //! every room version. A line that cannot be hashed yields an `error` record
 //! rather than failing the whole run.
 
-use rezzy::JsonValue;
+use crate::JsonValue;
 use std::string::String;
 use std::vec::Vec;
 
@@ -42,7 +42,7 @@ fn linked_ids(event: &JsonValue, field: &str) -> Result<JsonValue, String> {
 #[must_use]
 pub fn wire_event(event: &JsonValue, room_version: &str) -> JsonValue {
     let mut wire = event.clone();
-    if !rezzy::has_opaque_event_ids(room_version) {
+    if !crate::has_opaque_event_ids(room_version) {
         if let Some(object) = wire.as_object_mut() {
             let _ = object.remove("event_id");
         }
@@ -58,7 +58,7 @@ pub fn wire_event(event: &JsonValue, room_version: &str) -> JsonValue {
 /// and the redacted event. Missing link fields become empty arrays.
 #[must_use]
 pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
-    let mut record = rezzy::json!({});
+    let mut record = crate::json!({});
     if !event.is_object() {
         let _ = record.insert(
             String::from("error"),
@@ -77,8 +77,8 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
         }
     }
     let wire = wire_event(event, room_version);
-    if !rezzy::has_opaque_event_ids(room_version) {
-        match rezzy::reference_hash(&wire, room_version) {
+    if !crate::has_opaque_event_ids(room_version) {
+        match crate::reference_hash(&wire, room_version) {
             Ok(hash) => {
                 let _ = record.insert(
                     String::from("event_id"),
@@ -91,7 +91,7 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
             }
         }
     }
-    let content_hash = rezzy::verify_content_hash(&wire, room_version);
+    let content_hash = crate::verify_content_hash(&wire, room_version);
     let content_hash_ok = content_hash.is_ok();
     let _ = record.insert(
         String::from("claimed_event_id"),
@@ -117,7 +117,7 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
         // The form to keep when the content hash does not cover the content.
         let _ = record.insert(
             String::from("redacted"),
-            rezzy::redact_json(event, room_version),
+            crate::redact_json(event, room_version),
         );
     }
     record
@@ -135,7 +135,7 @@ pub fn describe_jsonl(jsonl: &str, room_version: &str) -> Vec<JsonValue> {
         let mut record = match JsonValue::parse(line.trim()) {
             Ok(event) => describe_event(&event, room_version),
             Err(error) => {
-                let mut bad = rezzy::json!({});
+                let mut bad = crate::json!({});
                 let _ = bad.insert(
                     String::from("error"),
                     JsonValue::String(std::format!("{error}")),
@@ -145,7 +145,7 @@ pub fn describe_jsonl(jsonl: &str, room_version: &str) -> Vec<JsonValue> {
         };
         let _ = record.insert(
             String::from("line"),
-            rezzy::json!(u64::try_from(index.saturating_add(1)).unwrap_or(u64::MAX)),
+            crate::json!(u64::try_from(index.saturating_add(1)).unwrap_or(u64::MAX)),
         );
         records.push(record);
     }
@@ -155,7 +155,7 @@ pub fn describe_jsonl(jsonl: &str, room_version: &str) -> Vec<JsonValue> {
 /// The report document: `{"room_version": …, "events": [records]}`.
 #[must_use]
 pub fn report(records: Vec<JsonValue>, room_version: &str) -> JsonValue {
-    let mut result = rezzy::json!({});
+    let mut result = crate::json!({});
     let _ = result.insert(
         String::from("room_version"),
         JsonValue::String(String::from(room_version)),
@@ -167,7 +167,7 @@ pub fn report(records: Vec<JsonValue>, room_version: &str) -> JsonValue {
 #[cfg(test)]
 mod tests {
     use super::describe_event;
-    use rezzy::JsonValue;
+    use crate::JsonValue;
 
     #[test]
     fn malformed_event_links_produce_an_error_record() {

@@ -79,6 +79,7 @@ pub mod auth;
 pub mod basespec;
 pub mod bitmap;
 pub mod event;
+pub mod format;
 pub mod hamt;
 pub use rezzy_recon::incremental;
 pub mod merkle;

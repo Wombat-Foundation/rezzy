@@ -36,7 +36,6 @@ clap_complete.workspace = true
 ed25519-zebra = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 rezzy = { workspace = true, default-features = false, features = ["cli"] }
-rezzy_ffi.workspace = true
 rezzy-keyfile = { workspace = true, optional = true }
 rpassword = { workspace = true, optional = true }
 sha2.workspace = true
