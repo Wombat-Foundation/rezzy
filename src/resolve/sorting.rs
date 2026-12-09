@@ -136,6 +136,12 @@ where
     }
 
     /// Rules-generic form used by compile-time-selected resolver pipelines.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if graph invariants are violated during topological sorting
+    /// (specifically, if the in-degree map lacks an entry for a child event
+    /// during the queue processing phase).
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn with_cycle_diagnostics_with_rules<R: Rules>(self) -> KahnSortResult<Id> {
@@ -247,6 +253,12 @@ where
     }
 
     /// Rules-generic form used by compile-time-selected resolver pipelines.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if graph invariants are violated (specifically, if an event
+    /// returned in the cycle-breaking list of stuck nodes is missing from the
+    /// input `events` map).
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn sort_with_rules<R: Rules>(self) -> Vec<Id> {

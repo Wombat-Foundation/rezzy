@@ -1425,6 +1425,7 @@ struct PipelineExecution<'a, Id, C, S, K, T, R> {
 
 /// Prepares the full execution state for a streaming pipeline, failing with
 /// [`StateComputationError::CycleDetected`] on a cycle.
+#[allow(clippy::type_complexity)]
 fn prepare_execution<Id, C, S, K, T, E, R>(
     run: PipelineRun<'_, Id, C, S, K, R>,
 ) -> Result<PipelineExecution<'_, Id, C, S, K, T, R>, StateComputationError<E>>

@@ -1245,6 +1245,11 @@ where
     resolve_iterative_sort_with_cache_and_deltas_rules(Stable, inputs, options)
 }
 
+/// Rules-generic iterative resolver with cache and delta tracking.
+///
+/// # Panics
+///
+/// Panics if `version` is not admitted by `R`.
 #[must_use]
 #[allow(
     clippy::type_complexity,

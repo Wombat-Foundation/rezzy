@@ -3017,6 +3017,11 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
 
     /// Rules-generic syntactic validation for explicitly selected unstable
     /// resolver implementations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error message if the event fails structural,
+    /// identifier, depth, or field-length validation.
     pub fn validate_syntactic_with_rules<R: crate::basespec::rules::Rules>(
         &self,
         room_version: &str,

@@ -813,6 +813,13 @@ where
     )
 }
 
+/// Rules-generic form of [`resolve_state_maps_diff`].
+///
+/// # Panics
+///
+/// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
+/// is missing from `event_context`, or if an unconflicted state or auth-chain
+/// event needed for the auth difference is missing.
 #[must_use]
 pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,
@@ -1049,6 +1056,14 @@ where
     )
 }
 
+/// Rules-generic form of [`resolve_state_maps_lazy_with_diff`].
+///
+/// # Panics
+///
+/// Panics if `state_maps` is empty, if a conflicted event ID from the state
+/// maps is not found via the provider, or if an unconflicted state or
+/// auth-chain event needed to compute the auth difference is missing. Also
+/// panics for V3 when distinct input maps require iterative resolution.
 #[must_use]
 pub fn resolve_state_maps_lazy_with_diff_with<R: crate::basespec::rules::Rules, Id, C>(
     rules: R,

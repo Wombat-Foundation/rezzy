@@ -17,6 +17,7 @@ use crate::state::at::SharedState;
 use core::borrow::Borrow;
 
 /// What the local-auth fallback is being asked about.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug)]
 pub struct LocalAuthQuery {
     /// Resolving the power phase (as opposed to the non-power phase).
@@ -50,6 +51,10 @@ pub trait Rules: Copy {
 
     /// Validate the two wire-level event-list limits used by auth. Stable
     /// rooms carry auth events; State-DAG rooms carry previous-state events.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `auth_events` exceeds the permitted limit.
     fn validate_auth_event_counts(
         auth_events: usize,
         prev_state_events: usize,
@@ -64,6 +69,11 @@ pub trait Rules: Copy {
 
     /// Run the legacy auth-event context checks. State-DAG rules override this
     /// whole operation because their predecessor list is not an auth chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns whatever error `validate_legacy` produces when the legacy
+    /// auth-event context checks fail.
     fn validate_auth_context<E>(validate_legacy: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         validate_legacy()
     }

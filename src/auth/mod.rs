@@ -582,6 +582,10 @@ pub fn check_auth<E: EventLike>(
 
 /// Like [`check_auth`], with explicit support for experimental room-version
 /// overlays. The ordinary `check_auth` entry point supports no overlays.
+///
+/// # Errors
+///
+/// Returns an `AuthError` if the event fails authorization validation.
 pub fn check_auth_with_overlays<E: EventLike>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
@@ -599,6 +603,11 @@ pub fn check_auth_with_overlays<E: EventLike>(
 }
 
 /// Rules-generic counterpart to [`check_auth_with_overlays`].
+///
+/// # Errors
+///
+/// Returns an `AuthError` if the event fails authorization validation, or if
+/// `version` is not admitted by the selected rules.
 pub fn check_auth_with_overlays_with_rules<R: Rules, E: EventLike>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
@@ -617,6 +626,11 @@ pub fn check_auth_with_overlays_with_rules<R: Rules, E: EventLike>(
 }
 
 /// Rules-generic counterpart to [`check_auth`].
+///
+/// # Errors
+///
+/// Returns an `AuthError` if the event fails authorization validation, or if
+/// `version` is not admitted by the selected rules.
 pub fn check_auth_with_rules<R: Rules, E: EventLike>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
@@ -664,6 +678,10 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
 
 /// Like [`check_auth_with_context`], with explicit caller support for
 /// experimental room-version overlays.
+///
+/// # Errors
+///
+/// Returns an `AuthError` if the event fails authorization validation.
 pub fn check_auth_with_context_and_overlays<
     Id: EventId,
     C: EventContent,
@@ -687,6 +705,12 @@ pub fn check_auth_with_context_and_overlays<
 }
 
 /// Auth entry point parameterized by the selected compile-time resolver rules.
+///
+/// # Errors
+///
+/// Returns an `AuthError` if the event fails authorization validation, or if
+/// `version` is not admitted by the selected rules.
+#[allow(clippy::too_many_lines)]
 pub fn check_auth_with_context_and_overlays_with_rules<
     R: Rules,
     Id: EventId,
@@ -700,6 +724,14 @@ pub fn check_auth_with_context_and_overlays_with_rules<
     auth_context: Option<&dyn EventProvider<Id, C, E>>,
     supported_overlays: crate::basespec::room_versions::Overlays,
 ) -> Result<(), AuthError<Id>> {
+    const VALID_AUTH_TYPES: &[&str] = &[
+        M_ROOM_CREATE,
+        M_ROOM_MEMBER,
+        M_ROOM_POWER_LEVELS,
+        M_ROOM_JOIN_RULES,
+        M_ROOM_THIRD_PARTY_INVITE,
+    ];
+
     if !R::admits(version) {
         return Err(AuthError::InvalidSyntax(
             "resolver version is not admitted by the selected rules".into(),
@@ -872,13 +904,6 @@ pub fn check_auth_with_context_and_overlays_with_rules<
         let Some(provider) = auth_context else {
             return Ok(());
         };
-        const VALID_AUTH_TYPES: &[&str] = &[
-            M_ROOM_CREATE,
-            M_ROOM_MEMBER,
-            M_ROOM_POWER_LEVELS,
-            M_ROOM_JOIN_RULES,
-            M_ROOM_THIRD_PARTY_INVITE,
-        ];
         let declared = declared_rules(state)?;
         let cygnus_overlay = declared.principal_identifiers;
 
