@@ -194,31 +194,9 @@ pub trait Rules: Copy {
         None
     }
 
-    /// Whether `ev` is dropped from the non-power phase before it is
-    /// authorized, given the state resolved so far (`unconflicted_state` is the
-    /// fallback because V2.1+ starts from an empty working state).
-    ///
-    /// Stock behaviour never drops: a bad sender's event fails authorization
-    /// on its own. A version that screens overrides this whole function.
-    #[must_use]
-    fn screens_event<Id, C, K>(
-        _ev: &LeanEvent<Id, C, K>,
-        _resolved: &SharedState<Id, K>,
-        _unconflicted_state: &SharedState<Id, K>,
-        _events: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
-    ) -> bool
-    where
-        Id: EventId,
-        C: EventContent,
-        K: StateKey + Ord + Clone + AsRef<str>,
-        for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
-    {
-        false
-    }
-
-    /// Non-power events that survive screening; stock keeps all of them.
+    /// Removes screened events from `events` and returns them; stock keeps all.
     fn screen_events<'a, Id, C, K>(
-        events: alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
+        _events: &mut alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
         _resolved: &SharedState<Id, K>,
         _unconflicted_state: &SharedState<Id, K>,
         _context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
@@ -229,7 +207,7 @@ pub trait Rules: Copy {
         K: StateKey + Ord + Clone + AsRef<str>,
         for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
     {
-        events
+        alloc::vec::Vec::new()
     }
 }
 

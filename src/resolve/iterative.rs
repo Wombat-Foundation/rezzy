@@ -1045,12 +1045,13 @@ where
         version,
     );
 
-    let non_power_list = R::screen_events(
-        non_power_events.values().collect(),
+    let mut non_power_list: Vec<_> = non_power_events.values().collect();
+    drop(R::screen_events(
+        &mut non_power_list,
         &resolved,
         unconflicted_state,
         &sort_context,
-    );
+    ));
     apply_non_power_phase(
         non_power_list,
         &mainline,
@@ -1129,6 +1130,129 @@ pub(crate) fn apply_non_power_phase<Id, C, K, S1, S2, R: Rules>(
             }
         }
     }
+}
+
+/// Runs the non-power phase while recording one delta per state event.
+/// `dropped` are the events the rules screened; each is recorded as rejected
+/// at its mainline position without being authorized.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn apply_non_power_phase_with_deltas<'a, 'e, Id, C, K, S1, S2, R: Rules>(
+    mut non_power_list: Vec<&'e LeanEvent<Id, C, K>>,
+    dropped: &[&'e LeanEvent<Id, C, K>],
+    mainline: &[Id],
+    sort_context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
+    version: StateResVersion,
+    conflicted_keys: &crate::FastSet<(EventType, K)>,
+    auth_context: &'a HashMap<Id, LeanEvent<Id, C, K>, S1>,
+    conflicted_events: &'a HashMap<Id, LeanEvent<Id, C, K>, S2>,
+    local_auth_cache: &'a mut LocalAuthCache<Id, C, K>,
+    create_ev: Option<&'a LeanEvent<Id, C, K>>,
+    rules: R,
+    resolved: &mut SharedState<Id, K>,
+    deltas: &mut Vec<ResolutionDelta<Id, K>>,
+) where
+    Id: EventId,
+    C: EventContent + Clone,
+    K: StateKey,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    // TODO: extend can reallocate and the ptr::eq scan below is O(n*d); index the dropped events if d grows.
+    non_power_list.extend(dropped.iter().copied());
+    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+        &mut non_power_list,
+        mainline,
+        sort_context,
+        version,
+    );
+
+    for event in non_power_list {
+        if dropped.iter().any(|d| core::ptr::eq(*d, event)) {
+            record_screened_non_power_delta(event, resolved, deltas);
+            continue;
+        }
+        apply_non_power_delta_event::<Id, C, K, S1, S2, R>(
+            event,
+            resolved,
+            conflicted_keys,
+            IterativeAuthCheck {
+                auth_context,
+                conflicted_events,
+                local_auth_cache: &mut *local_auth_cache,
+                create_ev,
+                version,
+                rules,
+            },
+            deltas,
+        );
+    }
+}
+
+/// Applies one non-power event and records its result in the delta stream.
+pub(crate) fn apply_non_power_delta_event<Id, C, K, S1, S2, R: Rules>(
+    event: &LeanEvent<Id, C, K>,
+    resolved: &mut SharedState<Id, K>,
+    conflicted_keys: &crate::FastSet<(EventType, K)>,
+    auth: IterativeAuthCheck<'_, Id, C, K, S1, S2, R>,
+    deltas: &mut Vec<ResolutionDelta<Id, K>>,
+) where
+    Id: EventId,
+    C: EventContent + Clone,
+    K: StateKey,
+    S1: BuildHasher,
+    S2: BuildHasher,
+    for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    let Some(state_key) = &event.state_key else {
+        return;
+    };
+    let key = (
+        EventType::from(event.event_type.as_str()),
+        state_key.clone(),
+    );
+    let version = auth.version;
+    let accepted = event_auth_ok(event, resolved, auth, false);
+    let replaced = if accepted && decides_key(version, conflicted_keys, &key) {
+        let old = resolved.get(&key).cloned();
+        resolved.insert(key.clone(), event.event_id.clone());
+        old
+    } else {
+        resolved.get(&key).cloned()
+    };
+    deltas.push(ResolutionDelta {
+        event_id: event.event_id.clone(),
+        accepted,
+        key,
+        replaced,
+        phase: ResolvePhase::NonPower,
+    });
+}
+
+/// Records the rejected delta for an event dropped by a version-specific
+/// screening phase.
+pub(crate) fn record_screened_non_power_delta<Id, C, K>(
+    event: &LeanEvent<Id, C, K>,
+    resolved: &SharedState<Id, K>,
+    deltas: &mut Vec<ResolutionDelta<Id, K>>,
+) where
+    Id: EventId,
+    K: StateKey,
+{
+    let Some(state_key) = &event.state_key else {
+        return;
+    };
+    let key = (
+        EventType::from(event.event_type.as_str()),
+        state_key.clone(),
+    );
+    deltas.push(ResolutionDelta {
+        event_id: event.event_id.clone(),
+        accepted: false,
+        replaced: resolved.get(&key).cloned(),
+        key,
+        phase: ResolvePhase::NonPower,
+    });
 }
 
 /// Whether an accepted event may update `key` in the partially resolved state.
@@ -1374,68 +1498,31 @@ where
 
     let mainline =
         build_mainline_with_rules::<R, _, _, _, _>(&resolved, &sort_context, empty_key, version);
-    // Same resolved-state screening pass (V2.1.1+) as the main path in
-    // `resolve_iterative_sort_with_all_caches`: drop non-power conflicted
-    // events whose sender is already banned in `resolved` before mainline sort,
-    // so the delta path has the same ban-evasion behavior. See that pass's
-    // comment for the soundness argument and version gating. Screened events
-    // are collected separately so the per-event delta contract still records
-    // their rejection below.
-    // Keep screened events in the sorted stream. They must not mutate state,
-    // but their rejected deltas still belong at their mainline positions;
-    // appending them afterward makes the delta sequence disagree with the
-    // documented mainline ordering.
-    let mut non_power_list: alloc::vec::Vec<&LeanEvent<Id, C, K>> =
-        non_power_events.values().collect();
-    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+    // Screening and delta recording are implemented by the selected rules'
+    // complete non-power delta phase. Screened events remain in sorted order
+    // there so their rejected deltas stay at their mainline positions.
+    let mut non_power_list: Vec<&LeanEvent<Id, C, K>> = non_power_events.values().collect();
+    let dropped = R::screen_events(
         &mut non_power_list,
+        &resolved,
+        unconflicted_state,
+        &sort_context,
+    );
+    apply_non_power_phase_with_deltas::<Id, C, K, _, _, R>(
+        non_power_list,
+        &dropped,
         &mainline,
         &sort_context,
         version,
+        conflicted_keys,
+        auth_context,
+        sort_set,
+        local_auth_cache,
+        create_ev,
+        rules,
+        &mut resolved,
+        &mut deltas,
     );
-
-    for ev in non_power_list {
-        let Some(sk) = &ev.state_key else { continue };
-        let key = (EventType::from(ev.event_type.as_str()), sk.clone());
-        if R::screens_event(ev, &resolved, unconflicted_state, &sort_context) {
-            let replaced = resolved.get(&key).cloned();
-            deltas.push(ResolutionDelta {
-                event_id: ev.event_id.clone(),
-                accepted: false,
-                key,
-                replaced,
-                phase: ResolvePhase::NonPower,
-            });
-            continue;
-        }
-        let accepted = event_auth_ok(
-            ev,
-            &resolved,
-            IterativeAuthCheck {
-                auth_context,
-                conflicted_events: sort_set,
-                local_auth_cache,
-                create_ev,
-                version,
-                rules,
-            },
-            false,
-        );
-        let replaced = if accepted && decides_key(version, conflicted_keys, &key) {
-            let old = resolved.get(&key).cloned();
-            resolved.insert(key.clone(), ev.event_id.clone());
-            old
-        } else {
-            resolved.get(&key).cloned()
-        };
-        deltas.push(ResolutionDelta {
-            event_id: ev.event_id.clone(),
-            accepted,
-            key: key.clone(),
-            replaced,
-            phase: ResolvePhase::NonPower,
-        });
-    }
 
     // Apply the same final unconflicted-state merge as the main resolver.
     let final_resolved = merge_final_resolved(unconflicted_state.clone(), resolved);

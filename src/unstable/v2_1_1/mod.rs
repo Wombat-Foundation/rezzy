@@ -1,8 +1,8 @@
 //! Experimental V2.1.1 resolver variant (ban-evasion hardening).
 //!
-//! Lineage node: V2.1 → **V2.1.1** → { `msc4242` (V2.2), [`cdo`] (V3) }.
-//! Children derive from their parent's rules and override only what they
-//! change.
+//! Lineage branches: V2.1 → **V2.1.1** → [`cdo`] (V3), and separately
+//! V2.1 → `msc4242` (V2.2). Each node derives from its own parent and
+//! overrides only what it changes.
 //!
 //! A child of stable V2.1. [`V2_1_1`] is a zero-sized [`Rules`] type that
 //! overrides four leaf functions and inherits every other stock behaviour.
@@ -59,31 +59,8 @@ impl Rules for V2_1_1 {
         Some(current.saturating_add(ancestor))
     }
 
-    /// Drops events whose sender is already banned in the resolved state
-    /// (`unconflicted_state` is the fallback membership source). Power events
-    /// are complete before screening, so removing a banned sender's non-power
-    /// events is equivalent to their later authorization failure.
-    fn screens_event<Id, C, K>(
-        ev: &LeanEvent<Id, C, K>,
-        resolved: &SharedState<Id, K>,
-        unconflicted_state: &SharedState<Id, K>,
-        events: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
-    ) -> bool
-    where
-        Id: EventId,
-        C: EventContent,
-        K: StateKey + Ord + Clone + AsRef<str>,
-        for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
-    {
-        let query: &dyn StateKeyDyn = &(M_ROOM_MEMBER, ev.sender.as_str());
-        let member_id = resolved
-            .get(query)
-            .or_else(|| unconflicted_state.get(query));
-        member_id.and_then(|id| events.get_event(id)?.get_membership()) == Some(MEM_BAN)
-    }
-
     fn screen_events<'a, Id, C, K>(
-        events: alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
+        events: &mut alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
         resolved: &SharedState<Id, K>,
         unconflicted_state: &SharedState<Id, K>,
         context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
@@ -94,11 +71,36 @@ impl Rules for V2_1_1 {
         K: StateKey + Ord + Clone + AsRef<str>,
         for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
     {
-        events
-            .into_iter()
-            .filter(|ev| !Self::screens_event(ev, resolved, unconflicted_state, context))
-            .collect()
+        // TODO: this Vec allocates whenever an event is screened, even on the main path that discards it.
+        let mut dropped = alloc::vec::Vec::new();
+        events.retain(|ev| {
+            let banned = sender_is_banned(ev, resolved, unconflicted_state, context);
+            if banned {
+                dropped.push(*ev);
+            }
+            !banned
+        });
+        dropped
     }
+}
+
+pub(crate) fn sender_is_banned<Id, C, K>(
+    event: &LeanEvent<Id, C, K>,
+    resolved: &SharedState<Id, K>,
+    unconflicted_state: &SharedState<Id, K>,
+    events: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
+) -> bool
+where
+    Id: EventId,
+    C: EventContent,
+    K: StateKey + Ord + Clone + AsRef<str>,
+    for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+{
+    let query: &dyn StateKeyDyn = &(M_ROOM_MEMBER, event.sender.as_str());
+    let member_id = resolved
+        .get(query)
+        .or_else(|| unconflicted_state.get(query));
+    member_id.and_then(|id| events.get_event(id)?.get_membership()) == Some(MEM_BAN)
 }
 
 /// Resolves state maps under V2.1.1 rules: a direct call into the
@@ -161,7 +163,7 @@ mod tests {
 
         let screened = |sender: &str| {
             let ev = member_ev("$x", sender, sender, MEM_JOIN);
-            V2_1_1::screens_event(&ev, &resolved, &unconflicted, &events)
+            sender_is_banned(&ev, &resolved, &unconflicted, &events)
         };
         assert!(screened("@bob"));
         assert!(screened("@dave"));
