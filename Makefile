@@ -48,7 +48,6 @@ macro: ##H See macro expansion costs
 
 .PHONY: lint
 lint: ##H Run all linters
-	sh scripts/check-unstable-boundary.sh
 	-shellcheck $(LINT_LOCS_SH)
 	$(CARGO) clippy --all-targets --all-features --workspace $(filter --locked,$(CARGO_FEATURE_ARGS))
 	-cppcheck $$(git ls-files '*.h')

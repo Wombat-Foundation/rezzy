@@ -27,6 +27,7 @@ macro_rules! cases {
     };
 }
 
+mod test_auth;
 mod test_causal;
 mod test_causal_vectors;
 mod test_merkle;
