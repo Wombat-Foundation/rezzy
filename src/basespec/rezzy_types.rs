@@ -697,6 +697,11 @@ pub fn redact_json_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
 ) -> Value {
+    // Fail closed for versions these rules do not recognise: preserve nothing
+    // rather than materializing an empty `content` object.
+    if R::lookup(room_version).is_none() {
+        return Value::Object(crate::json::Object::new());
+    }
     let event_type = value
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)

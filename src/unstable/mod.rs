@@ -68,3 +68,94 @@ macro_rules! with_rules {
         }
     }};
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod stable_hard_cut_tests {
+    use crate::basespec::rezzy_types::{LeanEvent, RedactionRule};
+    use crate::json::{json, Value};
+    use alloc::string::String;
+
+    const EXPERIMENTAL: &[&str] = &[
+        "12.1",
+        "org.matrix.msc4242.12",
+        "org.matrix.msc3389.10",
+        "tk.nutra.cygnus.12",
+        "tk.nutra.cdo.12",
+    ];
+
+    #[test]
+    fn stable_redaction_treats_experimental_ids_as_unknown() {
+        let ev = json!({
+            "type": "m.room.message",
+            "content": {"body": "hi"},
+            "origin": "o",
+        });
+        for id in EXPERIMENTAL {
+            assert_eq!(
+                crate::basespec::rezzy_types::redact_json(&ev, id),
+                json!({}),
+                "stable redaction must fail closed for {id}"
+            );
+            assert_eq!(
+                crate::basespec::rezzy_types::redaction_preserved_keys("m.room.message", id),
+                RedactionRule::None,
+                "stable redaction table must not recognise {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn stable_hashing_rejects_experimental_ids() {
+        let ev = json!({"type": "m.room.message", "content": {"body": "hi"}});
+        for id in EXPERIMENTAL {
+            assert!(
+                crate::basespec::rezzy_types::reference_hash(&ev, id).is_err(),
+                "stable reference hash must reject {id}"
+            );
+            assert!(
+                crate::basespec::rezzy_types::compute_content_hash(&ev, id).is_err(),
+                "stable content hash must reject {id}"
+            );
+            assert!(
+                crate::basespec::rezzy_types::verify_content_hash(&ev, id).is_err(),
+                "stable verification must reject {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn stable_parsing_and_ingest_reject_experimental_ids() {
+        let ev: LeanEvent<String, Value, String> = LeanEvent {
+            event_id: "$e".into(),
+            event_type: "m.room.message".into(),
+            sender: "@a:example.com".into(),
+            content: json!({"body": "hi"}),
+            ..Default::default()
+        };
+        for id in EXPERIMENTAL {
+            assert!(
+                ev.validate_syntactic(id).is_err(),
+                "stable syntactic validation must reject {id}"
+            );
+            assert!(
+                crate::ingest_events(&[], id, None).is_err(),
+                "stable ingest must reject {id}"
+            );
+        }
+
+        // Deriving an event id needs the version's hash rules, which stable
+        // parsing does not have for an experimental id.
+        let raw = json!({
+            "type": "m.room.message",
+            "sender": "@a:example.com",
+            "content": {"body": "hi"},
+        });
+        for id in EXPERIMENTAL {
+            assert!(
+                LeanEvent::from_value(&raw, Some(id)).is_err(),
+                "stable parsing must reject {id}"
+            );
+        }
+    }
+}
