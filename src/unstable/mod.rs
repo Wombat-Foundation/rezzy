@@ -61,10 +61,11 @@ macro_rules! with_rules {
                 let $r = $crate::unstable::msc4242::V2_2;
                 $body
             }
-            _ => {
+            _ if __version.is_stable() => {
                 let $r = $crate::basespec::rules::Stable;
                 $body
             }
+            other => panic!("with_rules!: no rules type for version {other}"),
         }
     }};
 }

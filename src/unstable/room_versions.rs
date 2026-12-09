@@ -172,7 +172,7 @@ mod tests {
         // Its relation-preserving table is a rules override, not row data.
         assert_eq!(
             <crate::unstable::msc3389::Msc3389 as crate::basespec::rules::Rules>::redaction_rule(
-                "org.matrix.msc3389.10",
+                spec,
                 crate::basespec::event_types::M_ROOM_MESSAGE,
             ),
             crate::unstable::msc3389::msc3389_redaction_rule(

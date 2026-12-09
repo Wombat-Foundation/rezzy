@@ -29,10 +29,10 @@ impl crate::basespec::rules::Rules for V2_2 {
     /// The State DAG wire format replaces `auth_events` with
     /// `prev_state_events`; redaction must keep it so signed events survive
     /// with their hashes/signatures intact.
-    fn redact_top_level(value: &crate::json::Value, room_version: &str) -> crate::json::Object {
-        let Some(spec) = Self::lookup(room_version) else {
-            return crate::json::Object::new();
-        };
+    fn redact_top_level(
+        value: &crate::json::Value,
+        spec: &crate::basespec::room_versions::RoomVersionSpec,
+    ) -> crate::json::Object {
         let mut out = crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec);
         if let Some(prev_state_events) = value.get("prev_state_events") {
             out.insert(
@@ -43,7 +43,7 @@ impl crate::basespec::rules::Rules for V2_2 {
         out
     }
 
-    fn preserves_state_dag_edges(_room_version: &str) -> bool {
+    fn preserves_state_dag_edges() -> bool {
         true
     }
 

@@ -392,7 +392,9 @@ pub fn redaction_preserved_keys_with_rules<R: crate::basespec::rules::Rules>(
     event_type: &str,
     room_version: &str,
 ) -> RedactionRule {
-    R::redaction_rule(room_version, event_type)
+    R::lookup(room_version).map_or(RedactionRule::None, |spec| {
+        R::redaction_rule(spec, event_type)
+    })
 }
 
 /// Derives the redaction rule for `event_type` from a declarative redaction
@@ -505,7 +507,10 @@ pub fn split_redaction_content_with_rules<R: crate::basespec::rules::Rules>(
     event_type: &str,
     room_version: &str,
 ) -> (Value, Value) {
-    split_redaction_content_with_rule(content, R::redaction_rule(room_version, event_type))
+    let rule = R::lookup(room_version).map_or(RedactionRule::None, |spec| {
+        R::redaction_rule(spec, event_type)
+    });
+    split_redaction_content_with_rule(content, rule)
 }
 
 fn split_redaction_content_with_rule(content: &Value, rule: RedactionRule) -> (Value, Value) {
@@ -601,9 +606,13 @@ fn redact_content(content: &Value, rule: RedactionRule) -> Value {
 #[cfg(test)]
 #[must_use]
 fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
-    <crate::basespec::rules::Stable as crate::basespec::rules::Rules>::redact_top_level(
-        value,
-        room_version,
+    crate::basespec::room_versions::lookup(room_version).map_or_else(
+        crate::json::Object::new,
+        |spec| {
+            <crate::basespec::rules::Stable as crate::basespec::rules::Rules>::redact_top_level(
+                value, spec,
+            )
+        },
     )
 }
 
@@ -699,15 +708,15 @@ pub fn redact_json_with_rules<R: crate::basespec::rules::Rules>(
 ) -> Value {
     // Fail closed for versions these rules do not recognise: preserve nothing
     // rather than materializing an empty `content` object.
-    if R::lookup(room_version).is_none() {
+    let Some(spec) = R::lookup(room_version) else {
         return Value::Object(crate::json::Object::new());
-    }
+    };
     let event_type = value
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let rule = R::redaction_rule(room_version, event_type);
-    let mut out = R::redact_top_level(value, room_version);
+    let rule = R::redaction_rule(spec, event_type);
+    let mut out = R::redact_top_level(value, spec);
     let content = out
         .get(crate::basespec::event_types::FIELD_CONTENT)
         .map_or_else(
@@ -770,7 +779,7 @@ pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
             "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
         ));
     }
-    if !R::base_reference_hash_allowed(room_version) {
+    if !R::base_reference_hash_allowed() {
         return Err(alloc::format!(
             "no base reference hash for room version {room_version}: the room's overlay owns the hashing rules"
         ));
@@ -1159,13 +1168,12 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let rule = R::redaction_rule(room_version, event_type);
-    let preserves_state_dag_edges = R::preserves_state_dag_edges(room_version);
+    let preserves_state_dag_edges = R::preserves_state_dag_edges();
     match R::lookup(room_version) {
         Some(spec) => write_redacted_canonical_impl(
             out,
             value,
-            rule,
+            R::redaction_rule(spec, event_type),
             spec_is_v12_or_later(spec),
             preserves_state_dag_edges,
             spec_is_v11_or_later(spec),
@@ -1174,7 +1182,7 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
         None => write_redacted_canonical_impl(
             out,
             value,
-            rule,
+            RedactionRule::None,
             false,
             preserves_state_dag_edges,
             false,
@@ -3497,7 +3505,7 @@ impl LeanEvent<String, Value, String> {
             M_ROOM_REDACTION,
         };
 
-        let preserves_state_dag_edges = room_version.is_some_and(R::preserves_state_dag_edges);
+        let preserves_state_dag_edges = R::preserves_state_dag_edges();
         if preserves_state_dag_edges && value.get(FIELD_AUTH_EVENTS).is_some() {
             return Err(String::from(
                 "auth_events is not permitted in MSC4242 events; use prev_state_events",

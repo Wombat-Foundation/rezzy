@@ -19,7 +19,10 @@ impl crate::basespec::rules::Rules for Msc3389 {
         crate::unstable::room_versions::lookup_any(room_version)
     }
 
-    fn redaction_rule(_room_version: &str, event_type: &str) -> RedactionRule {
+    fn redaction_rule(
+        _spec: &crate::basespec::room_versions::RoomVersionSpec,
+        event_type: &str,
+    ) -> RedactionRule {
         msc3389_redaction_rule(event_type)
     }
 }

@@ -38,7 +38,7 @@ impl Rules for Cygnus {
 
     /// Cygnus's overlay owns the redaction whitelist for hashing, so the stock
     /// reference-hash pipeline must not run on its events.
-    fn base_reference_hash_allowed(_room_version: &str) -> bool {
+    fn base_reference_hash_allowed() -> bool {
         false
     }
 

@@ -59,26 +59,19 @@ pub trait Rules: Copy {
         crate::basespec::room_versions::Overlays::NONE
     }
 
-    /// The content-redaction table for `event_type` under `room_version`.
+    /// The content-redaction table for `event_type` under the resolved row.
     ///
     /// The stock implementation derives the table from the row's declarative
     /// redaction profile. A version whose redaction differs from its declared
     /// profile overrides this whole operation, so no stock redaction code
-    /// branches on that version.
+    /// branches on that version. The row is resolved once at the edge; this
+    /// hook never parses or dispatches on a version string.
     #[must_use]
     fn redaction_rule(
-        room_version: &str,
+        spec: &crate::basespec::room_versions::RoomVersionSpec,
         event_type: &str,
     ) -> crate::basespec::rezzy_types::RedactionRule {
-        Self::lookup(room_version).map_or(
-            crate::basespec::rezzy_types::RedactionRule::None,
-            |spec| {
-                crate::basespec::rezzy_types::redaction_rule_for_profile(
-                    spec.rules.redaction,
-                    event_type,
-                )
-            },
-        )
+        crate::basespec::rezzy_types::redaction_rule_for_profile(spec.rules.redaction, event_type)
     }
 
     /// Rebuilds the preserved top-level fields of a redacted event.
@@ -87,17 +80,19 @@ pub trait Rules: Copy {
     /// version that carries extra top-level fields on the wire overrides the
     /// whole operation and adds them to the stock result.
     #[must_use]
-    fn redact_top_level(value: &crate::json::Value, room_version: &str) -> crate::json::Object {
-        Self::lookup(room_version).map_or_else(crate::json::Object::new, |spec| {
-            crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec)
-        })
+    fn redact_top_level(
+        value: &crate::json::Value,
+        spec: &crate::basespec::room_versions::RoomVersionSpec,
+    ) -> crate::json::Object {
+        crate::basespec::rezzy_types::redact_top_level_for_spec(value, spec)
     }
 
     /// Whether a redacted event keeps the State DAG's `prev_state_events`.
     ///
     /// State-DAG rules override this; every other version inherits `false`.
+    /// This is a property of the rules type, so it needs no version argument.
     #[must_use]
-    fn preserves_state_dag_edges(_room_version: &str) -> bool {
+    fn preserves_state_dag_edges() -> bool {
         false
     }
 
@@ -107,7 +102,7 @@ pub trait Rules: Copy {
     /// whole operation and returns `false`, so the stock hash never runs on
     /// its events.
     #[must_use]
-    fn base_reference_hash_allowed(_room_version: &str) -> bool {
+    fn base_reference_hash_allowed() -> bool {
         true
     }
 
