@@ -81,6 +81,24 @@ impl Rules for V2_1_1 {
             .or_else(|| unconflicted_state.get(query));
         member_id.and_then(|id| events.get_event(id)?.get_membership()) == Some(MEM_BAN)
     }
+
+    fn screen_events<'a, Id, C, K>(
+        events: alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
+        resolved: &SharedState<Id, K>,
+        unconflicted_state: &SharedState<Id, K>,
+        context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
+    ) -> alloc::vec::Vec<&'a LeanEvent<Id, C, K>>
+    where
+        Id: EventId,
+        C: EventContent,
+        K: StateKey + Ord + Clone + AsRef<str>,
+        for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+    {
+        events
+            .into_iter()
+            .filter(|ev| !Self::screens_event(ev, resolved, unconflicted_state, context))
+            .collect()
+    }
 }
 
 /// Resolves state maps under V2.1.1 rules: a direct call into the

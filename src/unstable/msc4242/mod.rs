@@ -109,6 +109,31 @@ impl crate::basespec::rules::Rules for V2_2 {
     {
         crate::unstable::v2_1_1::V2_1_1::screens_event(ev, resolved, unconflicted_state, events)
     }
+
+    fn screen_events<'a, Id, C, K>(
+        events: alloc::vec::Vec<&'a crate::basespec::rezzy_types::LeanEvent<Id, C, K>>,
+        resolved: &crate::state::at::SharedState<Id, K>,
+        unconflicted_state: &crate::state::at::SharedState<Id, K>,
+        context: &impl crate::basespec::rezzy_types::EventProvider<
+            Id,
+            C,
+            crate::basespec::rezzy_types::LeanEvent<Id, C, K>,
+        >,
+    ) -> alloc::vec::Vec<&'a crate::basespec::rezzy_types::LeanEvent<Id, C, K>>
+    where
+        Id: crate::basespec::rezzy_types::EventId,
+        C: crate::basespec::rezzy_types::EventContent,
+        K: crate::basespec::rezzy_types::StateKey + Ord + Clone + AsRef<str>,
+        for<'q> (crate::basespec::event_types::EventType, K):
+            core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+    {
+        crate::unstable::v2_1_1::V2_1_1::screen_events(
+            events,
+            resolved,
+            unconflicted_state,
+            context,
+        )
+    }
 }
 
 /// Resolves the state immediately before `event` using the V2.2 State-DAG

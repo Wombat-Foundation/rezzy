@@ -1045,10 +1045,12 @@ where
         version,
     );
 
-    let non_power_list: Vec<&LeanEvent<Id, C, K>> = non_power_events
-        .values()
-        .filter(|ev| !R::screens_event(ev, &resolved, unconflicted_state, &sort_context))
-        .collect();
+    let non_power_list = R::screen_events(
+        non_power_events.values().collect(),
+        &resolved,
+        unconflicted_state,
+        &sort_context,
+    );
     apply_non_power_phase(
         non_power_list,
         &mainline,

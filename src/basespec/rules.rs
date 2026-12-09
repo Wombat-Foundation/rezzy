@@ -215,6 +215,22 @@ pub trait Rules: Copy {
     {
         false
     }
+
+    /// Non-power events that survive screening; stock keeps all of them.
+    fn screen_events<'a, Id, C, K>(
+        events: alloc::vec::Vec<&'a LeanEvent<Id, C, K>>,
+        _resolved: &SharedState<Id, K>,
+        _unconflicted_state: &SharedState<Id, K>,
+        _context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
+    ) -> alloc::vec::Vec<&'a LeanEvent<Id, C, K>>
+    where
+        Id: EventId,
+        C: EventContent,
+        K: StateKey + Ord + Clone + AsRef<str>,
+        for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
+    {
+        events
+    }
 }
 
 /// Stock behaviour: V2.1 and everything stable below it.
