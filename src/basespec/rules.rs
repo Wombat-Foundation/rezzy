@@ -74,13 +74,14 @@ pub trait Rules: Copy {
     }
 
     /// Auth-chain edges used by auth-chain traversal.
-    fn auth_chain_events<'a, Id>(_auth_events: &'a [Id]) -> &'a [Id] {
-        _auth_events
+    fn auth_chain_events<Id>(auth_events: &[Id]) -> &[Id] {
+        auth_events
     }
 
     /// Dependency edges used by state resolution.
-    fn dag_edges<'a, Id>(_auth_events: &'a [Id], _prev_state_events: &'a [Id]) -> &'a [Id] {
-        _auth_events
+    fn dag_edges<'a, Id>(auth_events: &'a [Id], prev_state_events: &'a [Id]) -> &'a [Id] {
+        let _ = prev_state_events;
+        auth_events
     }
 
     /// Whether the local-auth event may stand in for a key the resolved state

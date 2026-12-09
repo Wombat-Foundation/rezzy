@@ -14,7 +14,7 @@
 
 //! Unit tests for MSC4242 (State Res V2.2) State DAG library primitives.
 
-use rezzy::auth::{check_auth_with_context, RoomState};
+use rezzy::auth::RoomState;
 use rezzy::basespec::event_types::{
     EventType, M_ROOM_CREATE, M_ROOM_JOIN_RULES, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS,
 };
@@ -1207,12 +1207,18 @@ fn test_v2_2_derives_auth_from_single_state_parent_citation() {
 
     let room_state = room_state_from_shared(&state_before, &events);
 
-    let result = check_auth_with_context(
+    let result = rezzy::auth::check_auth_with_context_and_overlays_with_rules::<
+        rezzy::unstable::msc4242::V2_2,
+        _,
+        _,
+        _,
+    >(
         &authorized_bob_join,
         &room_state,
         rezzy::unstable::msc4242::VERSION,
         None,
         Some(&events),
+        rezzy::basespec::room_versions::Overlays::NONE,
     );
     assert!(
         result.is_ok(),
@@ -1396,12 +1402,18 @@ fn authorise_against_dag(
     let mut authorised = event.clone();
     authorised.auth_events = derived;
     let room_state = room_state_from_shared(&state_before, events);
-    let verdict = check_auth_with_context(
+    let verdict = rezzy::auth::check_auth_with_context_and_overlays_with_rules::<
+        rezzy::unstable::msc4242::V2_2,
+        _,
+        _,
+        _,
+    >(
         &authorised,
         &room_state,
         rezzy::unstable::msc4242::VERSION,
         None,
         Some(events),
+        rezzy::basespec::room_versions::Overlays::NONE,
     );
     (state_before, verdict)
 }

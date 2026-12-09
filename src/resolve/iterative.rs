@@ -1072,8 +1072,8 @@ where
     merge_final_resolved(unconflicted_state.clone(), resolved)
 }
 
-pub(crate) fn apply_non_power_phase<'a, Id, C, K, S1, S2, R: Rules>(
-    mut non_power_list: Vec<&'a LeanEvent<Id, C, K>>,
+pub(crate) fn apply_non_power_phase<Id, C, K, S1, S2, R: Rules>(
+    mut non_power_list: Vec<&LeanEvent<Id, C, K>>,
     mainline: &[Id],
     sort_context: &impl EventProvider<Id, C, LeanEvent<Id, C, K>>,
     version: StateResVersion,

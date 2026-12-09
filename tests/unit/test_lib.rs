@@ -3375,7 +3375,7 @@ fn test_types_validate_syntactic() {
         Err("event_id exceeds maximum allowed length of 255 bytes")
     );
     assert_eq!(
-        ev.validate_syntactic("12.1"),
+        validate_any(&ev, "12.1"),
         Err("event_id exceeds maximum allowed length of 255 bytes")
     );
     assert_eq!(
@@ -3417,9 +3417,8 @@ fn test_types_validate_syntactic_accepts_historical_sender_localparts(room_versi
         ..Default::default()
     };
 
-    let outcome = ev
-        .validate_syntactic(room_version)
-        .expect("uppercase sender must be accepted, not rejected");
+    let outcome =
+        validate_any(&ev, room_version).expect("uppercase sender must be accepted, not rejected");
     assert_eq!(
         outcome.warnings,
         vec![rezzy::basespec::warnings::Warning::CompatibilityMxid {
@@ -3432,20 +3431,18 @@ fn test_types_validate_syntactic_accepts_historical_sender_localparts(room_versi
     assert_eq!(outcome.warnings[0].code(), "W003_COMPATIBILITY_MXID");
 
     ev.sender = "@\u{00e9}lodie:example.com".to_string();
-    let outcome = ev
-        .validate_syntactic(room_version)
-        .expect("Unicode sender must be accepted");
+    let outcome = validate_any(&ev, room_version).expect("Unicode sender must be accepted");
     assert_eq!(outcome.warnings.len(), 1);
 
     ev.sender = "@:example.com".to_string();
     assert!(
-        ev.validate_syntactic(room_version).is_ok(),
+        validate_any(&ev, room_version).is_ok(),
         "empty historical localpart must be accepted"
     );
 
     ev.sender = "@alice\0:example.com".to_string();
     assert!(
-        ev.validate_syntactic(room_version).is_err(),
+        validate_any(&ev, room_version).is_err(),
         "NUL is never legal in an MXID localpart"
     );
 }
@@ -7801,4 +7798,24 @@ fn cygnus_validate_syntactic_accepts_principals_and_rejects_base_reference_hash(
     event.sender = "@alice:example.com".into();
     assert!(event.validate_syntactic("tk.nutra.cygnus.12").is_err());
     assert!(reference_hash(&create, "tk.nutra.cygnus.12").is_err());
+}
+
+/// Syntactic validation under whichever rules the room version selects.
+fn validate_any(
+    ev: &LeanEvent,
+    room_version: &str,
+) -> Result<rezzy::basespec::warnings::Outcome<(), String>, &'static str> {
+    let Some(v) = rezzy::StateResVersion::from_room_version(room_version) else {
+        return validate_any(ev, room_version);
+    };
+    rezzy::with_rules!(v, r => {
+        fn run<R: rezzy::basespec::rules::Rules>(
+            _: R,
+            ev: &LeanEvent,
+            rv: &str,
+        ) -> Result<rezzy::basespec::warnings::Outcome<(), String>, &'static str> {
+            ev.validate_syntactic_with_rules::<R>(rv)
+        }
+        run(r, ev, room_version)
+    })
 }

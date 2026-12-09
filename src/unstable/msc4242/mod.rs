@@ -43,7 +43,7 @@ impl crate::basespec::rules::Rules for V2_2 {
         prev_state_events
     }
 
-    fn auth_chain_events<'a, Id>(_auth_events: &'a [Id]) -> &'a [Id] {
+    fn auth_chain_events<Id>(_auth_events: &[Id]) -> &[Id] {
         &[]
     }
 

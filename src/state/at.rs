@@ -214,7 +214,7 @@ where
         candidate_event_type: &ev.event_type,
     };
 
-    crate::auth::check_auth(ev, &overlay, version, None).is_ok()
+    crate::auth::check_auth_with_rules::<R, _>(ev, &overlay, version, None).is_ok()
 }
 
 /// Merges an event into a local auth map if it is an auth event (e.g. power levels, join rules).
@@ -546,7 +546,6 @@ impl<'a, Id, C, Q: ?Sized, S, K> StreamingInputs<'a, Id, C, Q, S, K> {
 /// Deduplicates `target_event_ids` against `events_map`, builds the dense ancestor
 /// index, and flags which indexed nodes are targets. Invokes `f` with the index and
 /// target mask; returns `None` when none of the requested targets are present.
-
 impl<'a, Id, C, Q: ?Sized, S, K, R> StreamingInputs<'a, Id, C, Q, S, K, R> {
     /// Like [`StreamingInputs::new`], under explicit version rules.
     #[must_use]

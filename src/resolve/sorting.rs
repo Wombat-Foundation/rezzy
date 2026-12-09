@@ -900,7 +900,7 @@ mod tests {
 
         // First call: populates cache for PL2 → Some(PL1), PL1 → Some(PL0), PL0 → None
         let mut cache = FastMap::default();
-        let ml1 = build_mainline_with_cache(
+        let ml1 = build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
             &resolved,
             &ctx,
             &mut cache,
@@ -911,7 +911,7 @@ mod tests {
         assert_eq!(cache.len(), 3, "all 3 PL events must be cached");
 
         // Second call: hits cache immediately for PL2 → skips BFS
-        let ml2 = build_mainline_with_cache(
+        let ml2 = build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
             &resolved,
             &ctx,
             &mut cache,

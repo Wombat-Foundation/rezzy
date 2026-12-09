@@ -51,6 +51,10 @@ macro_rules! with_rules {
                 let $r = $crate::unstable::v2_1_1::V2_1_1;
                 $body
             }
+            "V3" => {
+                let $r = $crate::unstable::v2_1_1::cdo::V3;
+                $body
+            }
             "V2_2" => {
                 let $r = $crate::unstable::msc4242::V2_2;
                 $body

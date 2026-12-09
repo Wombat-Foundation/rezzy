@@ -4045,7 +4045,7 @@ mod index_by_event_id_tests {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod dag_node_rules_tests {
     use super::*;
-    use crate::basespec::rules::{Rules, Stable};
+    use crate::basespec::rules::Stable;
 
     struct DualStorageNode {
         event_id: String,
@@ -4087,7 +4087,7 @@ mod dag_node_rules_tests {
         );
         assert_eq!(
             node.auth_chain_events_with_rules::<crate::unstable::msc4242::V2_2>(),
-            &[] as &[String]
+            <&[String]>::default()
         );
     }
 }

@@ -816,7 +816,6 @@ where
 #[must_use]
 pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,
-
     base_state_index: usize,
     state_maps: &[SharedState<Id, K>],
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
@@ -1053,7 +1052,6 @@ where
 #[must_use]
 pub fn resolve_state_maps_lazy_with_diff_with<R: crate::basespec::rules::Rules, Id, C>(
     rules: R,
-
     state_maps: &[SharedState<Id>],
     provider: &impl crate::basespec::rezzy_types::EventProvider<Id, C>,
     precomputed_auth_diff: Option<impl IntoIterator<Item = Id>>,

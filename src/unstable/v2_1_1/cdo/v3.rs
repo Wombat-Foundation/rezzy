@@ -376,7 +376,7 @@ where
     K: StateKey,
     for<'a> (alloc::string::String, K): Borrow<dyn crate::auth::StateKeyDyn + 'a>,
 {
-    crate::auth::check_auth(
+    crate::auth::check_auth_with_rules::<crate::unstable::v2_1_1::cdo::V3, _>(
         event,
         branch_auth,
         crate::unstable::v2_1_1::cdo::VERSION,

@@ -22,3 +22,25 @@ use crate::basespec::rezzy_types::StateResVersion;
 /// The V3 (certified causal governance) resolver version: V2.1.1 without
 /// transitive traversal, resolved by its own dedicated resolver.
 pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive("V3");
+
+/// V3 rules: inherit V2.1.1 behavior and admit only the V3 version.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V3;
+
+impl crate::basespec::rules::Rules for V3 {
+    fn admits(version: StateResVersion) -> bool {
+        version.name() == VERSION.name()
+    }
+
+    fn local_auth_allowed(query: crate::basespec::rules::LocalAuthQuery) -> bool {
+        crate::unstable::v2_1_1::V2_1_1::local_auth_allowed(query)
+    }
+
+    fn parent_traversal_depth(current: usize) -> Option<usize> {
+        crate::unstable::v2_1_1::V2_1_1::parent_traversal_depth(current)
+    }
+
+    fn cached_ancestor_depth(current: usize, ancestor: usize) -> Option<usize> {
+        crate::unstable::v2_1_1::V2_1_1::cached_ancestor_depth(current, ancestor)
+    }
+}
