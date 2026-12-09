@@ -45,7 +45,7 @@ fn resolve_and_get_state(fixture_path: &str, version: StateResVersion) -> HashMa
         version,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    )));
+    ))).expect("supported resolver version");
     resolved
         .into_iter()
         .map(|((t, sk), eid)| (format!("{t}|{sk}"), eid))

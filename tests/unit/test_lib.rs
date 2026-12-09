@@ -3073,6 +3073,7 @@ fn resolve_sort(
             &String::new(),
         ),
     ))
+    .expect("supported resolver version")
 }
 
 /// [`resolve_sort`] with per-event [`rezzy::ResolutionDelta`] tracking.
@@ -3095,6 +3096,7 @@ fn resolve_sort_with_deltas(
         ),
         rezzy::ResolveOptions::new(None, None),
     ))
+    .expect("supported resolver version")
 }
 
 /// Implements the boilerplate `EventLike` accessors (fixed `m.room.message`
@@ -7172,7 +7174,7 @@ fn test_msc4297_problem_b_resolve_state_maps_parity() {
 
     // Path A: resolve_state_maps (new library API)
     let state_maps = vec![state_eve.clone(), state_zara.clone()];
-    let resolved_api = rezzy::with_rules!(rezzy::StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&state_maps, &events_map, rezzy::StateResVersion::V2_1));
+    let resolved_api = rezzy::with_rules!(rezzy::StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&state_maps, &events_map, rezzy::StateResVersion::V2_1)).expect("supported resolver version");
 
     // Path B: manual partition + subgraph + resolve_iterative_sort (old binary path)
     let (unconflicted, conflicted_ids) =
@@ -7448,10 +7450,10 @@ fn test_performance_and_correctness_dense_bifurcations() {
 
     // ── Correctness: determinism ──
     let start = std::time::Instant::now();
-    let resolved_v2 = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2));
+    let resolved_v2 = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2)).expect("supported resolver version");
     let dur_v2 = start.elapsed();
 
-    let resolved_v2_again = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2));
+    let resolved_v2_again = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2)).expect("supported resolver version");
     assert_eq!(
         resolved_v2, resolved_v2_again,
         "V2 resolution must be deterministic"
@@ -7459,7 +7461,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
 
     // ── Correctness: V2.1 ──
     let start = std::time::Instant::now();
-    let resolved_v2_1 = rezzy::with_rules!(rezzy::StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2_1));
+    let resolved_v2_1 = rezzy::with_rules!(rezzy::StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2_1)).expect("supported resolver version");
     let dur_v2_1 = start.elapsed();
 
     // Both must have create event
@@ -7489,11 +7491,13 @@ fn test_performance_and_correctness_dense_bifurcations() {
 
     // ── Correctness: V2.1.1 (CDO filtering) ──
     let start = std::time::Instant::now();
-    let resolved_v2_1_1 = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
-        &fork_state_maps,
-        &events_map,
-        rezzy::unstable::v2_1_1::VERSION,
-    ));
+    let resolved_v2_1_1 =
+        rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
+            &fork_state_maps,
+            &events_map,
+            rezzy::unstable::v2_1_1::VERSION,
+        ))
+        .expect("supported resolver version");
     let dur_v2_1_1 = start.elapsed();
 
     assert!(
@@ -7505,11 +7509,13 @@ fn test_performance_and_correctness_dense_bifurcations() {
         "V2.1.1 must have power_levels"
     );
 
-    let resolved_v2_1_1_again = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
-        &fork_state_maps,
-        &events_map,
-        rezzy::unstable::v2_1_1::VERSION,
-    ));
+    let resolved_v2_1_1_again =
+        rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
+            &fork_state_maps,
+            &events_map,
+            rezzy::unstable::v2_1_1::VERSION,
+        ))
+        .expect("supported resolver version");
     assert_eq!(
         resolved_v2_1_1, resolved_v2_1_1_again,
         "V2.1.1 must be deterministic"
@@ -7795,4 +7801,5 @@ fn validate_any(
         }
         run(r, ev, room_version)
     })
+    .expect("supported resolver version")
 }

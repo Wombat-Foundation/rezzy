@@ -241,7 +241,7 @@ fn run_streaming(
                 on_target(id, update);
                 Ok(())
             })
-    )
+    ).expect("supported resolver version")
     .is_ok();
 
     (resolved_state_at, completed)
@@ -312,7 +312,7 @@ fn cross_check_merges(
             println!("  skipping: parent state references unknown event {missing}");
             continue;
         }
-        let resolved = rezzy::with_rules!(version, r => rezzy::resolve_state_maps_with(r,&parent_maps, lean_events, version));
+        let resolved = rezzy::with_rules!(version, r => rezzy::resolve_state_maps_with(r,&parent_maps, lean_events, version)).expect("supported resolver version");
         let jr = resolved.get(&(
             rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
             String::new(),

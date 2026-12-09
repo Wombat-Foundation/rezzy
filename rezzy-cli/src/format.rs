@@ -1191,6 +1191,7 @@ fn prepare_timeline_events(ctx: &FormattingContext<'_>) -> Vec<LeanEvent> {
                         &mut resolve_caches,
                     )
                 )
+                .expect("supported resolver version")
                 .iter()
                 .filter_map(|((event_type, state_key), event_id)| {
                     ctx.events_map.get(event_id).map(|event| {

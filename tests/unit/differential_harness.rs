@@ -341,7 +341,7 @@ fn resolve(p: &Problem, version: StateResVersion) -> SharedState {
         version,
         &mut HashMap::new(),
         &String::new(),
-    )))
+    ))).expect("supported resolver version")
 }
 
 /// Differential coverage over the multi-level random DAG generator.

@@ -589,7 +589,8 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
                 states.push(state);
                 Ok(())
             })
-        );
+        )
+        .expect("supported resolver version");
         let (unconflicted, conflicted) =
             rezzy::partition_state_maps(states.iter().map(SharedState::iter), states.len());
         if debug {
@@ -778,7 +779,8 @@ pub fn resolve_parent_states<S: std::hash::BuildHasher>(
             reachability,
             caches,
         )
-    );
+    )
+    .expect("supported resolver version");
     std::sync::Arc::new(resolved)
 }
 
@@ -900,7 +902,7 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
         version,
         &mut pl_cache,
         &String::new(),
-    )));
+    ))).expect("supported resolver version");
 
     let duration = start.elapsed();
     (final_state_map, duration)
@@ -1126,7 +1128,7 @@ mod tests {
         events: &HashMap<String, LeanEvent>,
     ) -> ResolvedState {
         let bare: Vec<ResolvedState> = parents.iter().map(|s| s.as_ref().clone()).collect();
-        rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&bare, events, StateResVersion::V2_1))
+        rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&bare, events, StateResVersion::V2_1)).expect("supported resolver version")
     }
 
     fn resolve_indexed(

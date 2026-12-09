@@ -369,7 +369,8 @@ where
             r => crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys_rules(
                 r, inputs
             )
-        );
+        )
+        .expect("supported resolver version");
     }
 
     let original_conflicted_keys = crate::resolve::iterative::prepare_conflicted_and_keys(

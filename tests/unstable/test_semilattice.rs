@@ -198,7 +198,8 @@ fn test_supplemental_key_resolution_by_version(version: StateResVersion) {
                 &conflicted_keys,
             ),
         )
-    );
+    )
+    .expect("supported resolver version");
 
     let topic_key = topic_key();
     assert_eq!(
@@ -232,7 +233,7 @@ fn test_lattice_fold_parity_with_iterative() {
         StateResVersion::V2,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    )));
+    ))).expect("supported resolver version");
 
     // Lattice and iterative should agree on the topic winner
     let topic_key = topic_key();

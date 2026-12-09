@@ -87,7 +87,7 @@ fn test_resolve_merge_fast_path_hashed_mismatch() {
         &mut global_auth_cache,
         rezzy::unstable::v2_1_1::VERSION,
         &String::new(),
-    ));
+    )).expect("supported resolver version");
 
     // Verify member state: join_event_2 wins
     let val_member = merged.state.get(&(

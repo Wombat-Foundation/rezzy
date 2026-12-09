@@ -48,11 +48,14 @@ impl core::fmt::Display for UnsupportedVersion {
     }
 }
 
-/// Like [`with_rules!`], but an unknown version is an `Err` instead of a panic.
+/// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
+/// value for `$version` and returns `Ok(body)`; an unknown version is an `Err`.
 ///
-/// Each arm is a separate instantiation of `$body`; the value is wrapped in `Ok`.
+/// Each arm is a separate instantiation of `$body`. This is the one place a
+/// runtime version value is mapped to a rules type; it belongs to callers at
+/// the edge (CLI, tests), never to resolver code.
 #[macro_export]
-macro_rules! try_with_rules {
+macro_rules! with_rules {
     ($version:expr, $r:ident => $body:expr) => {{
         let __version: $crate::StateResVersion = $version;
         match __version.name() {
@@ -75,21 +78,6 @@ macro_rules! try_with_rules {
             other => Err($crate::unstable::UnsupportedVersion(other)),
         }
     }};
-}
-
-/// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
-/// value for `$version`; panics on an unknown version (see [`try_with_rules!`]).
-///
-/// This is the one place a runtime version value is mapped to a rules type; it
-/// belongs to callers at the edge (CLI, tests), never to resolver code.
-#[macro_export]
-macro_rules! with_rules {
-    ($version:expr, $r:ident => $body:expr) => {
-        match $crate::try_with_rules!($version, $r => $body) {
-            Ok(value) => value,
-            Err(error) => panic!("with_rules!: {error}"),
-        }
-    };
 }
 
 #[cfg(test)]
@@ -185,7 +173,7 @@ mod stable_hard_cut_tests {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod try_with_rules_tests {
+mod with_rules_tests {
     use crate::StateResVersion;
 
     #[test]
@@ -196,14 +184,14 @@ mod try_with_rules_tests {
             crate::unstable::msc4242::VERSION,
             crate::unstable::v2_1_1::cdo::VERSION,
         ] {
-            assert!(crate::try_with_rules!(version, _r => ()).is_ok());
+            assert!(crate::with_rules!(version, _r => ()).is_ok());
         }
     }
 
     #[test]
     fn unknown_version_is_an_error_not_a_panic() {
         let version = StateResVersion::V2_1.derive("V9_9");
-        let result = crate::try_with_rules!(version, _r => ());
+        let result = crate::with_rules!(version, _r => ());
         assert_eq!(result, Err(crate::unstable::UnsupportedVersion("V9_9")));
     }
 }

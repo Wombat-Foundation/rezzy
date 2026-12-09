@@ -676,13 +676,15 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@creator:x", "M"),
     ]);
 
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
-        &[first.clone(), second.clone()],
-        &events_map,
-        &mut cache,
-        StateResVersion::V2,
-        &String::new(),
-    ));
+    let resolved =
+        rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
+            &[first.clone(), second.clone()],
+            &events_map,
+            &mut cache,
+            StateResVersion::V2,
+            &String::new(),
+        ))
+        .expect("supported resolver version");
     assert!(resolved.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
         String::new()
@@ -705,13 +707,15 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@alice:x", "GHOST2"),
     ]);
 
-    let resolved2 = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
-        &[first2.clone(), second2.clone()],
-        &events_map,
-        &mut cache,
-        StateResVersion::V2,
-        &String::new(),
-    ));
+    let resolved2 =
+        rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
+            &[first2.clone(), second2.clone()],
+            &events_map,
+            &mut cache,
+            StateResVersion::V2,
+            &String::new(),
+        ))
+        .expect("supported resolver version");
     // The ghost members are dropped; only the create key survives.
     assert!(resolved2.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
@@ -751,13 +755,15 @@ fn test_resolve_merge_fast_path_hashed_update_arm() {
     ]);
 
     let mut cache = LocalAuthCache::new(StateResVersion::V2);
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
-        &[first, second],
-        &events_map,
-        &mut cache,
-        StateResVersion::V2,
-        &String::new(),
-    ));
+    let resolved =
+        rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
+            &[first, second],
+            &events_map,
+            &mut cache,
+            StateResVersion::V2,
+            &String::new(),
+        ))
+        .expect("supported resolver version");
     assert_eq!(
         resolved.state.get(&(
             rezzy::basespec::event_types::EventType::from("m.room.topic"),

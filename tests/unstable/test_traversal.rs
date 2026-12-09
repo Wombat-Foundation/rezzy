@@ -28,7 +28,7 @@ fn resolve(
         version,
         &mut HashMap::new(),
         &String::new(),
-    )))
+    ))).expect("supported resolver version")
 }
 
 /// V2.2 power-event ordering uses power level, then `origin_server_ts`, then

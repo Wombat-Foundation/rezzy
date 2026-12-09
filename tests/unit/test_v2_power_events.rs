@@ -188,7 +188,7 @@ fn test_v2_1_membership_power_events_follow_spec() {
 #[test]
 fn test_v2_profile_chain_distinct_timestamps_resolves_to_last() {
     let map = room_with_chain(false);
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2));
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2)).expect("supported resolver version");
     assert_eq!(name_of(&resolved[&bob_key()]), "E");
 }
 
@@ -199,7 +199,7 @@ fn test_v2_profile_chain_distinct_timestamps_resolves_to_last() {
 #[test]
 fn test_v2_profile_chain_tied_timestamps_orders_by_event_id() {
     let map = room_with_chain(true);
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2));
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2)).expect("supported resolver version");
     assert_eq!(resolved.get(&bob_key()).map(|id| name_of(id)), Some("B"));
 }
 
@@ -223,8 +223,8 @@ fn test_v2_lattice_fold_profile_chain_tied_timestamps_orders_by_event_id() {
 #[test]
 fn test_v2_and_v2_1_agree_on_tied_profile_chain() {
     let map = room_with_chain(true);
-    let v2 = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2));
-    let v2_1 = rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2_1));
+    let v2 = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2)).expect("supported resolver version");
+    let v2_1 = rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&fork_states(), &map, StateResVersion::V2_1)).expect("supported resolver version");
     assert_eq!(name_of(&v2[&bob_key()]), name_of(&v2_1[&bob_key()]));
 }
 
@@ -236,7 +236,7 @@ fn test_v2_lazy_profile_chain_tied_timestamps_orders_by_event_id_without_diff() 
         &map,
         None::<Vec<String>>,
         StateResVersion::V2,
-    ));
+    )).expect("supported resolver version");
     assert_eq!(name_of(&resolved[&bob_key()]), "B");
 }
 
@@ -254,7 +254,7 @@ fn test_v2_lazy_profile_chain_tied_timestamps_orders_by_event_id_with_diff() {
             .concat(),
         ),
         StateResVersion::V2,
-    ));
+    )).expect("supported resolver version");
     assert_eq!(resolved.get(&bob_key()).map(|id| name_of(id)), Some("B"));
 }
 
@@ -280,7 +280,7 @@ fn test_v2_auth_difference_power_levels_does_not_overwrite_agreed_key() {
         .auth_events
         .push("$pl_diff".into());
 
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &events, StateResVersion::V2));
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_states(), &events, StateResVersion::V2)).expect("supported resolver version");
     let pl_key = (EventType::from("m.room.power_levels"), String::new());
     assert_eq!(resolved.get(&pl_key), Some(&"$pl".to_string()));
     assert_eq!(resolved.get(&bob_key()).map(|id| name_of(id)), Some("B"));
@@ -356,7 +356,7 @@ fn shared_ancestor_forks() -> Vec<PersistentOrdMap<(EventType, String), String>>
 #[test]
 fn test_v2_shared_auth_ancestor_is_not_in_auth_difference() {
     let map = shared_ancestor_room();
-    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&shared_ancestor_forks(), &map, StateResVersion::V2));
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&shared_ancestor_forks(), &map, StateResVersion::V2)).expect("supported resolver version");
     assert_eq!(resolved.get(&bob_key()).map(String::as_str), Some("$f2"));
 }
 
@@ -368,7 +368,7 @@ fn test_v2_lazy_shared_auth_ancestor_is_not_in_auth_difference() {
         &map,
         None::<Vec<String>>,
         StateResVersion::V2,
-    ));
+    )).expect("supported resolver version");
     assert_eq!(resolved.get(&bob_key()).map(String::as_str), Some("$f2"));
 }
 
@@ -425,11 +425,11 @@ fn resolve_concrete_and_lazy(
     [
         (
             "concrete",
-            rezzy::with_rules!(version, r => rezzy::resolve_state_maps_with(r,states, events, version)),
+            rezzy::with_rules!(version, r => rezzy::resolve_state_maps_with(r,states, events, version)).expect("supported resolver version"),
         ),
         (
             "lazy",
-            rezzy::with_rules!(version, r => rezzy::resolve_state_maps_lazy_with_diff_with(r,states, events, None::<Vec<String>>, version)),
+            rezzy::with_rules!(version, r => rezzy::resolve_state_maps_lazy_with_diff_with(r,states, events, None::<Vec<String>>, version)).expect("supported resolver version"),
         ),
     ]
 }
@@ -620,13 +620,13 @@ fn test_auth_graph_state_difference_matches_computed_diff() {
         ),
     ] {
         let diff = graph_by_insert(&map).state_auth_difference(&forks);
-        let with_graph = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_lazy_with_diff_with(r,&forks, &map, Some(diff), StateResVersion::V2));
+        let with_graph = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_lazy_with_diff_with(r,&forks, &map, Some(diff), StateResVersion::V2)).expect("supported resolver version");
         let computed = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_state_maps_lazy_with_diff_with(r,
             &forks,
             &map,
             None::<Vec<String>>,
             StateResVersion::V2,
-        ));
+        )).expect("supported resolver version");
         assert_eq!(with_graph, computed, "{name}");
     }
 }
