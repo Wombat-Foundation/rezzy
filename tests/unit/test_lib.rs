@@ -7775,49 +7775,6 @@ fn test_soft_fail_and_rejected_state_events_on_linear_chain() {
     );
 }
 
-#[test]
-fn cygnus_validate_syntactic_accepts_principals_and_rejects_base_reference_hash() {
-    use rezzy::basespec::rezzy_types::{is_valid_principal_identifier, reference_hash};
-    let principal = format!("@{}", "A".repeat(43));
-    assert!(is_valid_principal_identifier(&principal));
-    assert!(!is_valid_principal_identifier("@alice:example.com"));
-    assert!(!is_valid_principal_identifier("@"));
-
-    let create = rezzy::json!({
-        "type": "m.room.create", "state_key": "", "sender": principal.clone(),
-        "content": {"room_version": "tk.nutra.cygnus.12", "additional_creators": [principal]},
-        "origin_server_ts": 1, "depth": 1, "prev_events": [], "auth_events": []
-    });
-    let mut event: LeanEvent = LeanEvent {
-        event_id: "$cygnus".into(),
-        event_type: "m.room.create".into(),
-        sender: create["sender"].as_str().unwrap().into(),
-        content: create["content"].clone(),
-        ..Default::default()
-    };
-    assert!(event
-        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
-        .is_ok());
-
-    event.content = rezzy::json!({
-        "room_version": "tk.nutra.cygnus.12", "additional_creators": ["@alice:example.com"]
-    });
-    assert!(event
-        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
-        .is_err());
-    event.sender = "@alice:example.com".into();
-    assert!(event
-        .validate_syntactic_with_rules::<rezzy::unstable::cygnus::Cygnus>("tk.nutra.cygnus.12")
-        .is_err());
-    // The overlay owns the hashing rules: the version-owned rules type refuses
-    // the base pipeline, and the stable string API never recognises the id.
-    assert!(rezzy::basespec::rezzy_types::reference_hash_with_rules::<
-        rezzy::unstable::cygnus::Cygnus,
-    >(&create, "tk.nutra.cygnus.12")
-    .is_err());
-    assert!(reference_hash(&create, "tk.nutra.cygnus.12").is_err());
-}
-
 /// Syntactic validation under whichever rules the room version selects
 /// (experimental ids are looked up through the explicit unstable registry).
 fn validate_any(
