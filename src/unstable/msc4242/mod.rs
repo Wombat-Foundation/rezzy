@@ -90,10 +90,36 @@ impl crate::basespec::rules::Rules for V2_2 {
     }
 }
 
-/// Resolves state maps under V2.2 rules: a direct call into the
+/// Resolves the state immediately before `event` using the V2.2 State-DAG
+/// pipeline. The room version and rules are fixed by this entry point; the
+/// caller does not select a resolver version at runtime.
+///
+/// # Errors
+/// Returns [`dag::StateDagError`] when the State DAG is invalid, incomplete,
+/// cyclic, or cannot be represented by the resolver's ancestor index.
+pub fn resolve_v2_2<Id, C, S, K>(
+    event: &crate::basespec::rezzy_types::LeanEvent<Id, C, K>,
+    events: &crate::HashMap<Id, crate::basespec::rezzy_types::LeanEvent<Id, C, K>, S>,
+    empty_key: &K,
+) -> Result<crate::state::at::SharedState<Id, K>, dag::StateDagError<Id>>
+where
+    Id: crate::basespec::rezzy_types::EventId,
+    C: crate::basespec::rezzy_types::EventContent,
+    K: crate::basespec::rezzy_types::StateKey,
+    S: core::hash::BuildHasher,
+    for<'q> (crate::basespec::event_types::EventType, K):
+        core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    dag::compute_state_before_from_dag(&dag::DagInputs::new(event, events, VERSION, empty_key))
+}
+
+/// Resolves a set of state maps under V2.2 rules: a direct call into the
 /// [`V2_2`] instantiation, with no runtime version dispatch.
+///
+/// This is the state-map half of the V2.2 API; [`resolve_v2_2`] is the
+/// event-and-event-map entry point that exercises the State-DAG pipeline.
 #[must_use]
-pub fn resolve_v2_2<Id, C, S>(
+pub fn resolve_v2_2_state_maps<Id, C, S>(
     state_maps: &[crate::state::at::SharedState<Id>],
     event_context: &crate::HashMap<Id, crate::basespec::rezzy_types::LeanEvent<Id, C>, S>,
 ) -> crate::state::at::SharedState<Id>
@@ -108,14 +134,36 @@ where
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    use super::resolve_v2_2;
     use crate::basespec::rezzy_types::{
         compute_content_hash_for_spec, redact_json_for_spec, redaction_rule_for_spec, RedactionRule,
     };
+    use alloc::string::String;
 
     const V: &str = "org.matrix.msc4242.12";
 
     fn spec() -> &'static crate::basespec::room_versions::RoomVersionSpec {
         crate::unstable::room_versions::lookup_any(V).expect("msc4242 row")
+    }
+
+    #[test]
+    fn resolve_v2_2_create_has_empty_before_state() {
+        let create: crate::LeanEvent<String, crate::json::Value, String> = crate::LeanEvent {
+            event_id: "$create".into(),
+            event_type: crate::basespec::event_types::M_ROOM_CREATE.into(),
+            state_key: Some(String::new()),
+            sender: "@admin:example.com".into(),
+            content: crate::json::json!({
+                "room_version": "org.matrix.msc4242.12",
+                "creator": "@admin:example.com"
+            }),
+            ..Default::default()
+        };
+        let events: crate::HashMap<String, crate::LeanEvent<String, crate::json::Value, String>> =
+            crate::HashMap::new();
+        let empty_key = String::new();
+        let state = resolve_v2_2(&create, &events, &empty_key).expect("create has no ancestors");
+        assert!(state.is_empty());
     }
 
     #[test]
