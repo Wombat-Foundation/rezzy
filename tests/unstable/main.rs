@@ -33,6 +33,7 @@ mod test_causal_vectors;
 mod test_merkle;
 mod test_room_version_rules;
 mod test_semilattice;
+mod test_state_at;
 mod test_state_dag;
 mod test_traversal;
 mod test_v2_1_1;
