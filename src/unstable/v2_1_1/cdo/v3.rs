@@ -70,6 +70,7 @@ use crate::basespec::event_types::{
     M_ROOM_JOIN_RULES, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS, RULE_PUBLIC,
 };
 use crate::basespec::rezzy_types::{EventContent, EventId, EventVerifier, StateKey};
+use crate::unstable::v2_1_1::cdo::CdoContent;
 use crate::{HashMap, LeanEvent, SharedState};
 use alloc::{string::ToString, vec::Vec};
 use core::borrow::Borrow;
@@ -372,7 +373,7 @@ pub fn certify_v3_admission<Id, C, K>(
 ) -> Result<V3Admission<Id, K>, crate::auth::AuthError<Id>>
 where
     Id: EventId,
-    C: EventContent,
+    C: EventContent + CdoContent,
     K: StateKey,
     for<'a> (alloc::string::String, K): Borrow<dyn crate::auth::StateKeyDyn + 'a>,
 {
@@ -414,7 +415,7 @@ fn certify_promotion_grant<Id, C, K>(
 ) -> Option<CertifiedPromotionGrant<Id, K>>
 where
     Id: EventId,
-    C: EventContent,
+    C: EventContent + CdoContent,
     K: StateKey,
     for<'a> (alloc::string::String, K): Borrow<dyn crate::auth::StateKeyDyn + 'a>,
 {

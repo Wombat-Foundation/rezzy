@@ -17,7 +17,25 @@
 pub mod filter;
 pub mod v3;
 
-use crate::basespec::rezzy_types::StateResVersion;
+use crate::basespec::rezzy_types::{EventContent, StateResVersion};
+
+/// CDO content extension carried by `tk.nutra.cdo` events.
+///
+/// The signed active-membership witness lives at
+/// `content["tk.nutra.cdo"]["active_member"]`. It is not part of the stable
+/// [`EventContent`] contract; only CDO-aware code asks for it.
+pub trait CdoContent: EventContent {
+    /// Returns the signed active-membership witness, when present.
+    fn get_cdo_active_member(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl CdoContent for crate::json::Value {
+    fn get_cdo_active_member(&self) -> Option<&str> {
+        self.get("tk.nutra.cdo")?.get("active_member")?.as_str()
+    }
+}
 
 /// The V3 (certified causal governance) resolver version: V2.1.1 without
 /// transitive traversal, resolved by its own dedicated resolver.
@@ -48,5 +66,28 @@ impl crate::basespec::rules::Rules for V3 {
 
     fn cached_ancestor_depth(current: usize, ancestor: usize) -> Option<usize> {
         crate::unstable::v2_1_1::V2_1_1::cached_ancestor_depth(current, ancestor)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::CdoContent;
+    use crate::json::{json, Value};
+
+    fn content(value: Value) -> Value {
+        value
+    }
+
+    #[test]
+    fn cdo_active_member_is_optional_and_string_typed() {
+        let with_witness = content(json!({"tk.nutra.cdo": {"active_member": "$join"}}));
+        assert_eq!(with_witness.get_cdo_active_member(), Some("$join"));
+
+        assert_eq!(content(json!({})).get_cdo_active_member(), None);
+        assert_eq!(
+            content(json!({"tk.nutra.cdo": {"active_member": ["$join"]}})).get_cdo_active_member(),
+            None
+        );
     }
 }

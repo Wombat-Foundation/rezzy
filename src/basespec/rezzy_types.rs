@@ -2395,14 +2395,6 @@ pub trait EventContent: Clone + core::fmt::Debug + Default {
     fn get_invite(&self) -> Option<i64>;
     fn get_redact(&self) -> Option<i64>;
     fn get_creator(&self) -> Option<&str>;
-    /// Returns the signed active-membership witness carried by the Rezzy CDO
-    /// extension (`tk.nutra.cdo.active_member`), when present.
-    ///
-    /// The default keeps existing custom content implementations compatible:
-    /// absence means the event is simply ineligible for CDO certification.
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        None
-    }
     /// Returns the `room_version` field from `m.room.create` content.
     fn get_room_version(&self) -> Option<&str> {
         None
@@ -2628,10 +2620,6 @@ impl EventContent for Value {
 
     fn get_str_field(&self, key: &str) -> Option<&str> {
         self.get(key)?.as_str()
-    }
-
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        self.get("tk.nutra.cdo")?.get("active_member")?.as_str()
     }
 
     fn get_join_rule(&self) -> Option<&str> {
@@ -3450,8 +3438,8 @@ impl LeanEvent<String, Value, String> {
         };
 
         let spec = room_version.and_then(R::lookup);
-        let is_msc4242 = spec.is_some_and(|spec| spec.preserves_state_dag_edges);
-        if is_msc4242 && value.get(FIELD_AUTH_EVENTS).is_some() {
+        let preserves_state_dag_edges = spec.is_some_and(|spec| spec.preserves_state_dag_edges);
+        if preserves_state_dag_edges && value.get(FIELD_AUTH_EVENTS).is_some() {
             return Err(String::from(
                 "auth_events is not permitted in MSC4242 events; use prev_state_events",
             ));
@@ -3580,7 +3568,7 @@ impl LeanEvent<String, Value, String> {
         };
 
         let prev_events = parse_string_array(FIELD_PREV_EVENTS);
-        let auth_events = if is_msc4242 {
+        let auth_events = if preserves_state_dag_edges {
             parse_string_array(FIELD_PREV_STATE_EVENTS)
         } else {
             parse_string_array(FIELD_AUTH_EVENTS)
@@ -4541,26 +4529,6 @@ mod canonical_redacted_json_tests {
         assert_eq!(
             redactable_content_remainder(&json!({"extra": 1}), &json!(null)),
             json!({"extra": 1})
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod cdo_content_tests {
-    use super::EventContent;
-    use crate::json;
-
-    #[test]
-    fn cdo_active_member_is_optional_and_string_typed() {
-        assert_eq!(
-            json!({"tk.nutra.cdo": {"active_member": "$join"}}).get_cdo_active_member(),
-            Some("$join")
-        );
-        assert_eq!(json!({}).get_cdo_active_member(), None);
-        assert_eq!(
-            json!({"tk.nutra.cdo": {"active_member": ["$join"]}}).get_cdo_active_member(),
-            None
         );
     }
 }
