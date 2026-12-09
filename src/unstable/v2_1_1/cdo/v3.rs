@@ -297,7 +297,7 @@ where
             authority: crate::auth::user::get_sender_power_level(
                 &event.sender,
                 branch_auth,
-                crate::StateResVersion::V3,
+                crate::unstable::v2_1_1::cdo::VERSION,
             ),
             safety: polarity as i8,
             specificity: specificity as u8,
@@ -379,7 +379,7 @@ where
     crate::auth::check_auth(
         event,
         branch_auth,
-        crate::StateResVersion::V3,
+        crate::unstable::v2_1_1::cdo::VERSION,
         Some(params.verifier),
     )?;
     let mut state = SharedState::new();
@@ -462,7 +462,7 @@ where
     let sender_power_level = crate::auth::user::get_sender_power_level(
         &grant.sender,
         branch_auth,
-        crate::StateResVersion::V3,
+        crate::unstable::v2_1_1::cdo::VERSION,
     );
     if sender_power_level < target_power_level {
         return None;

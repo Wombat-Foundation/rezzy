@@ -15,7 +15,7 @@ mod tests {
     // `apply_cdo_filter` is no longer re-exported into the flat public API
     // (see src/resolve/mod.rs) since the CDO is retired/unsound legacy code;
     // pull it in explicitly for the regression tests still exercising it.
-    use rezzy::unstable::cdo::filter::apply_cdo_filter;
+    use rezzy::unstable::v2_1_1::cdo::filter::apply_cdo_filter;
 
     #[cfg(not(feature = "std"))]
     use hashbrown::HashMap;
@@ -261,7 +261,7 @@ mod tests {
         let p = SortPriority {
             power_level: 50,
             event: &evs[0],
-            version: rezzy::StateResVersion::V2_1_1,
+            version: rezzy::unstable::v2_1_1::VERSION,
         };
         #[allow(clippy::clone_on_copy)]
         let p2 = p.clone();
@@ -1532,7 +1532,7 @@ mod tests {
         };
         conflicted.insert(bob_name_change.event_id.clone(), bob_name_change.clone());
 
-        // In rezzy::StateResVersion::V2_2, Bob's name change is causally dominated by Alice's ban and filtered out.
+        // In rezzy::unstable::v2_1_1::msc4242::VERSION, Bob's name change is causally dominated by Alice's ban and filtered out.
         let filtered = apply_cdo_filter(&conflicted, &auth);
 
         assert!(filtered.contains_key("$alice_bans_bob"));
@@ -1796,7 +1796,7 @@ mod tests {
             &unconflicted,
             &conflicted,
             &auth_context,
-            rezzy::StateResVersion::V2_1_1,
+            rezzy::unstable::v2_1_1::VERSION,
         );
         assert_eq!(r21.get(&bob_key), Some(&"$victim_join".to_string()));
         assert_eq!(
@@ -2758,7 +2758,7 @@ fn apply_cdo_split(events: &[LeanEvent], conflicted_ids: &[&str]) -> HashMap<Str
             auth_context.insert(ev.event_id.clone(), ev.clone());
         }
     }
-    rezzy::unstable::cdo::filter::apply_cdo_filter(&conflicted, &auth_context)
+    rezzy::unstable::v2_1_1::cdo::filter::apply_cdo_filter(&conflicted, &auth_context)
 }
 
 /// Builds the `create` + `pl` auth context and the two `A`/`B` member events
@@ -3192,7 +3192,7 @@ fn route_power_events(
         sort_set,
         &mut power_events,
         &mut non_power_events,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     (power_events, non_power_events)
 }
@@ -4469,8 +4469,8 @@ fn test_state_res_version_has_join_authorised_via_users_server() {
     assert!(!StateResVersion::V1.has_join_authorised_via_users_server());
     assert!(StateResVersion::V2.has_join_authorised_via_users_server());
     assert!(StateResVersion::V2_1.has_join_authorised_via_users_server());
-    assert!(StateResVersion::V2_1_1.has_join_authorised_via_users_server());
-    assert!(StateResVersion::V2_2.has_join_authorised_via_users_server());
+    assert!(rezzy::unstable::v2_1_1::VERSION.has_join_authorised_via_users_server());
+    assert!(rezzy::unstable::v2_1_1::msc4242::VERSION.has_join_authorised_via_users_server());
 }
 
 /// `apply_authorized_redactions` returns a [`RedactionReport`] that tells the
@@ -4774,7 +4774,7 @@ fn test_cdo_disconnected_child_missing_from_conflicted() {
     // apply_cdo_filter must not panic when a conflicted event cites an event
     // ("B") that exists only in the auth context, not in the conflicted set.
     // Such an event is never a direct-domination drop candidate and is kept.
-    use rezzy::unstable::cdo::filter as cdo;
+    use rezzy::unstable::v2_1_1::cdo::filter as cdo;
 
     let mut events_map: HashMap<String, LeanEvent> = HashMap::new();
     events_map.insert(
@@ -4833,7 +4833,8 @@ fn test_cdo_coverage_branches() {
     };
     events_map.insert(event_id.clone(), ev1);
 
-    let _filtered = rezzy::unstable::cdo::filter::apply_cdo_filter(&events_map, &auth_context);
+    let _filtered =
+        rezzy::unstable::v2_1_1::cdo::filter::apply_cdo_filter(&events_map, &auth_context);
 }
 
 #[test]
@@ -4841,7 +4842,9 @@ fn test_cdo_is_ancestor() {
     let mut ctx: HashMap<String, LeanEvent> = HashMap::new();
 
     // Equal IDs -> true
-    assert!(rezzy::unstable::cdo::filter::is_ancestor("A", "A", &ctx));
+    assert!(rezzy::unstable::v2_1_1::cdo::filter::is_ancestor(
+        "A", "A", &ctx
+    ));
 
     // Missing child -> false
     ctx.insert(
@@ -4851,7 +4854,7 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
+    assert!(!rezzy::unstable::v2_1_1::cdo::filter::is_ancestor(
         "missing", "B", &ctx
     ));
 
@@ -4863,7 +4866,7 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
+    assert!(!rezzy::unstable::v2_1_1::cdo::filter::is_ancestor(
         "C", "missing", &ctx
     ));
 
@@ -4882,7 +4885,7 @@ fn test_cdo_is_ancestor() {
             ..Default::default()
         },
     );
-    assert!(!rezzy::unstable::cdo::filter::is_ancestor(
+    assert!(!rezzy::unstable::v2_1_1::cdo::filter::is_ancestor(
         "child_pruned",
         "and_shallow",
         &ctx
@@ -4911,7 +4914,7 @@ fn test_cdo_is_ancestor() {
         },
     );
 
-    assert!(rezzy::unstable::cdo::filter::is_ancestor(
+    assert!(rezzy::unstable::v2_1_1::cdo::filter::is_ancestor(
         "valid_child",
         "valid_and",
         &ctx
@@ -4940,7 +4943,7 @@ fn test_cdo_is_ancestor_ignores_forged_depth_relationship() {
     // $and is a genuine auth_events parent of $child, so it IS an ancestor
     // regardless of the (forged-looking) depth relationship.
     assert!(
-        rezzy::unstable::cdo::filter::is_ancestor("$child", "$and", &ctx),
+        rezzy::unstable::v2_1_1::cdo::filter::is_ancestor("$child", "$and", &ctx),
         "a real auth_events edge must be honored even when the depth field disagrees with it"
     );
 }
@@ -4964,7 +4967,7 @@ fn test_cdo_is_ancestor_disconnected_branch() {
     // $and has no edge into that chain from either direction, so it's
     // correctly reported unreachable.
     assert!(
-        !rezzy::unstable::cdo::filter::is_ancestor("$child", "$and", &ctx),
+        !rezzy::unstable::v2_1_1::cdo::filter::is_ancestor("$child", "$and", &ctx),
         "$and is on a genuinely disconnected branch"
     );
 }
@@ -5111,7 +5114,7 @@ fn test_sorting_coverage() {
         &events_map,
         &auth,
         Some(&create_ev),
-        rezzy::StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &mut std::collections::HashMap::new(),
     )
     .sort();
@@ -5839,8 +5842,8 @@ fn state_resolution_versions_have_json_names() {
         StateResVersion::V1,
         StateResVersion::V2,
         StateResVersion::V2_1,
-        StateResVersion::V2_1_1,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::VERSION,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
     ];
     let expected = ["V1", "V2", "V2_1", "V2_1_1", "V2_2"];
     for (version, expected) in versions.iter().zip(expected) {
@@ -5928,11 +5931,11 @@ fn test_state_res_version_from_room_version() {
     );
     assert_eq!(
         StateResVersion::from_room_version("12.1"),
-        Some(StateResVersion::V2_1_1)
+        Some(rezzy::unstable::v2_1_1::VERSION)
     );
     assert_eq!(
         StateResVersion::from_room_version("org.matrix.msc4242.12"),
-        Some(StateResVersion::V2_2)
+        Some(rezzy::unstable::v2_1_1::msc4242::VERSION)
     );
     assert_eq!(
         StateResVersion::from_room_version("org.matrix.msc4242"),
@@ -5981,7 +5984,7 @@ fn test_coverage_sweeper_for_unreachable_edges() {
     use rezzy::resolve::semilattice::resolve_semilattice_fold;
     use rezzy::state::at::StateComputationError;
     use rezzy::state::delta::{reconstruct_state_batch, CompactedCheckpoint};
-    use rezzy::unstable::cdo::filter::is_ancestor;
+    use rezzy::unstable::v2_1_1::cdo::filter::is_ancestor;
     use rezzy::StateResVersion;
     use std::collections::{BTreeMap, HashMap};
 
@@ -7482,7 +7485,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
     let resolved_v2_1_1 = rezzy::resolve_state_maps(
         &fork_state_maps,
         &events_map,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     let dur_v2_1_1 = start.elapsed();
 
@@ -7498,7 +7501,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
     let resolved_v2_1_1_again = rezzy::resolve_state_maps(
         &fork_state_maps,
         &events_map,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     assert_eq!(
         resolved_v2_1_1, resolved_v2_1_1_again,
@@ -7532,7 +7535,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
         &unconflicted,
         &conflicted_events,
         &events_map,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     assert_eq!(
         resolved_v2_1_1, resolved_manual_v2_1_1,
@@ -7577,7 +7580,7 @@ fn test_performance_and_correctness_dense_bifurcations() {
 #[test]
 fn test_conflicted_keys_derived_before_cdo() {
     use rezzy::basespec::event_types::EventType;
-    use rezzy::{unstable::cdo::filter as cdo, StateResVersion};
+    use rezzy::unstable::v2_1_1::cdo::filter as cdo;
     use std::collections::HashMap;
 
     let events = utils::parse_jsonl_events(
@@ -7625,8 +7628,12 @@ fn test_conflicted_keys_derived_before_cdo() {
     .into_iter()
     .collect();
 
-    let (resolved, deltas) =
-        resolve_sort_with_deltas(&unconflicted, &conflicted, &auth, StateResVersion::V2_1_1);
+    let (resolved, deltas) = resolve_sort_with_deltas(
+        &unconflicted,
+        &conflicted,
+        &auth,
+        rezzy::unstable::v2_1_1::VERSION,
+    );
 
     // Expected resolved keys: create, alice_join, bob member (ban), join_rules, power_levels.
     let mut keys: Vec<(String, String)> = resolved

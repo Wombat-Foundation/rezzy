@@ -134,11 +134,10 @@ where
             // `StateResVersion::has_ban_evasion_hardening`'s documentation,
             // this is rezzy-internal hardening V2.1.1 adds over stock V2.1,
             // not something V2.1 also does. Stock V2.1 falls through to the
-            // unconditional `Some(ev)` below. Go through the shared method
-            // (not a local `matches!` copy) so this can't silently drift
-            // from `resolve::iterative`'s `is_sender_banned` gate again.
+            // unconditional `Some(ev)` below. Read it through the resolver
+            // policy so it can't drift from the screening gate.
             if self.is_power_phase
-                && crate::unstable::v2_1_1::enabled(self.version)
+                && self.version.hardening().restrict_power_phase_local_auth
                 && is_required_type
             {
                 if self.resolved.contains_key(query) {
@@ -275,6 +274,7 @@ where
     }
 
     let mut local_auth: BTreeMap<(EventType, K), LocalAuthEntry<Id, C, K>> = BTreeMap::new();
+    let capabilities = version.hardening();
     let mut queue = alloc::collections::VecDeque::new();
     for aid in &event.auth_events {
         queue.push_back((aid, 1));
@@ -297,7 +297,7 @@ where
 
             // NOTE: V2.1.1 (Proposed) replaces unbounded DFS with a pure memoized BFS traversal.
             // Therefore, both V2.1.1 and V2.2 natively gather transitive auth context!
-            if matches!(version, StateResVersion::V2_1_1 | StateResVersion::V2_2) {
+            if capabilities.transitive_auth_traversal {
                 for (key, entry) in cached_ancestor {
                     let total_depth = current_depth.saturating_add(entry.auth_depth);
                     match local_auth.entry(key.clone()) {
@@ -326,7 +326,7 @@ where
 
             // TODO: confirm the V2.2 auth traversal rule remains aligned with V2.1.1.
             // For V2.1 and below, we only check the immediate auth_events.
-            if matches!(version, StateResVersion::V2_1_1 | StateResVersion::V2_2) {
+            if capabilities.transitive_auth_traversal {
                 for parent_id in &aev.auth_events {
                     queue.push_back((parent_id, current_depth.saturating_add(1)));
                 }
@@ -3013,7 +3013,7 @@ mod tests {
             &conflicted,
             local_auth,
             Some(&create_ev),
-            StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
             true, // is_power_phase
         );
 
@@ -3074,7 +3074,7 @@ mod tests {
         );
 
         let (resolved, auth_context, sort_set, local_auth, version) =
-            build_overlay(StateResVersion::V2_1_1);
+            build_overlay(crate::unstable::v2_1_1::VERSION);
         let overlay_v211 = OverlayState {
             resolved: &resolved,
             auth_context: &auth_context,
@@ -3125,7 +3125,7 @@ mod tests {
                 sort_set: &sort_set,
                 local_auth,
                 create_ev: Some(&create_ev),
-                version: StateResVersion::V2_1_1,
+                version: crate::unstable::v2_1_1::VERSION,
                 is_power_phase: true,
                 candidate_event_type,
             };
@@ -3161,7 +3161,7 @@ mod tests {
                 sort_set: &sort_set,
                 local_auth,
                 create_ev: Some(&create_ev),
-                version: StateResVersion::V2_1_1,
+                version: crate::unstable::v2_1_1::VERSION,
                 is_power_phase: true,
                 candidate_event_type: M_ROOM_POWER_LEVELS,
             };
@@ -3214,7 +3214,7 @@ mod tests {
                 sort_set: &sort_set,
                 local_auth,
                 create_ev: Some(&create_ev),
-                version: StateResVersion::V2_1_1,
+                version: crate::unstable::v2_1_1::VERSION,
                 is_power_phase: true,
                 candidate_event_type: crate::basespec::event_types::M_ROOM_JOIN_RULES,
             };
@@ -3244,7 +3244,7 @@ mod tests {
             for version in [
                 StateResVersion::V2,
                 StateResVersion::V2_1,
-                StateResVersion::V2_1_1,
+                crate::unstable::v2_1_1::VERSION,
             ] {
                 let overlay = OverlayState {
                     resolved: &resolved,
@@ -3282,7 +3282,7 @@ mod tests {
 
             for (version, expect_some) in [
                 (StateResVersion::V2_1, true),
-                (StateResVersion::V2_1_1, false),
+                (crate::unstable::v2_1_1::VERSION, false),
             ] {
                 let overlay = OverlayState {
                     resolved: &resolved,
@@ -3969,7 +3969,7 @@ mod tests {
         let plain_error = StreamingInputs::new(
             &target,
             &events_map,
-            StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
             &String::new(),
         )
         .try_compute(|_, _| Ok::<_, ()>(()))
@@ -3979,7 +3979,7 @@ mod tests {
         let completed = StreamingInputs::compute_optimized(
             &target,
             &events_map,
-            StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
             |_, _| {},
             &String::new(),
         );
@@ -4832,7 +4832,7 @@ mod tests {
         ]);
 
         let conflicted: HashMap<String, LeanEvent> = HashMap::new();
-        let mut cache = LocalAuthCache::new(crate::StateResVersion::V2_1_1);
+        let mut cache = LocalAuthCache::new(crate::unstable::v2_1_1::VERSION);
 
         // Prime the cache for A so the cached-ancestor path is live below.
         compute_local_auth(
@@ -4840,7 +4840,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
 
         // E.auth = [A, A]: A is cached (propagation path) and duplicated (visited guard).
@@ -4849,7 +4849,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
         assert!(la_e.contains_key(&("m.room.member".into(), "@a:x".into())));
         assert!(la_e.contains_key(&("m.room.create".into(), String::new())));
@@ -4860,7 +4860,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
         assert!(la_e2.contains_key(&("m.room.create".into(), String::new())));
 
@@ -4871,7 +4871,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
 
         // E3.auth = [A, R]: A's propagation adds (create,"")->R at total depth 2;
@@ -4882,7 +4882,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
         assert!(la_e3.contains_key(&("m.room.create".into(), String::new())));
         assert!(la_e3.contains_key(&("m.room.member".into(), "@a:x".into())));
@@ -4896,14 +4896,14 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
         compute_local_auth(
             &b2,
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
 
         let la_e4 = compute_local_auth(
@@ -4911,7 +4911,7 @@ mod tests {
             &events_map,
             &conflicted,
             &mut cache,
-            crate::StateResVersion::V2_1_1,
+            crate::unstable::v2_1_1::VERSION,
         );
         assert!(la_e4.contains_key(&("m.room.create".into(), String::new())));
         assert!(la_e4.contains_key(&("m.room.member".into(), "@a2:x".into())));

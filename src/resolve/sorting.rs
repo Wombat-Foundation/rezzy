@@ -51,10 +51,7 @@ where
     }
 
     // V12+ (MSC4289): creators have spec-mandated infinite power level.
-    if matches!(
-        version,
-        StateResVersion::V2_1 | StateResVersion::V2_1_1 | StateResVersion::V2_2
-    ) {
+    if version.is_v2_1_family() {
         let is_creator = create_ev.is_some_and(|ev| {
             ev.sender() == event.sender() || ev.content().has_additional_creator(event.sender())
         });

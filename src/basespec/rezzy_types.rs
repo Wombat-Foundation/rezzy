@@ -130,45 +130,180 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 ///
 /// **Key invariant:** `users` in `m.room.power_levels` is preserved on redaction
 /// in ALL versions. Redaction alone cannot cause the PL wipeout vulnerability.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StateResVersion {
+    name: &'static str,
+    algorithm: ResolverAlgorithm,
+    hardening: Hardening,
+}
+
+/// The stable state resolution algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(non_camel_case_types)]
-pub enum StateResVersion {
+pub enum ResolverAlgorithm {
     /// State Resolution V1 (room version 1).
     V1,
     /// State Resolution V2 (room versions 2–11).
     V2,
-    /// State Resolution V2.1 — [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
+    /// State Resolution V2.1 -- [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
     V2_1,
-    /// Unstable experimental State Resolution V2.1.1 variant (restricts power-phase supplementation).
-    V2_1_1,
-    /// Unstable experimental State Resolution V2.2 for State DAGs ([MSC4242](https://github.com/matrix-org/matrix-spec-proposals/pull/4242)).
-    V2_2,
-    /// Unstable experimental Rezzy V3 — certified causal governance for `tk.nutra.cdo.12`.
-    V3,
 }
 
-#[cfg(feature = "cli")]
-impl clap::ValueEnum for StateResVersion {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            Self::V1,
-            Self::V2,
-            Self::V2_1,
-            Self::V2_1_1,
-            Self::V2_2,
-            Self::V3,
-        ]
+/// Drops a non-power event given its sender's current membership (`None` if
+/// the sender has no membership event in the resolved state).
+pub type SenderScreen = fn(Option<&str>) -> bool;
+
+/// Capability flags a resolver variant layers over its base algorithm.
+///
+/// All stable versions use [`Hardening::NONE`]. Unstable resolver variants
+/// construct their own value (see `crate::unstable`); core only reads the
+/// flags and never names those variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct Hardening {
+    /// Narrow the power-phase local-auth fallback to required auth types.
+    pub restrict_power_phase_local_auth: bool,
+    /// Decide, from the sender's membership in the resolved state, whether a
+    /// non-power conflicted event is dropped before mainline sort. Core only
+    /// looks the membership up; the decision is the variant's.
+    pub sender_screen: Option<SenderScreen>,
+    /// Gather transitive auth context via memoized traversal.
+    pub transitive_auth_traversal: bool,
+    /// Authorize against the State DAG (MSC4242) instead of an auth-event chain.
+    pub state_dag_auth: bool,
+    /// Not resolvable by the legacy iterative pipeline; needs its own resolver.
+    pub dedicated_resolver: bool,
+}
+
+/// Flags a derived variant overrides; `None` inherits the parent's value.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HardeningOverrides {
+    /// See [`Hardening::restrict_power_phase_local_auth`].
+    pub restrict_power_phase_local_auth: Option<bool>,
+    /// See [`Hardening::screen_banned_senders`].
+    pub sender_screen: Option<SenderScreen>,
+    /// See [`Hardening::transitive_auth_traversal`].
+    pub transitive_auth_traversal: Option<bool>,
+    /// See [`Hardening::state_dag_auth`].
+    pub state_dag_auth: Option<bool>,
+    /// See [`Hardening::dedicated_resolver`].
+    pub dedicated_resolver: Option<bool>,
+}
+
+impl HardeningOverrides {
+    /// Inherit everything.
+    pub const NONE: Self = Self {
+        restrict_power_phase_local_auth: None,
+        sender_screen: None,
+        transitive_auth_traversal: None,
+        state_dag_auth: None,
+        dedicated_resolver: None,
+    };
+}
+
+const fn pick(over: Option<bool>, inherited: bool) -> bool {
+    match over {
+        Some(v) => v,
+        None => inherited,
+    }
+}
+
+impl Hardening {
+    const fn overridden_by(self, o: HardeningOverrides) -> Self {
+        Self {
+            restrict_power_phase_local_auth: pick(
+                o.restrict_power_phase_local_auth,
+                self.restrict_power_phase_local_auth,
+            ),
+            sender_screen: match o.sender_screen {
+                Some(f) => Some(f),
+                None => self.sender_screen,
+            },
+            transitive_auth_traversal: pick(
+                o.transitive_auth_traversal,
+                self.transitive_auth_traversal,
+            ),
+            state_dag_auth: pick(o.state_dag_auth, self.state_dag_auth),
+            dedicated_resolver: pick(o.dedicated_resolver, self.dedicated_resolver),
+        }
     }
 
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(match self {
-            Self::V1 => clap::builder::PossibleValue::new("v1"),
-            Self::V2 => clap::builder::PossibleValue::new("v2"),
-            Self::V2_1 => clap::builder::PossibleValue::new("v2_1"),
-            Self::V2_1_1 => clap::builder::PossibleValue::new("v2_1_1"),
-            Self::V2_2 => clap::builder::PossibleValue::new("v2_2"),
-            Self::V3 => clap::builder::PossibleValue::new("v3"),
-        })
+    /// No hardening: stock behavior.
+    pub const NONE: Self = Self {
+        restrict_power_phase_local_auth: false,
+        sender_screen: None,
+        transitive_auth_traversal: false,
+        state_dag_auth: false,
+        dedicated_resolver: false,
+    };
+}
+
+impl core::fmt::Debug for StateResVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl StateResVersion {
+    /// State Resolution V1 (room version 1).
+    pub const V1: Self = Self::stable("V1", ResolverAlgorithm::V1);
+    /// State Resolution V2 (room versions 2–11).
+    pub const V2: Self = Self::stable("V2", ResolverAlgorithm::V2);
+    /// State Resolution V2.1 -- [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
+    pub const V2_1: Self = Self::stable("V2_1", ResolverAlgorithm::V2_1);
+
+    const fn stable(name: &'static str, algorithm: ResolverAlgorithm) -> Self {
+        Self {
+            name,
+            algorithm,
+            hardening: Hardening::NONE,
+        }
+    }
+
+    /// Derives a child variant: it inherits this variant's algorithm and
+    /// flags, and `overrides` changes only the flags it names. Stable code
+    /// uses [`Self::V1`], [`Self::V2`] and [`Self::V2_1`]; `crate::unstable`
+    /// builds children with this.
+    #[must_use]
+    pub const fn derive(&self, name: &'static str, overrides: HardeningOverrides) -> Self {
+        Self {
+            name,
+            algorithm: self.algorithm,
+            hardening: self.hardening.overridden_by(overrides),
+        }
+    }
+
+    /// The variant's display name (e.g. `"V2_1"`).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The base algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> ResolverAlgorithm {
+        self.algorithm
+    }
+
+    /// The capability flags layered over the base algorithm.
+    #[must_use]
+    pub const fn hardening(&self) -> Hardening {
+        self.hardening
+    }
+
+    /// `true` for V2.1 and every variant built on it except those needing a
+    /// dedicated resolver (the set the classic V12 auth rules apply to).
+    #[must_use]
+    pub const fn is_v2_1_family(&self) -> bool {
+        matches!(self.algorithm, ResolverAlgorithm::V2_1) && !self.hardening.dedicated_resolver
+    }
+
+    /// `true` for the stock V2.1 pipeline and its hardened variants, excluding
+    /// variants that need a dedicated resolver or State DAG authorization.
+    #[must_use]
+    pub const fn is_iterative_v2_1(&self) -> bool {
+        matches!(self.algorithm, ResolverAlgorithm::V2_1)
+            && !self.hardening.state_dag_auth
+            && !self.hardening.dedicated_resolver
     }
 }
 
@@ -212,7 +347,7 @@ impl StateResVersion {
     /// former).
     #[must_use]
     pub const fn is_v2_1_plus(&self) -> bool {
-        matches!(self, Self::V2_1 | Self::V2_1_1 | Self::V2_2 | Self::V3)
+        matches!(self.algorithm, ResolverAlgorithm::V2_1)
     }
 
     /// Returns `true` for V2.1.1 and above.
@@ -232,7 +367,7 @@ impl StateResVersion {
     /// place a test pins it. See `has_ban_evasion_hardening_table` below.
     #[must_use]
     pub const fn has_ban_evasion_hardening(&self) -> bool {
-        matches!(self, Self::V2_1_1 | Self::V2_2 | Self::V3)
+        self.hardening.sender_screen.is_some()
     }
 
     /// Returns `true` for room versions that support the
@@ -246,7 +381,7 @@ impl StateResVersion {
     /// presence is an additional guard on top of this predicate.
     #[must_use]
     pub const fn has_join_authorised_via_users_server(&self) -> bool {
-        !matches!(self, Self::V1)
+        !matches!(self.algorithm, ResolverAlgorithm::V1)
     }
 }
 
@@ -273,9 +408,9 @@ mod state_res_version_gate_tests {
             (StateResVersion::V1, false, false, false),
             (StateResVersion::V2, false, false, true),
             (StateResVersion::V2_1, true, false, true),
-            (StateResVersion::V2_1_1, true, true, true),
-            (StateResVersion::V2_2, true, true, true),
-            (StateResVersion::V3, true, true, true),
+            (crate::unstable::v2_1_1::VERSION, true, true, true),
+            (crate::unstable::v2_1_1::msc4242::VERSION, true, true, true),
+            (crate::unstable::v2_1_1::cdo::VERSION, true, true, true),
         ];
         for (version, expect_v2_1_plus, expect_ban_evasion, expect_join_authorised) in table {
             assert_eq!(
@@ -1448,14 +1583,14 @@ pub trait DagNode {
     /// MSC4500 `state_predecessors` definition where the general DAG
     /// predecessor edges double as the state-predecessor relation.
     fn state_predecessors(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
+        if version.hardening().state_dag_auth {
             self.prev_state_events()
         } else {
             self.prev_events()
         }
     }
 
-    /// `auth_events()`, but empty under [`StateResVersion::V2_2`] (MSC4242).
+    /// `auth_events()`, but empty under [`crate::unstable::v2_1_1::msc4242::VERSION`] (MSC4242).
     ///
     /// Implementations that share one field between `auth_events()` and
     /// `prev_state_events()` (see [`LeanEvent`]'s impl) make `auth_events()`
@@ -1465,7 +1600,7 @@ pub trait DagNode {
     /// purposes should use this instead of `auth_events()` directly, so they
     /// get the right answer without each needing its own version check.
     fn auth_chain_events(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
+        if version.hardening().state_dag_auth {
             &[]
         } else {
             self.auth_events()
@@ -1479,7 +1614,7 @@ pub trait DagNode {
     /// because MSC4242 replaces the auth chain with an explicit state DAG
     /// and `auth_chain_events()` intentionally returns empty for that version.
     fn dag_edges(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
+        if version.hardening().state_dag_auth {
             self.prev_state_events()
         } else {
             self.auth_events()
@@ -3108,10 +3243,10 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         if self.prev_events.len() > 20 {
             return Err("prev_events exceeds maximum allowed length of 20");
         }
-        if version != StateResVersion::V2_2 && self.auth_events.len() > 10 {
+        if !version.hardening().state_dag_auth && self.auth_events.len() > 10 {
             return Err("auth_events exceeds maximum allowed length of 10");
         }
-        if version == StateResVersion::V2_2
+        if version.hardening().state_dag_auth
             && self.auth_events.len() > crate::basespec::event_types::MAX_PREV_STATE_EVENTS
         {
             return Err("prev_state_events exceeds maximum allowed length of 20");
@@ -3783,8 +3918,8 @@ impl<E: EventLike> Ord for SortPriority<'_, E> {
             return self.version.cmp(&other.version);
         }
 
-        match self.version {
-            StateResVersion::V1 => {
+        match self.version.algorithm() {
+            ResolverAlgorithm::V1 => {
                 // Matrix Spec - State Resolution v1:
                 // "First we resolve conflicts between m.room.power_levels events...
                 //  If there is a tie, we resolve it by comparing the events' depths
@@ -3798,11 +3933,7 @@ impl<E: EventLike> Ord for SortPriority<'_, E> {
                     ord => ord,
                 }
             }
-            StateResVersion::V2
-            | StateResVersion::V2_1
-            | StateResVersion::V2_1_1
-            | StateResVersion::V2_2
-            | StateResVersion::V3 => {
+            ResolverAlgorithm::V2 | ResolverAlgorithm::V2_1 => {
                 // V2 reverse topological power ordering: worst events pop FIRST.
                 //
                 // Ruma uses Reverse(TieBreaker) on a BinaryHeap where TieBreaker.cmp is:
@@ -4150,7 +4281,11 @@ mod dag_node_tests {
             &["$prev1:example", "$prev2:example"]
         );
         // V2_2: must return empty — callers must not walk these as auth-chain edges.
-        assert_eq!(ev.auth_chain_events(StateResVersion::V2_2).len(), 0);
+        assert_eq!(
+            ev.auth_chain_events(crate::unstable::v2_1_1::msc4242::VERSION)
+                .len(),
+            0
+        );
     }
 
     /// `dag_edges` returns `prev_state_events` for `V2_2` and `auth_events`
@@ -4166,7 +4301,10 @@ mod dag_node_tests {
         // V2: dag_edges returns auth_events
         assert_eq!(node.dag_edges(StateResVersion::V2), &["$auth:example"]);
         // V2_2: dag_edges returns prev_state_events
-        assert_eq!(node.dag_edges(StateResVersion::V2_2), &["$ps:example"]);
+        assert_eq!(
+            node.dag_edges(crate::unstable::v2_1_1::msc4242::VERSION),
+            &["$ps:example"]
+        );
     }
 }
 

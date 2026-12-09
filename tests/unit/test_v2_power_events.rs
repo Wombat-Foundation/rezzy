@@ -520,14 +520,14 @@ const ROOM_V12: &str = r#"
 {"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:b.com","sender":"@bob:b.com","depth":4,"origin_server_ts":1010,"content":{"membership":"join"},"prev_events":["$jr"],"auth_events":["$create","$pl","$jr"]}
 "#;
 
-/// In Room v12 / MSC4297 (`StateResVersion::V2_1` and `StateResVersion::V2_1_1`), Synapse applies
+/// In Room v12 / MSC4297 (`StateResVersion::V2_1` and `rezzy::unstable::v2_1_1::VERSION`), Synapse applies
 /// auth-difference power events during `_iterative_auth_checks`, and restores
 /// the unconflicted state map at the end (via ChainMap(unconflicted, resolved)).
 ///
 #[test]
 fn test_v2_1_auth_difference_power_event_authorizes_conflicted_event() {
     let scenario = auth_diff_power_event_scenario(ROOM_V12);
-    for version in [StateResVersion::V2_1, StateResVersion::V2_1_1] {
+    for version in [StateResVersion::V2_1, rezzy::unstable::v2_1_1::VERSION] {
         for (path, resolved) in
             resolve_concrete_and_lazy(&scenario.states, &scenario.events, version)
         {

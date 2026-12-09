@@ -6,18 +6,29 @@
 //! code cannot silently drift away from the rest of the crate, and the
 //! `rezzy::unstable::…` path is itself the stability marker.
 //!
-//! | Module | Room version / MSC | Status |
-//! |---|---|---|
-//! | [`cdo`] | `tk.nutra.cdo.12` (V3) | Experimental; the retired CDO filter is kept as design history. |
-//! | [`msc4511`] | `tk.nutra.msc4511.12` (MSC4511C) | Experimental; base auth does not enforce it for other room versions. |
+//! Modules are declared in lineage order, matching the room-version tree in
+//! `crate::basespec::room_versions`: each resolver variant derives from its
+//! parent and overrides only its own capabilities.
 //!
-//! The `V2.1.1` and `V2.2` resolver variants are still expressed as branches
-//! inside the shared resolver rather than as separate modules; moving them here
-//! is tracked in `docs/tech_debt.md`. See `docs/unstable_room_versions.md` for
-//! the policy and the full room-version status table.
+//! The module tree mirrors the resolver / room-version lineage; a child lives
+//! under the node it derives from:
+//!
+//! ```text
+//! unstable/
+//! ├── v2_1_1/            V2.1.1 hardening (room version 12.1), child of stable V2.1
+//! │   ├── msc4242/       V2.2 State DAGs, child of V2.1.1
+//! │   └── cdo/           V3 certified causal governance (tk.nutra.cdo.12), child of V2.1.1;
+//! │                      the retired CDO filter is kept as design history
+//! ├── msc4511/           tk.nutra.msc4511.12 checkpoint overlay on v12 (experimental)
+//! ├── room_versions.rs   registry rows for the unstable room versions
+//! └── cli.rs             CLI parsing of the unstable resolver names
+//! ```
+//!
+//! See `docs/unstable_room_versions.md` for the policy and the full
+//! room-version status table.
 
-pub mod cdo;
-pub mod msc4242;
+#[cfg(feature = "cli")]
+mod cli;
 pub mod msc4511;
 pub mod room_versions;
 pub mod v2_1_1;

@@ -210,7 +210,7 @@ fn test_supplemental_key_resolution_by_version(version: StateResVersion) {
 cases!(test_supplemental_key_resolution_by_version:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
-    v2_1_1 = StateResVersion::V2_1_1,
+    v2_1_1 = rezzy::unstable::v2_1_1::VERSION,
 );
 
 #[test]

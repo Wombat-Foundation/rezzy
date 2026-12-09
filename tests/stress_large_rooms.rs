@@ -502,7 +502,7 @@ fn test_unredacted_spam_storm_v2_1_1() {
     );
 
     let start_v211 = std::time::Instant::now();
-    let resolved_v211 = resolve_map(&map, StateResVersion::V2_1_1);
+    let resolved_v211 = resolve_map(&map, rezzy::unstable::v2_1_1::VERSION);
     let dur_v211 = start_v211.elapsed();
     println!(
         "V2.1.1 State Resolution of {} events took: {:?}",
@@ -517,7 +517,7 @@ fn test_unredacted_spam_storm_v2_1_1() {
         &lattice_unconflicted,
         &lattice_conflicted,
         &map,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     let dur_lattice = start_lattice.elapsed();
     println!(

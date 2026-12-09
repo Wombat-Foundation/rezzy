@@ -18,9 +18,9 @@ use rezzy::auth::{check_auth_with_context, RoomState};
 use rezzy::basespec::event_types::{
     EventType, M_ROOM_CREATE, M_ROOM_JOIN_RULES, M_ROOM_MEMBER, M_ROOM_POWER_LEVELS,
 };
-use rezzy::basespec::rezzy_types::{LeanEvent, RoomId, StateResVersion};
+use rezzy::basespec::rezzy_types::{LeanEvent, RoomId};
 use rezzy::json;
-use rezzy::unstable::msc4242::dag::{
+use rezzy::unstable::v2_1_1::msc4242::dag::{
     apply_event_to_state, compute_state_before_from_dag, derive_auth_events_from_state_dag,
     order_missing_state_events_deterministic, validate_msc4242_prev_state_events, walk_state_dag,
     DagInputs, StateDagCompleteness, StateDagValidationError, StateDagWalkOptions,
@@ -156,7 +156,7 @@ fn walk(events: &HashMap<String, LeanEvent>, target: &str) -> StateDagCompletene
         &[&target_id],
         events,
         StateDagWalkOptions::default(),
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
     )
 }
 
@@ -681,7 +681,7 @@ fn test_compute_state_from_dag_linear_chain() {
     let state_before = compute_state_before_from_dag(&DagInputs::new(
         &join_alice,
         &events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("compute state before");
@@ -791,7 +791,7 @@ fn test_compute_state_from_dag_fork_resolution() {
     let state_before_merge = compute_state_before_from_dag(&DagInputs::new(
         &merge,
         &events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("state before merge");
@@ -893,7 +893,7 @@ fn test_twenty_parent_merge_leaves_omitted_extremity_live() {
     let state = compute_state_before_from_dag(&DagInputs::new(
         &probe,
         &events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("the complete DAG with two live heads resolves");
@@ -967,14 +967,14 @@ fn test_compute_state_from_dag_is_deterministic_across_storage_order() {
     let state_forward = compute_state_before_from_dag(&DagInputs::new(
         &merge,
         &forward,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("complete State DAG must resolve");
     let state_reverse = compute_state_before_from_dag(&DagInputs::new(
         &merge,
         &reverse,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("complete State DAG must resolve regardless of storage order");
@@ -1025,7 +1025,7 @@ fn test_derive_auth_events_for_membership() {
     let mut state_at_tip = compute_state_before_from_dag(&DagInputs::new(
         &creator_join,
         &events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("state before creator join");
@@ -1172,7 +1172,7 @@ fn test_v2_2_derives_auth_from_single_state_parent_citation() {
     let state_before = compute_state_before_from_dag(&DagInputs::new(
         &bob_join,
         &events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("state before bob's join");
@@ -1210,7 +1210,7 @@ fn test_v2_2_derives_auth_from_single_state_parent_citation() {
     let result = check_auth_with_context(
         &authorized_bob_join,
         &room_state,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         None,
         Some(&events),
     );
@@ -1387,7 +1387,7 @@ fn authorise_against_dag(
     let state_before = compute_state_before_from_dag(&DagInputs::new(
         event,
         events,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         &empty_key,
     ))
     .expect("state before");
@@ -1399,7 +1399,7 @@ fn authorise_against_dag(
     let verdict = check_auth_with_context(
         &authorised,
         &room_state,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
         None,
         Some(events),
     );
@@ -1754,7 +1754,7 @@ fn test_v2_2_proposed_unconflicted_shadowing_counterexample() {
         compute_state_before_from_dag(&DagInputs::new(
             event,
             &events,
-            StateResVersion::V2_2,
+            rezzy::unstable::v2_1_1::msc4242::VERSION,
             &empty,
         ))
         .expect("complete state DAG")

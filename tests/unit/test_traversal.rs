@@ -245,7 +245,7 @@ fn run_auth_lookup_scenario(join_auth_includes_pl: bool, exp_v21: bool, exp_v211
         &utils::build_unconflicted_state_test_helper(&auth_context),
         &conflicted_events,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     let ok_v211 = resolved_v211.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.name"),
@@ -368,7 +368,7 @@ fn test_banned_sender_message_is_hard_rejected() {
     // Control: with no ban, bob is a valid public-rule member and his message
     // must resolve. This proves the hard-reject below is caused by the ban,
     // not by an otherwise-invalid fixture.
-    for version in [StateResVersion::V2_1, StateResVersion::V2_1_1] {
+    for version in [StateResVersion::V2_1, rezzy::unstable::v2_1_1::VERSION] {
         let mut control_conflicted = HashMap::new();
         control_conflicted.insert("$bob_join".to_string(), bob_join.clone());
         control_conflicted.insert("$bob_msg".to_string(), bob_msg.clone());
@@ -391,7 +391,7 @@ fn test_banned_sender_message_is_hard_rejected() {
     conflicted.insert("$ban_bob".to_string(), ban_bob);
     conflicted.insert("$bob_msg".to_string(), bob_msg.clone());
 
-    for version in [StateResVersion::V2_1, StateResVersion::V2_1_1] {
+    for version in [StateResVersion::V2_1, rezzy::unstable::v2_1_1::VERSION] {
         let resolved = resolve(
             &utils::build_unconflicted_state_test_helper(&auth_context),
             &conflicted,
@@ -484,7 +484,7 @@ fn test_v2_1_1_ancient_prev_event_allowed() {
         &utils::build_unconflicted_state_test_helper(&auth_context),
         &conflicted_events,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     // State resolution still passes because the auth_events are valid.
@@ -569,7 +569,7 @@ fn test_kahn_tiebreak_power_level_overwrites_via_auth() {
         &utils::build_unconflicted_state_test_helper(&auth_context),
         &conflicted_events,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     // The resolved state should contain the ban, not the join
@@ -661,7 +661,7 @@ fn test_kahn_tiebreak_mods_banning_each_other() {
     for version in [
         rezzy::StateResVersion::V2,
         rezzy::StateResVersion::V2_1,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     ] {
         let resolved = resolve(&unconflicted, &conflicted_events, &auth_context, version);
         assert_eq!(
@@ -807,7 +807,7 @@ fn test_v2_1_1_cve_demotion_evasion() {
         &unconflicted,
         &conflicted_events,
         &auth_context,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
     assert!(
         !resolved_v211.contains_key(&name_key),
@@ -976,7 +976,7 @@ fn test_v2_1_flaw_concurrent_ban_evasion() {
         &unconflicted,
         &conflicted_events,
         &auth_context,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     // V2.1.1 REJECTS Bob's concurrent name change!
@@ -1028,7 +1028,7 @@ fn test_v2_1_strictness_future_v2_2_should_pass() {
         "V2.1 rightfully rejected the event because the 1-hop auth list was incomplete."
     );
 
-    // A future State-DAGs algorithm (reserved as `StateResVersion::V2_2`, MSC4242)
+    // A future State-DAGs algorithm (reserved as `rezzy::unstable::v2_1_1::msc4242::VERSION`, MSC4242)
     // could theoretically pass this by validating the room state via
     // `prev_state_events` instead of relying on the fragile string array.
 }
@@ -1090,7 +1090,7 @@ fn test_v2_1_1_anomaly_06b_ghost_moderator() {
         &unconflicted_state,
         &conflicted_events,
         &auth_context,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     let nexy_member_key = (
@@ -1193,7 +1193,7 @@ fn test_v2_1_1_anomaly_02_admin_lockout() {
         &unconflicted_state,
         &conflicted_events,
         &auth_context,
-        rezzy::StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     let spammer_key = (
@@ -1636,7 +1636,7 @@ fn test_v2_1_1_power_phase_ban_supplementation() {
         &unconflicted,
         &conflicted,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     // Mallory's PL event must not win while she is banned. The auth-difference
@@ -1684,7 +1684,7 @@ fn test_v2_2_event_id_tiebreak() {
         &unconflicted,
         &conflicted,
         &auth_context,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
     );
 
     // $topic_b wins: both events have equal PL (0), empty mainline (position 0),
@@ -1728,7 +1728,7 @@ fn test_v2_1_1_creator_in_users_map_rejected() {
         &unconflicted,
         &conflicted,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     let pl_key = pl_key();
@@ -1800,7 +1800,7 @@ fn test_v2_1_1_ban_supplementation_return_path() {
         &unconflicted,
         &conflicted,
         &auth_context,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
     );
 
     // Mallory's PL must be rejected (she's banned)
@@ -1850,7 +1850,7 @@ fn progressively_banned_sender_scenario(
 /// rather than their local `auth_events` (where they are still joined).
 #[test]
 fn test_v2_1_1_power_phase_membership_bypass_prevention() {
-    let resolved = progressively_banned_sender_scenario(StateResVersion::V2_1_1);
+    let resolved = progressively_banned_sender_scenario(rezzy::unstable::v2_1_1::VERSION);
 
     let pl_key = pl_key();
 
@@ -1906,7 +1906,8 @@ fn test_process_pulled_event_with_rejected_missing_state() {
         state_map_with_member("$kick"),
     ];
 
-    let result = rezzy::resolve_state_maps(&state_maps, &auth_context, StateResVersion::V2_1_1);
+    let result =
+        rezzy::resolve_state_maps(&state_maps, &auth_context, rezzy::unstable::v2_1_1::VERSION);
 
     let member_key = (
         rezzy::basespec::event_types::EventType::from("m.room.member"),
@@ -2114,8 +2115,8 @@ fn test_auth_diff_context_event_does_not_clobber_agreed_key() {
         StateResVersion::V1,
         StateResVersion::V2,
         StateResVersion::V2_1,
-        StateResVersion::V2_1_1,
-        StateResVersion::V2_2,
+        rezzy::unstable::v2_1_1::VERSION,
+        rezzy::unstable::v2_1_1::msc4242::VERSION,
     ] {
         assert_eq!(
             auth_diff_context_event_scenario(version),

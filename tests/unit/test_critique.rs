@@ -157,7 +157,7 @@ fn resolve_full(events: &[LeanEvent], version: StateResVersion) -> ResolvedState
     }
 
     // Add conflicted state subgraph (MSC4297 / v2.1+)
-    if version == StateResVersion::V2_1 || version == StateResVersion::V2_1_1 {
+    if version == StateResVersion::V2_1 || version == rezzy::unstable::v2_1_1::VERSION {
         let subgraph = rezzy::compute_v2_1_conflicted_subgraph(&events_map, &conflicted_state_set);
         for (id, ev) in subgraph {
             conflicted_events.insert(id, ev);
@@ -238,7 +238,7 @@ fn load_pathology_fixture(jsonl_filename: &str) -> (Vec<LeanEvent>, EventMap) {
 
 fn resolve_pathology(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
     let (events, map) = load_pathology_fixture(jsonl_filename);
-    let resolved = resolve_full(&events, StateResVersion::V2_1_1);
+    let resolved = resolve_full(&events, rezzy::unstable::v2_1_1::VERSION);
     (resolved, map)
 }
 
@@ -246,7 +246,7 @@ fn assert_benign_convergence(jsonl_filename: &str) -> (ResolvedStateMap, EventMa
     let (events, map) = load_pathology_fixture(jsonl_filename);
 
     let resolved_v2_1 = resolve_full(&events, StateResVersion::V2_1);
-    let resolved_v2_1_1 = resolve_full(&events, StateResVersion::V2_1_1);
+    let resolved_v2_1_1 = resolve_full(&events, rezzy::unstable::v2_1_1::VERSION);
 
     assert_eq!(
         resolved_v2_1_1, resolved_v2_1,
@@ -341,8 +341,8 @@ fn test_dueling_admins_backdated_kick(version: StateResVersion) {
 cases!(test_dueling_admins_backdated_kick:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
-    v2_1_1 = StateResVersion::V2_1_1,
-    v2_2 = StateResVersion::V2_2,
+    v2_1_1 = rezzy::unstable::v2_1_1::VERSION,
+    v2_2 = rezzy::unstable::v2_1_1::msc4242::VERSION,
 );
 
 #[test]

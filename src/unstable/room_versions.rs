@@ -30,11 +30,16 @@ const fn experimental(
 
 static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // Room v12 with the rezzy-internal ban-evasion hardening resolver.
-    experimental("12.1", StateResVersion::V2_1_1, rules_v12(), Overlays::NONE),
+    experimental(
+        "12.1",
+        crate::unstable::v2_1_1::VERSION,
+        rules_v12(),
+        Overlays::NONE,
+    ),
     // MSC4242 State DAGs.
     experimental(
         "org.matrix.msc4242.12",
-        StateResVersion::V2_2,
+        crate::unstable::v2_1_1::msc4242::VERSION,
         rules_v12(),
         Overlays::NONE,
     ),
@@ -58,7 +63,7 @@ static EXPERIMENTAL: &[RoomVersionSpec] = &[
     // Rezzy V3 certified causal governance.
     experimental(
         "tk.nutra.cdo.12",
-        StateResVersion::V3,
+        crate::unstable::v2_1_1::cdo::VERSION,
         rules_v12(),
         Overlays::NONE,
     ),

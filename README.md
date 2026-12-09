@@ -46,10 +46,10 @@ version. Do not treat these algorithms, room-version admission, or their auth
 behavior as supported stable interfaces.
 
 Unstable code is separated by **source location**, not by Cargo features: the V3
-resolver and the retired CDO filter live under `src/unstable/cdo/` and are
-reached as `rezzy::unstable::cdo::…`. `V2.1.1`, `V2.2` and the Cygnus overlay
-are not fully separated yet and still have inline branches in shared modules;
-that migration is tracked in `docs/tech_debt.md`. See
+resolver and the retired CDO filter live under `src/unstable/v2_1_1/cdo/` and
+are reached as `rezzy::unstable::v2_1_1::cdo::…`. `V2.1.1`, `V2.2` and the
+Cygnus overlay are not fully separated yet and still have inline branches in
+shared modules; that migration is tracked in `docs/tech_debt.md`. See
 [`docs/unstable_room_versions.md`](docs/unstable_room_versions.md) for the
 status table and review policy.
 

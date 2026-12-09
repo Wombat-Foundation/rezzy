@@ -641,7 +641,7 @@ pub fn check_auth_with_context_and_overlays<
             "prev_events exceeds maximum allowed length of 20".into(),
         ));
     }
-    let is_msc4242 = matches!(version, StateResVersion::V2_2);
+    let is_msc4242 = version.hardening().state_dag_auth;
     if !is_msc4242 && event.auth_events().len() > 10 {
         return Err(AuthError::InvalidSyntax(
             "auth_events exceeds maximum allowed length of 10".into(),
@@ -810,7 +810,7 @@ pub fn check_auth_with_context_and_overlays<
     // `validate_msc4242_prev_state_events` (`src/state/dag.rs`), which
     // operates on `prev_state_events()` directly rather than through this
     // legacy citation-selection path.
-    if let Some(provider) = auth_context.filter(|_| version != StateResVersion::V2_2) {
+    if let Some(provider) = auth_context.filter(|_| !version.hardening().state_dag_auth) {
         const VALID_AUTH_TYPES: &[&str] = &[
             M_ROOM_CREATE,
             M_ROOM_MEMBER,
@@ -2184,7 +2184,7 @@ fn rules_for_auth_chain_event<Id, C, K>(
 where
     Id: EventId,
     C: EventContent,
-    K: StateKey,
+    K: StateKey + 'static,
 {
     let create = if event.event_type == M_ROOM_CREATE {
         Some(event)
@@ -2455,10 +2455,7 @@ pub fn warn_unexpected_auth_events<
         M_ROOM_THIRD_PARTY_INVITE,
     ];
 
-    let v12_plus = matches!(
-        version,
-        StateResVersion::V2_1 | StateResVersion::V2_1_1 | StateResVersion::V2_2
-    );
+    let v12_plus = version.is_v2_1_family();
 
     for auth_id in &event.auth_events {
         if let Some(auth_ev) = auth_context.get_event(auth_id) {

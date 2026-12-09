@@ -363,7 +363,7 @@ fn differential_v21_restores_unconflicted_state() {
     run_parallel(ITER_COUNT, |iter| {
         let mut rng = iteration_rng(BASE_SEED, iter);
         let problem = gen_problem(&mut rng, 1000 + iter * 13);
-        for version in [StateResVersion::V2_1, StateResVersion::V2_1_1] {
+        for version in [StateResVersion::V2_1, rezzy::unstable::v2_1_1::VERSION] {
             let resolved = resolve(&problem, version);
             for (key, expected) in &problem.unconflicted {
                 assert_eq!(
@@ -421,7 +421,7 @@ fn cdo_drop_rate_measured() {
                 while iter < ITER_COUNT {
                     let mut rng = iteration_rng(BASE_SEED, iter);
                     let problem = gen_problem(&mut rng, 1000 + iter * 13);
-                    let safe = rezzy::unstable::cdo::filter::apply_cdo_filter(
+                    let safe = rezzy::unstable::v2_1_1::cdo::filter::apply_cdo_filter(
                         &problem.conflicted,
                         &problem.auth_context,
                     );
@@ -668,7 +668,8 @@ fn dominated_winner_generator() {
     for i in 0u64..ITER_COUNT {
         let mut rng = iteration_rng(0xABCD_EF01_2345_6789, i);
         let p = gen_dominated_winner_problem(&mut rng, 5000 + i * 7);
-        let safe = rezzy::unstable::cdo::filter::apply_cdo_filter(&p.conflicted, &p.auth_context);
+        let safe =
+            rezzy::unstable::v2_1_1::cdo::filter::apply_cdo_filter(&p.conflicted, &p.auth_context);
         let dropped: Vec<String> = p
             .conflicted
             .keys()
@@ -676,7 +677,7 @@ fn dominated_winner_generator() {
             .cloned()
             .collect();
         let r21 = resolve(&p, StateResVersion::V2_1);
-        let r211 = resolve(&p, StateResVersion::V2_1_1);
+        let r211 = resolve(&p, rezzy::unstable::v2_1_1::VERSION);
         if let Some(w) = r21.get(&victim_key) {
             if dropped.iter().any(|d| d == w) {
                 dropped_winners += 1;
@@ -715,7 +716,7 @@ fn power_phase_fallback_generator() {
         let mut rng = iteration_rng(0x1357_9BDF_2468_ACE0, i);
         let p = gen_power_phase_fallback_problem(&mut rng, 6000 + i * 11);
         let r21 = resolve(&p, StateResVersion::V2_1);
-        let r211 = resolve(&p, StateResVersion::V2_1_1);
+        let r211 = resolve(&p, rezzy::unstable::v2_1_1::VERSION);
         if r21 != r211 {
             diverged += 1;
         }
@@ -762,8 +763,8 @@ fn determinism_same_input_same_output() {
             conflicted: rev_conflicted,
             auth_context: rev_auth,
         };
-        let a = resolve(&problem, StateResVersion::V2_1_1);
-        let b = resolve(&problem_b, StateResVersion::V2_1_1);
+        let a = resolve(&problem, rezzy::unstable::v2_1_1::VERSION);
+        let b = resolve(&problem_b, rezzy::unstable::v2_1_1::VERSION);
         assert_eq!(
             a, b,
             "resolution not deterministic under different map insertion orders on iteration {iter}"
@@ -901,7 +902,7 @@ fn cdo_dominator_validity_gap_scope_inverted() {
             auth_context: ac,
         };
         let r21 = resolve(&p, StateResVersion::V2_1);
-        let r211 = resolve(&p, StateResVersion::V2_1_1);
+        let r211 = resolve(&p, rezzy::unstable::v2_1_1::VERSION);
         // Correct behavior: the auth-invalid dominator must not erase the join.
         assert_eq!(
             r21.get(&victim_key),

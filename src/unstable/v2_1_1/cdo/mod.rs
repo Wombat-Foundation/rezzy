@@ -3,7 +3,7 @@
 //! Everything in this directory belongs to the `tk.nutra.cdo.12` lineage and
 //! is **not** part of any accepted Matrix specification or stable room
 //! version. It lives under [`crate::unstable`] so its status is visible in the
-//! module path (`rezzy::unstable::cdo::…`) and in the source tree.
+//! module path (`rezzy::unstable::v2_1_1::cdo::…`) and in the source tree.
 //!
 //! | Module | Status | Notes |
 //! |---|---|---|
@@ -16,3 +16,16 @@
 
 pub mod filter;
 pub mod v3;
+
+use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};
+
+/// The V3 (certified causal governance) resolver version: V2.1.1 without
+/// transitive traversal, resolved by its own dedicated resolver.
+pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive(
+    "V3",
+    HardeningOverrides {
+        transitive_auth_traversal: Some(false),
+        dedicated_resolver: Some(true),
+        ..HardeningOverrides::NONE
+    },
+);

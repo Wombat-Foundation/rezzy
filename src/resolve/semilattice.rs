@@ -382,7 +382,7 @@ where
 /// internally.
 ///
 /// # Panics
-/// Panics if `inputs.version` is [`StateResVersion::V3`].
+/// Panics if `inputs.version` is [`crate::unstable::v2_1_1::cdo::VERSION`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_semilattice_fold_with_conflicted_keys<Id, C, S1, S2>(

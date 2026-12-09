@@ -570,7 +570,7 @@ mod tests {
             Row {
                 id: "12.1",
                 stability: Stability::Experimental,
-                resolver: StateResVersion::V2_1_1,
+                resolver: crate::unstable::v2_1_1::VERSION,
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,
@@ -582,7 +582,7 @@ mod tests {
             Row {
                 id: "org.matrix.msc4242.12",
                 stability: Stability::Experimental,
-                resolver: StateResVersion::V2_2,
+                resolver: crate::unstable::v2_1_1::msc4242::VERSION,
                 strict: true,
                 redaction: RedactionProfile::V11,
                 ref_hash: true,

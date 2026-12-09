@@ -77,11 +77,11 @@ fn test_pathology_duplicate_auth_poisoning() {
         &mut cache_v21,
     );
 
-    let mut cache_v211 = LocalAuthCache::new(StateResVersion::V2_1_1);
+    let mut cache_v211 = LocalAuthCache::new(rezzy::unstable::v2_1_1::VERSION);
     let resolved_v211 = resolve_v_with_cache(
         &auth_context,
         &conflicted_events,
-        StateResVersion::V2_1_1,
+        rezzy::unstable::v2_1_1::VERSION,
         &mut cache_v211,
     );
 
@@ -154,7 +154,11 @@ fn test_pathology_invite_lock() {
         .expect("winning event must exist");
     assert_eq!(event_v21.get_membership(), Some("join"));
 
-    let resolved_v211 = resolve_v(&auth_context, &conflicted_events, StateResVersion::V2_1_1);
+    let resolved_v211 = resolve_v(
+        &auth_context,
+        &conflicted_events,
+        rezzy::unstable::v2_1_1::VERSION,
+    );
     let winning_v211 = resolved_v211
         .get(&user_key)
         .expect("V2.1.1 must also keep @nexy:B joined (no hallucinated missing join)");

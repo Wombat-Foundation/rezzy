@@ -8,7 +8,7 @@ pub mod sorting;
 pub mod subgraph;
 
 // The retired CDO filter and the experimental V3 (`tk.nutra.cdo.12`) resolver
-// live under `crate::unstable::cdo`. They are deliberately not re-exported
+// live under `crate::unstable::v2_1_1::cdo`. They are deliberately not re-exported
 // here: the `unstable` path is the contract.
 pub use iterative::*;
 pub use multi::*;

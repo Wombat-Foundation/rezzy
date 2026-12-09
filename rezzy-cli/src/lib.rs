@@ -639,7 +639,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         m
     };
 
-    if version != rezzy::StateResVersion::V2_1 && version != rezzy::StateResVersion::V2_1_1 {
+    if version != rezzy::StateResVersion::V2_1 && version != rezzy::unstable::v2_1_1::VERSION {
         apply_global_power_levels(&mut events_map, &creator_user_id, version);
     }
 
