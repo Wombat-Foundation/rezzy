@@ -1158,7 +1158,11 @@ pub(crate) fn apply_non_power_phase_with_deltas<'a, 'e, Id, C, K, S1, S2, R: Rul
     S2: BuildHasher,
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
-    // TODO: extend can reallocate and the ptr::eq scan below is O(n*d); index the dropped events if d grows.
+    // TODO: extend can reallocate when events were dropped.
+    let dropped_addrs: alloc::collections::BTreeSet<usize> = dropped
+        .iter()
+        .map(|d| core::ptr::from_ref(*d) as usize)
+        .collect();
     non_power_list.extend(dropped.iter().copied());
     mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
         &mut non_power_list,
@@ -1168,7 +1172,7 @@ pub(crate) fn apply_non_power_phase_with_deltas<'a, 'e, Id, C, K, S1, S2, R: Rul
     );
 
     for event in non_power_list {
-        if dropped.iter().any(|d| core::ptr::eq(*d, event)) {
+        if dropped_addrs.contains(&(core::ptr::from_ref(event) as usize)) {
             record_screened_non_power_delta(event, resolved, deltas);
             continue;
         }
@@ -1577,7 +1581,7 @@ mod tests {
             event_type: "m.room.create".into(),
             state_key: Some(String::new()),
             sender: "@admin:example.com".into(),
-            content: crate::json!({"room_version": "12", "creator": "@admin:example.com"}),
+            content: crate::json!({"room_version": "12.1", "creator": "@admin:example.com"}),
             ..Default::default()
         };
         let admin_join = member_ev(
@@ -1833,6 +1837,25 @@ mod tests {
         // Bob sorts first (earlier timestamp): his screened delta records the
         // key before the admin's accepted event lands.
         let first = conflicted(10, 20);
+        // The hook itself must drop bob and keep the admin.
+        let mut resolved = unconflicted.clone();
+        resolved.insert(
+            (
+                EventType::from(M_ROOM_MEMBER),
+                "@bob:example.com".to_string(),
+            ),
+            "$ban_bob".to_string(),
+        );
+        let mut candidates: Vec<&LeanEvent> = first.values().collect();
+        let dropped = <crate::unstable::v2_1_1::V2_1_1 as Rules>::screen_events(
+            &mut candidates,
+            &resolved,
+            &unconflicted,
+            &ac,
+        );
+        assert!(dropped.iter().any(|e| e.event_id == "$bob_topic"));
+        assert!(candidates.iter().any(|e| e.event_id == "$admin_topic"));
+        assert!(candidates.iter().all(|e| e.event_id != "$bob_topic"));
         let deltas = deltas_for(
             crate::unstable::v2_1_1::V2_1_1,
             &unconflicted,
