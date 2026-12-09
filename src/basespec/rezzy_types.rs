@@ -1378,7 +1378,8 @@ pub fn ingest_events(
 /// [`ingest_events`] under explicitly selected compile-time rules.
 ///
 /// The registry row for `room_version` must be admitted by `R`, and every
-/// overlay it requires must be in [`Rules::implemented_overlays`]; otherwise
+/// overlay it requires must be in
+/// [`Rules::implemented_overlays`](crate::basespec::rules::Rules::implemented_overlays); otherwise
 /// the whole batch is refused before parsing. This makes overlay admission an
 /// ingest gate, not only an auth-time check.
 ///
@@ -3488,10 +3489,10 @@ impl LeanEvent<String, Value, String> {
         Self::from_value_with_rules::<crate::basespec::rules::Stable>(value, room_version)
     }
 
-    /// [`from_value`] under explicitly selected compile-time rules.
+    /// [`from_value`](Self::from_value) under explicitly selected compile-time rules.
     ///
     /// # Errors
-    /// Returns `Err` for the same reasons as [`from_value`], including a
+    /// Returns `Err` for the same reasons as [`from_value`](Self::from_value), including a
     /// room version the selected rules do not recognise.
     #[allow(clippy::too_many_lines)]
     pub fn from_value_with_rules<R: crate::basespec::rules::Rules>(
