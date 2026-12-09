@@ -603,7 +603,7 @@ struct ResolveOptions<'a, Id, C, K> {
     precomputed_auth_diff: Option<&'a [Id]>,
 }
 
-pub(crate) fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
+fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,
     state_maps: &[SharedState<Id, K>],
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,

@@ -1,8 +1,5 @@
 use crate::utils;
-use rezzy::{
-    resolve_iterative_sort, resolve_iterative_sort_with_cache, LeanEvent, LocalAuthCache,
-    StateResVersion,
-};
+use rezzy::{LeanEvent, LocalAuthCache, StateResVersion};
 use std::collections::HashMap;
 
 /// Resolves the standard fixture for `version` with fresh caches.

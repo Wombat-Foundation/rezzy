@@ -11,7 +11,7 @@
 mod utils;
 
 use rezzy::basespec::event_types::EventType;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 use std::path::Path;
 

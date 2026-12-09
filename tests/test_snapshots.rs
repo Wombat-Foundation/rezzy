@@ -12,7 +12,7 @@
 mod utils;
 
 use rezzy::JsonValue as Value;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 use utils::to_event_map;
 

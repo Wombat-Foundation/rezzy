@@ -387,7 +387,7 @@ fn test_compute_topo_positions_ignores_federation_depth() {
 
 #[test]
 fn test_resolve_merge_fast_path_hashed_mismatch() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, HashedState, LocalAuthCache};
+    use rezzy::state::at::{HashedState, LocalAuthCache};
 
     let creator = "@admin:example.com".to_string();
 
@@ -761,7 +761,7 @@ fn test_resolve_merged_parent_states_update_arm() {
 /// diff arms `Add` and `Remove` when parent states genuinely differ.
 #[test]
 fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, LocalAuthCache};
+    use rezzy::state::at::LocalAuthCache;
 
     let events_map = event_map_lines(&[CREATOR_X_ROOT, CREATOR_X_JOIN]);
 
@@ -828,7 +828,7 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
 /// join), producing an Update diff.
 #[test]
 fn test_resolve_merge_fast_path_hashed_update_arm() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, LocalAuthCache};
+    use rezzy::state::at::LocalAuthCache;
 
     let events_map = event_map_lines(&[
         CREATOR_X_ROOT,

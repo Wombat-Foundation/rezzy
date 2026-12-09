@@ -1,7 +1,7 @@
 use crate::utils;
 use crate::utils::to_event_map;
 use crate::utils_extra;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::{HashMap, HashSet};
 
 type ResolvedStateMap = HashMap<(String, String), String>;

@@ -89,7 +89,9 @@ pub(crate) struct OverlayState<'a, Id, C, S1, S2, K = String, R = crate::basespe
     pub(crate) sort_set: &'a HashMap<Id, LeanEvent<Id, C, K>, S2>,
     pub(crate) local_auth: BTreeMap<(EventType, K), LeanEvent<Id, C, K>>,
     pub(crate) create_ev: Option<&'a LeanEvent<Id, C, K>>,
+    #[allow(dead_code)]
     pub(crate) version: StateResVersion,
+    #[allow(dead_code)]
     pub(crate) rules: R,
     pub(crate) is_power_phase: bool,
     pub(crate) candidate_event_type: &'a str,
@@ -1522,6 +1524,7 @@ pub(crate) struct MergeContext<'a, Id, C, S, K, R = crate::basespec::rules::Stab
 
 impl<'a, Id, C, S, K> MergeContext<'a, Id, C, S, K> {
     /// Bundles the merge inputs under stock (stable) rules.
+    #[allow(dead_code)]
     pub fn new(
         events_map: &'a EventMap<Id, C, K, S>,
         global_auth_cache: &'a mut LocalAuthCache<Id, C, K>,

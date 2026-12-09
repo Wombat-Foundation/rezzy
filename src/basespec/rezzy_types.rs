@@ -148,10 +148,6 @@ pub enum ResolverAlgorithm {
     V2_1,
 }
 
-/// Drops a non-power event given its sender's current membership (`None` if
-/// the sender has no membership event in the resolved state).
-pub type SenderScreen = fn(Option<&str>) -> bool;
-
 /// Capability flags a resolver variant layers over its base algorithm.
 ///
 /// All stable versions use [`Hardening::NONE`]. Unstable resolver variants
@@ -160,14 +156,6 @@ pub type SenderScreen = fn(Option<&str>) -> bool;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Hardening {
-    /// Narrow the power-phase local-auth fallback to required auth types.
-    pub restrict_power_phase_local_auth: bool,
-    /// Decide, from the sender's membership in the resolved state, whether a
-    /// non-power conflicted event is dropped before mainline sort. Core only
-    /// looks the membership up; the decision is the variant's.
-    pub sender_screen: Option<SenderScreen>,
-    /// Gather transitive auth context via memoized traversal.
-    pub transitive_auth_traversal: bool,
     /// Authorize against the State DAG (MSC4242) instead of an auth-event chain.
     pub state_dag_auth: bool,
     /// Not resolvable by the legacy iterative pipeline; needs its own resolver.
@@ -177,12 +165,6 @@ pub struct Hardening {
 /// Flags a derived variant overrides; `None` inherits the parent's value.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HardeningOverrides {
-    /// See [`Hardening::restrict_power_phase_local_auth`].
-    pub restrict_power_phase_local_auth: Option<bool>,
-    /// See [`Hardening::screen_banned_senders`].
-    pub sender_screen: Option<SenderScreen>,
-    /// See [`Hardening::transitive_auth_traversal`].
-    pub transitive_auth_traversal: Option<bool>,
     /// See [`Hardening::state_dag_auth`].
     pub state_dag_auth: Option<bool>,
     /// See [`Hardening::dedicated_resolver`].
@@ -192,9 +174,6 @@ pub struct HardeningOverrides {
 impl HardeningOverrides {
     /// Inherit everything.
     pub const NONE: Self = Self {
-        restrict_power_phase_local_auth: None,
-        sender_screen: None,
-        transitive_auth_traversal: None,
         state_dag_auth: None,
         dedicated_resolver: None,
     };
@@ -210,18 +189,6 @@ const fn pick(over: Option<bool>, inherited: bool) -> bool {
 impl Hardening {
     const fn overridden_by(self, o: HardeningOverrides) -> Self {
         Self {
-            restrict_power_phase_local_auth: pick(
-                o.restrict_power_phase_local_auth,
-                self.restrict_power_phase_local_auth,
-            ),
-            sender_screen: match o.sender_screen {
-                Some(f) => Some(f),
-                None => self.sender_screen,
-            },
-            transitive_auth_traversal: pick(
-                o.transitive_auth_traversal,
-                self.transitive_auth_traversal,
-            ),
             state_dag_auth: pick(o.state_dag_auth, self.state_dag_auth),
             dedicated_resolver: pick(o.dedicated_resolver, self.dedicated_resolver),
         }
@@ -229,9 +196,6 @@ impl Hardening {
 
     /// No hardening: stock behavior.
     pub const NONE: Self = Self {
-        restrict_power_phase_local_auth: false,
-        sender_screen: None,
-        transitive_auth_traversal: false,
         state_dag_auth: false,
         dedicated_resolver: false,
     };
@@ -372,8 +336,8 @@ impl StateResVersion {
     /// place a future merge (or anyone) can get this polarity wrong, and one
     /// place a test pins it. See `has_ban_evasion_hardening_table` below.
     #[must_use]
-    pub const fn has_ban_evasion_hardening(&self) -> bool {
-        self.hardening.sender_screen.is_some()
+    pub fn has_ban_evasion_hardening(&self) -> bool {
+        !self.is_stable()
     }
 
     /// Returns `true` for room versions that support the

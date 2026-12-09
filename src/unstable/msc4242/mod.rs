@@ -6,7 +6,6 @@
 pub mod dag;
 
 use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};
-use crate::basespec::rules::Rules;
 
 /// The V2.2 (State DAG) resolver version: V2.1.1 plus State DAG authorization.
 pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive(

@@ -21,19 +21,10 @@ use crate::basespec::rules::{LocalAuthQuery, Rules};
 use crate::state::at::SharedState;
 use core::borrow::Borrow;
 
-/// Banned-sender screen predicate for [`VERSION`]'s legacy flag form (a named
-/// `fn` so version equality compares equal across uses).
-fn screen_banned(membership: Option<&str>) -> bool {
-    membership == Some(MEM_BAN)
-}
-
 /// The V2.1.1 resolver version (metadata; behaviour lives in [`V2_1_1`]).
 pub const VERSION: StateResVersion = StateResVersion::V2_1.derive(
     "V2_1_1",
     HardeningOverrides {
-        restrict_power_phase_local_auth: Some(true),
-        sender_screen: Some(screen_banned),
-        transitive_auth_traversal: Some(true),
         ..HardeningOverrides::NONE
     },
 );

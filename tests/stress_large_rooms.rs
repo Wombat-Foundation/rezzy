@@ -14,7 +14,7 @@ extern crate std;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 use utils::to_event_map;
 

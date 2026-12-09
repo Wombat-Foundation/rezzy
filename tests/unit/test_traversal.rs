@@ -3,7 +3,7 @@ use crate::utils;
 use crate::utils_extra;
 use rezzy::basespec::event_types::EventType;
 use rezzy::json;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 
 fn events_by_id(events: Vec<LeanEvent>) -> HashMap<String, LeanEvent> {

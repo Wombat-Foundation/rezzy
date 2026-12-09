@@ -28,7 +28,7 @@
     clippy::too_many_arguments
 )]
 
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 

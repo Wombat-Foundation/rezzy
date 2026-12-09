@@ -11,7 +11,6 @@ use crate::utils;
 use crate::utils::to_event_map;
 
 use rezzy::basespec::event_types::EventType;
-use rezzy::resolve::multi::resolve_state_maps_lazy_with_diff;
 use rezzy::unstable::semilattice::resolve_semilattice_fold;
 use rezzy::{LeanEvent, PersistentOrdMap, StateResVersion};
 use std::collections::HashMap;

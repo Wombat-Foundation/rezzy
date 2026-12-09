@@ -24,7 +24,6 @@ use crate::basespec::rezzy_types::{HardeningOverrides, StateResVersion};
 pub const VERSION: StateResVersion = crate::unstable::v2_1_1::VERSION.derive(
     "V3",
     HardeningOverrides {
-        transitive_auth_traversal: Some(false),
         dedicated_resolver: Some(true),
         ..HardeningOverrides::NONE
     },
