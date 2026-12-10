@@ -90,6 +90,9 @@ pub struct Args {
     pub at: Option<String>,
 
     /// Validate input only; suppress state output and exit.
+    ///
+    /// An unsupported declared `m.room.create.content.room_version` is still
+    /// an error here, even though no resolution runs.
     pub check: bool,
 
     /// Server name embedded as the origin in `-f federation` output.
@@ -244,7 +247,8 @@ pub fn cli_command() -> clap::Command {
             clap::Arg::new("check")
                 .short('c')
                 .long("check")
-                .action(clap::ArgAction::SetTrue),
+                .action(clap::ArgAction::SetTrue)
+                .help("Validate input only (still rejects an unsupported declared room version)"),
         )
         .arg(
             clap::Arg::new("origin")
@@ -388,12 +392,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             version,
             rules: detected_selection.map_or(utils::RulesSelection::Stable, |s| s.rules),
         },
-        None => detected_selection.ok_or_else(|| {
-            error::AppError::new(
-                error::ErrorCode::NoCreateEvent,
-                "No m.room.create event found — cannot detect room version. Use --state-res to specify the algorithm manually.",
-            )
-        })?,
+        None => detected_selection.ok_or_else(utils::no_create_event_error)?,
     };
 
     let event_count = raw_events.len();

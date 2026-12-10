@@ -57,6 +57,9 @@ pub struct LocalAuthQuery {
 }
 
 /// Leaf behaviour that differs between resolver versions.
+///
+/// `'static` is required so caches can identify the rules type with
+/// [`core::any::TypeId::of`] instead of comparing `type_name` strings.
 pub trait Rules: Copy + 'static {
     /// Whether `version` is the one these rules implement. Resolver entry
     /// points assert this so a version value can never run under another

@@ -69,7 +69,10 @@ pub type LocalAuthCacheMap<Id, C, K> = BTreeMap<(EventType, K), LocalAuthEntry<I
 /// (higher-level helpers like `resolve_iterative_sort_with_cache*` do this automatically).
 pub struct LocalAuthCache<Id = String, C = crate::json::Value, K = String> {
     pub version: StateResVersion,
-    /// Rules type that produced the cached auth entries.
+    /// `TypeId` of the rules type that produced the cached auth entries.
+    ///
+    /// This was `&'static str`; `None` means no rules type has been recorded.
+    /// Entries are cleared whenever this differs from the active rules.
     pub rules_type: Option<core::any::TypeId>,
     pub map: crate::HashMap<Id, LocalAuthCacheMap<Id, C, K>>,
 }
@@ -4500,5 +4503,59 @@ mod tests {
             .expect("member key must be present in local auth");
         assert_eq!(entry.event.event_id, "M2", "shallower depth must win");
         assert_eq!(entry.auth_depth, 1);
+    }
+
+    /// Regression for C→A→P: a cache hit on A must still walk A's auth parents
+    /// when the rules enable parent traversal while memoized-ancestor merging
+    /// is disabled. Otherwise P (a state event under A) never reaches C's
+    /// result.
+    #[test]
+    fn test_local_auth_cache_hit_walks_parents_when_required() {
+        #[derive(Clone, Copy)]
+        struct WalkParents;
+        impl crate::basespec::rules::Rules for WalkParents {
+            fn parent_traversal_depth(current: usize) -> Option<usize> {
+                Some(current.saturating_add(1))
+            }
+
+            /// Explicit rather than relying on the trait default: this is the
+            /// condition under which the cache-hit parent walk matters.
+            fn cached_ancestor_depth(_current: usize, _ancestor: usize) -> Option<usize> {
+                None
+            }
+        }
+
+        let power = LeanEvent {
+            state_key: Some(String::new()),
+            content: json!({}),
+            ..test_event("$p", "m.room.power_levels", "@admin:x")
+        };
+        let a = LeanEvent {
+            auth_events: vec!["$p".into()],
+            ..test_event("$a", "m.room.message", "@admin:x")
+        };
+        let c = LeanEvent {
+            auth_events: vec!["$a".into()],
+            ..test_event("$c", "m.room.message", "@admin:x")
+        };
+        let auth_context: HashMap<String, LeanEvent> =
+            [("$p".into(), power), ("$a".into(), a.clone())]
+                .into_iter()
+                .collect();
+        let conflicted: HashMap<String, LeanEvent> = HashMap::new();
+        let mut cache = LocalAuthCache::new(StateResVersion::V2);
+
+        // Warm the cache with A, whose local auth contains P.
+        let first = compute_local_auth(&a, &auth_context, &conflicted, &mut cache, WalkParents);
+        let key = (EventType::from("m.room.power_levels"), String::new());
+        assert_eq!(first.get(&key).map(|e| e.event_id.as_str()), Some("$p"));
+
+        // C hits A's cache entry; it must still reach P through the parent walk.
+        let second = compute_local_auth(&c, &auth_context, &conflicted, &mut cache, WalkParents);
+        assert_eq!(
+            second.get(&key).map(|e| e.event_id.as_str()),
+            Some("$p"),
+            "cache hit must not drop the parent state event"
+        );
     }
 }

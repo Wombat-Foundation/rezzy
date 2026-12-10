@@ -169,7 +169,16 @@ pub fn detect_version(
         return parse_room_version("1");
     }
 
-    bail_code!(
+    Err(no_create_event_error())
+}
+
+/// The single message for input with no `m.room.create` event.
+///
+/// Shared by detection and the `--state-res` fallback path so the wording
+/// cannot drift between them.
+#[must_use]
+pub fn no_create_event_error() -> AppError {
+    err!(
         ErrorCode::NoCreateEvent,
         "No m.room.create event found — cannot detect room version. \
          Use --state-res to specify the algorithm manually."
@@ -625,6 +634,9 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
     ))
 }
 
+/// Borrowed event map used by the partitioning helpers.
+type EventsMap<'a, S> = &'a HashMap<String, LeanEvent, S>;
+
 /// Rules-aware state partitioning for wire formats with non-stock auth rules.
 ///
 /// # Panics
@@ -982,7 +994,7 @@ pub fn resolve_partitioned_state_with_rules<
 >(
     rules: R,
     heads: &[String],
-    events_map: &HashMap<String, LeanEvent, S1>,
+    events_map: EventsMap<'_, S1>,
     version: StateResVersion,
     auth_graph: &rezzy::auth::roaring::AuthGraph,
     unconflicted_state: &ResolvedState,

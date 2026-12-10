@@ -56,6 +56,9 @@ use crate::state::diff::{StateDiff, StateDiffEntry};
 use crate::{FastMap, FastSet, HashMap};
 use alloc::vec::Vec;
 
+/// Borrowed state maps being resolved.
+type StateMaps<'a, Id, K> = &'a [SharedState<Id, K>];
+
 /// Partitions N state maps into unconflicted state (agreed by all) and a set
 /// of conflicted event IDs (present in some forks with different values).
 ///
@@ -805,39 +808,6 @@ where
 /// # Panics
 ///
 /// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
-/// is missing from `event_context`, or if an unconflicted state or auth-chain
-/// event needed for the auth difference is missing.
-///
-#[must_use]
-pub fn resolve_state_maps_diff<Id, C, S, K>(
-    base_state_index: usize,
-    state_maps: &[SharedState<Id, K>],
-    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
-    version: StateResVersion,
-    empty_key: &K,
-) -> StateDiff<Id, K>
-where
-    Id: EventId,
-    C: EventContent + Clone,
-    S: core::hash::BuildHasher,
-    K: StateKey,
-    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
-{
-    resolve_state_maps_diff_with(
-        crate::basespec::rules::Stable,
-        base_state_index,
-        state_maps,
-        event_context,
-        version,
-        empty_key,
-    )
-}
-
-/// Rules-generic form of [`resolve_state_maps_diff`].
-///
-/// # Panics
-///
-/// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
 /// is missing from `event_context`, if `version` is not admitted by `rules` or
 /// requires a dedicated resolver, or if an unconflicted state or auth-chain
 /// event needed for the auth difference is missing.
@@ -845,7 +815,7 @@ where
 pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,
     base_state_index: usize,
-    state_maps: &[SharedState<Id, K>],
+    state_maps: StateMaps<'_, Id, K>,
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
     version: StateResVersion,
     empty_key: &K,

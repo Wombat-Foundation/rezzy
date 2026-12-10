@@ -185,6 +185,17 @@ pub fn describe_jsonl_with_rules<R: crate::basespec::rules::Rules>(
     records
 }
 
+/// [`describe_jsonl_with_rules`] with the rules passed by value, so callers
+/// that select rules at runtime can dispatch through one shared macro arm.
+#[must_use]
+pub fn describe_jsonl_under_rules<R: crate::basespec::rules::Rules>(
+    _rules: R,
+    jsonl: &str,
+    room_version: &str,
+) -> Vec<JsonValue> {
+    describe_jsonl_with_rules::<R>(jsonl, room_version)
+}
+
 /// The report document: `{"room_version": …, "events": [records]}`.
 #[must_use]
 pub fn report(records: Vec<JsonValue>, room_version: &str) -> JsonValue {

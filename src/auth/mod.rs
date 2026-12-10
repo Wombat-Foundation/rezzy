@@ -3032,6 +3032,24 @@ mod tests {
         state
     }
 
+    /// A create event with no `content.room_version` must still resolve to the
+    /// spec-defined v1 default under an overlay ruleset (MSC3389) that can only
+    /// look up its own row. Regression for treating "missing" as "unrecognised".
+    #[test]
+    fn declared_rules_default_to_v1_under_msc3389_without_room_version() {
+        let mut state = RoomState::new();
+        state.insert(
+            (M_ROOM_CREATE.into(), String::new()),
+            make_test_event("$create", M_ROOM_CREATE, "@creator:x", json!({})),
+        );
+        let rules_state = WithRules::<crate::unstable::msc3389::Msc3389, _>::new(&state);
+        let rules = declared_rules(&rules_state).expect("missing room_version defaults to v1");
+        let v1 = crate::basespec::room_versions::v1_default_rules();
+        assert_eq!(rules.event_ids, v1.event_ids);
+        assert_eq!(rules.redaction, v1.redaction);
+        assert!(!rules.pl_rules_v10, "the fallback must be v1, not v10+");
+    }
+
     /// The invite event used by the `reject_flagged_auth_state` tests.
     fn make_invite_event() -> LeanEvent<String> {
         LeanEvent {
