@@ -41,8 +41,20 @@ fn linked_ids(event: &JsonValue, field: &str) -> Result<JsonValue, String> {
 /// hash covers it.
 #[must_use]
 pub fn wire_event(event: &JsonValue, room_version: &str) -> JsonValue {
+    wire_event_with_rules::<crate::basespec::rules::Stable>(event, room_version)
+}
+
+/// Rules-aware counterpart to [`wire_event`].
+#[must_use]
+pub fn wire_event_with_rules<R: crate::basespec::rules::Rules>(
+    event: &JsonValue,
+    room_version: &str,
+) -> JsonValue {
     let mut wire = event.clone();
-    if !crate::has_opaque_event_ids(room_version) {
+    let opaque_ids = R::lookup_compatible(room_version).is_some_and(|spec| {
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque
+    });
+    if !opaque_ids {
         if let Some(object) = wire.as_object_mut() {
             let _ = object.remove("event_id");
         }
@@ -58,6 +70,15 @@ pub fn wire_event(event: &JsonValue, room_version: &str) -> JsonValue {
 /// and the redacted event. Missing link fields become empty arrays.
 #[must_use]
 pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
+    describe_event_with_rules::<crate::basespec::rules::Stable>(event, room_version)
+}
+
+/// Rules-aware counterpart to [`describe_event`].
+#[must_use]
+pub fn describe_event_with_rules<R: crate::basespec::rules::Rules>(
+    event: &JsonValue,
+    room_version: &str,
+) -> JsonValue {
     let mut record = crate::json!({});
     if !event.is_object() {
         let _ = record.insert(
@@ -76,9 +97,12 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
             }
         }
     }
-    let wire = wire_event(event, room_version);
-    if !crate::has_opaque_event_ids(room_version) {
-        match crate::reference_hash(&wire, room_version) {
+    let wire = wire_event_with_rules::<R>(event, room_version);
+    let opaque_ids = R::lookup_compatible(room_version).is_some_and(|spec| {
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque
+    });
+    if !opaque_ids {
+        match crate::reference_hash_with_rules::<R>(&wire, room_version) {
             Ok(hash) => {
                 let _ = record.insert(
                     String::from("event_id"),
@@ -91,7 +115,7 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
             }
         }
     }
-    let content_hash = crate::verify_content_hash(&wire, room_version);
+    let content_hash = crate::verify_content_hash_with_rules::<R>(&wire, room_version);
     let content_hash_ok = content_hash.is_ok();
     let _ = record.insert(
         String::from("claimed_event_id"),
@@ -117,7 +141,7 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
         // The form to keep when the content hash does not cover the content.
         let _ = record.insert(
             String::from("redacted"),
-            crate::redact_json(event, room_version),
+            crate::redact_json_with_rules::<R>(event, room_version),
         );
     }
     record
@@ -127,13 +151,22 @@ pub fn describe_event(event: &JsonValue, room_version: &str) -> JsonValue {
 /// 1-based `line` number; unparsable lines become `error` records.
 #[must_use]
 pub fn describe_jsonl(jsonl: &str, room_version: &str) -> Vec<JsonValue> {
+    describe_jsonl_with_rules::<crate::basespec::rules::Stable>(jsonl, room_version)
+}
+
+/// Rules-aware counterpart to [`describe_jsonl`].
+#[must_use]
+pub fn describe_jsonl_with_rules<R: crate::basespec::rules::Rules>(
+    jsonl: &str,
+    room_version: &str,
+) -> Vec<JsonValue> {
     let mut records = Vec::new();
     for (index, line) in jsonl.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let mut record = match JsonValue::parse(line.trim()) {
-            Ok(event) => describe_event(&event, room_version),
+            Ok(event) => describe_event_with_rules::<R>(&event, room_version),
             Err(error) => {
                 let mut bad = crate::json!({});
                 let _ = bad.insert(
@@ -152,6 +185,17 @@ pub fn describe_jsonl(jsonl: &str, room_version: &str) -> Vec<JsonValue> {
     records
 }
 
+/// [`describe_jsonl_with_rules`] with the rules passed by value, so callers
+/// that select rules at runtime can dispatch through one shared macro arm.
+#[must_use]
+pub fn describe_jsonl_under_rules<R: crate::basespec::rules::Rules>(
+    _rules: R,
+    jsonl: &str,
+    room_version: &str,
+) -> Vec<JsonValue> {
+    describe_jsonl_with_rules::<R>(jsonl, room_version)
+}
+
 /// The report document: `{"room_version": …, "events": [records]}`.
 #[must_use]
 pub fn report(records: Vec<JsonValue>, room_version: &str) -> JsonValue {
@@ -166,7 +210,7 @@ pub fn report(records: Vec<JsonValue>, room_version: &str) -> JsonValue {
 
 #[cfg(test)]
 mod tests {
-    use super::describe_event;
+    use super::{describe_event, describe_event_with_rules};
     use crate::JsonValue;
 
     #[test]
@@ -201,5 +245,32 @@ mod tests {
             );
             assert!(record.get("content_hash_error").is_some());
         }
+    }
+
+    #[test]
+    fn msc3389_report_uses_selected_hash_and_redaction_rules() {
+        let event = JsonValue::parse(
+            r#"{"event_id":"$claimed","type":"m.room.message","room_id":"!r:x","sender":"@a:x","content":{"body":"secret","m.relates_to":{"rel_type":"m.thread","event_id":"$root"}}}"#,
+        )
+        .unwrap();
+        let record = describe_event_with_rules::<crate::unstable::msc3389::Msc3389>(
+            &event,
+            crate::unstable::msc3389::VERSION,
+        );
+
+        assert!(record.get("event_id").and_then(JsonValue::as_str).is_some());
+        let relation = record
+            .get("redacted")
+            .and_then(|value| value.get("content"))
+            .and_then(|value| value.get("m.relates_to"))
+            .expect("MSC3389 redaction keeps relation metadata");
+        assert_eq!(
+            relation.get("rel_type").and_then(JsonValue::as_str),
+            Some("m.thread")
+        );
+        assert_eq!(
+            relation.get("event_id").and_then(JsonValue::as_str),
+            Some("$root")
+        );
     }
 }

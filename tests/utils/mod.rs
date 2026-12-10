@@ -1,3 +1,22 @@
+/// Parameterized tests: `cases!(body_fn: name = arg, ...)` expands to
+/// `mod body_fn { #[test] fn name() { super::body_fn(arg) } ... }`, so each
+/// case is reported separately (`body_fn::name`) without a proc-macro crate.
+#[allow(unused_macros)]
+macro_rules! cases {
+    ($body:ident: $($name:ident = $arg:expr),+ $(,)?) => {
+        mod $body {
+            #[allow(unused_imports)]
+            use super::*;
+            $(
+                #[test]
+                fn $name() {
+                    super::$body($arg)
+                }
+            )+
+        }
+    };
+}
+
 use rezzy::basespec::rezzy_types::LeanEvent;
 use rezzy::basespec::rezzy_types::RoomId;
 use std::collections::HashMap;

@@ -12,7 +12,7 @@
 mod utils;
 
 use rezzy::JsonValue as Value;
-use rezzy::{resolve_iterative_sort, LeanEvent, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 use utils::to_event_map;
 
@@ -38,14 +38,14 @@ fn load_oracle(path: &str) -> HashMap<String, String> {
 fn resolve_and_get_state(fixture_path: &str, version: StateResVersion) -> HashMap<String, String> {
     let events = load_fixture(fixture_path);
     let map = to_event_map(&events);
-    let resolved = resolve_iterative_sort(rezzy::IterativeInputs::new(
+    let resolved = rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
         &utils::build_unconflicted_state_test_helper(&map),
         &map,
         &map,
         version,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    ));
+    )));
     resolved
         .into_iter()
         .map(|((t, sk), eid)| (format!("{t}|{sk}"), eid))

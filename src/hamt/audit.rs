@@ -13,7 +13,7 @@
 //! `unreachable` side of a [`NodeReachabilityAudit`] as a candidate list for
 //! further safety checks, never as a delete list on its own.
 
-use crate::dense_index::{DenseIndex, IndexTooLarge};
+use crate::bitmap::dense_index::{DenseIndex, IndexTooLarge};
 use crate::{HashMap, HashSet};
 use alloc::{sync::Arc, vec::Vec};
 use core::fmt;

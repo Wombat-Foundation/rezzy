@@ -21,17 +21,16 @@ use crate::basespec::event_types::{MAX_POWER_LEVEL_RUST, M_ROOM_POWER_LEVELS};
 use crate::basespec::rezzy_types::{
     EventContent, EventId, EventLike, EventProvider, KahnSortResult, SortPriority, StateResVersion,
 };
+use crate::basespec::rules::{Rules, Stable};
 use crate::state::at::SharedState;
 use crate::{FastMap, HashMap};
 use core::hash::BuildHasher;
 
-/// Dynamically fetches the sender's power level by inspecting the event's immediate `auth_events`.
-/// Recursive traversal of the auth chain is avoided to prevent bypassing immediate restrictions.
-pub(crate) fn get_power_level_from_auth_chain<Id, C, E>(
+pub(crate) fn get_power_level_from_auth_chain_with_rules<R: Rules, Id, C, E>(
     event: &E,
     auth_context: &impl EventProvider<Id, C, E>,
     create_ev: Option<&E>,
-    version: StateResVersion,
+    _version: StateResVersion,
 ) -> i64
 where
     Id: EventId,
@@ -41,7 +40,7 @@ where
     let mut pl_event = None;
 
     // Spec compliance: only check immediate auth_events (or prev_state_events for V2.2).
-    for aid in event.dag_edges(version) {
+    for aid in event.dag_edges_with_rules::<R>() {
         if let Some(aev) = auth_context.get_event(aid) {
             if aev.event_type().as_ref() == M_ROOM_POWER_LEVELS && aev.state_key() == Some("") {
                 pl_event = Some(aev);
@@ -50,11 +49,13 @@ where
         }
     }
 
-    // V12+ (MSC4289): creators have spec-mandated infinite power level.
-    if matches!(
-        version,
-        StateResVersion::V2_1 | StateResVersion::V2_1_1 | StateResVersion::V2_2
-    ) {
+    // Creator power follows the create event's declared wire rules, not the
+    // caller's resolver family. A resolver may also process pre-v12 formats.
+    let creator_has_infinite_power = create_ev
+        .and_then(|ev| ev.content().get_room_version())
+        .and_then(R::lookup_compatible)
+        .is_some_and(|spec| spec.rules.creator_infinite_power);
+    if creator_has_infinite_power {
         let is_creator = create_ev.is_some_and(|ev| {
             ev.sender() == event.sender() || ev.content().has_additional_creator(event.sender())
         });
@@ -136,6 +137,24 @@ where
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn with_cycle_diagnostics(self) -> KahnSortResult<Id> {
+        assert!(
+            self.version.is_stable(),
+            "with_cycle_diagnostics uses Stable rules; call with_cycle_diagnostics_with_rules for experimental versions"
+        );
+        self.with_cycle_diagnostics_with_rules::<Stable>()
+    }
+
+    /// Rules-generic form used by compile-time-selected resolver pipelines.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `version` is not admitted by `R`. Will also panic if graph
+    /// invariants are violated during topological sorting
+    /// (specifically, if the in-degree map lacks an entry for a child event
+    /// during the queue processing phase).
+    #[must_use]
+    #[allow(clippy::implicit_hasher)]
+    pub fn with_cycle_diagnostics_with_rules<R: Rules>(self) -> KahnSortResult<Id> {
         let Self {
             events,
             sort_context,
@@ -143,6 +162,10 @@ where
             version,
             pl_cache,
         } = self;
+        assert!(
+            R::admits(version),
+            "{version:?} is not admitted by the selected sorting rules"
+        );
         pl_cache.clear();
 
         let mut in_degree: FastMap<&Id, usize> = FastMap::default();
@@ -150,7 +173,7 @@ where
 
         for (id, event) in events {
             in_degree.entry(id).or_insert(0);
-            for auth in event.dag_edges(version) {
+            for auth in event.dag_edges_with_rules::<R>() {
                 if let Some((auth_key, _)) = events.get_key_value(auth) {
                     // Topological sort: ancestors come BEFORE descendants.
                     // But we want a REVERSE topological sort: descendants BEFORE ancestors.
@@ -168,7 +191,12 @@ where
             if !pl_cache.contains_key(id) {
                 pl_cache.insert(
                     id.clone(),
-                    get_power_level_from_auth_chain(ev, sort_context, create_ev, version),
+                    get_power_level_from_auth_chain_with_rules::<R, _, _, _>(
+                        ev,
+                        sort_context,
+                        create_ev,
+                        version,
+                    ),
                 );
             }
         }
@@ -230,13 +258,32 @@ where
     ///
     /// # Panics
     ///
+    /// Panics if `version` is experimental; use [`Self::sort_with_rules`] for it.
+    ///
     /// Will panic if graph invariants are violated (specifically, if an event returned
     /// in the cycle-breaking list of stuck nodes is missing from the input `events` map).
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn sort(self) -> Vec<Id> {
+        assert!(
+            self.version.is_stable(),
+            "sort uses Stable rules; call sort_with_rules for experimental versions"
+        );
+        self.sort_with_rules::<Stable>()
+    }
+
+    /// Rules-generic form used by compile-time-selected resolver pipelines.
+    ///
+    /// # Panics
+    ///
+    /// Will panic if graph invariants are violated (specifically, if an event
+    /// returned in the cycle-breaking list of stuck nodes is missing from the
+    /// input `events` map).
+    #[must_use]
+    #[allow(clippy::implicit_hasher)]
+    pub fn sort_with_rules<R: Rules>(self) -> Vec<Id> {
         let events = self.events;
-        match self.with_cycle_diagnostics() {
+        match self.with_cycle_diagnostics_with_rules::<R>() {
             KahnSortResult::Ok(sorted) => sorted,
             KahnSortResult::CycleDetected {
                 mut sorted,
@@ -259,8 +306,7 @@ where
     }
 }
 
-/// Builds the mainline ordering of `resolved` under the auth context.
-pub(crate) fn build_mainline<Id, C, E, K>(
+pub(crate) fn build_mainline_with_rules<R: Rules, Id, C, E, K>(
     resolved: &SharedState<Id, K>,
     auth_context: &impl EventProvider<Id, C, E>,
     empty_key: &K,
@@ -276,7 +322,7 @@ where
     // cache through `resolve_iterative_sort_with_all_caches`, so this fresh-cache
     // fallback only matters for one-shot callers (e.g. resolve_semilattice_fold's V2
     // path, which calls build_mainline exactly once per resolution).
-    build_mainline_with_cache(
+    build_mainline_with_cache_with_rules::<R, Id, C, E, K>(
         resolved,
         auth_context,
         &mut FastMap::default(),
@@ -285,18 +331,18 @@ where
     )
 }
 
-/// Like [`build_mainline`], but populates a `pl_parent_cache` mapping each
+/// Like [`build_mainline_with_rules`], but populates a `pl_parent_cache` mapping each
 /// event ID to its nearest `m.room.power_levels` ancestor in the auth chain.
 ///
 /// Subsequent calls sharing the same cache skip BFS entirely for events
 /// already resolved, turning the mainline walk from `O(M × B)` (M = mainline
 /// length, B = auth chain breadth) to `O(M)` on cache hits.
-pub(crate) fn build_mainline_with_cache<Id, C, E, K>(
+pub(crate) fn build_mainline_with_cache_with_rules<R: Rules, Id, C, E, K>(
     resolved: &SharedState<Id, K>,
     auth_context: &impl EventProvider<Id, C, E>,
     pl_parent_cache: &mut FastMap<Id, Option<Id>>,
     empty_key: &K,
-    version: StateResVersion,
+    _version: StateResVersion,
 ) -> Vec<Id>
 where
     Id: EventId,
@@ -329,7 +375,7 @@ where
         // BFS to find the nearest PL ancestor
         let mut found = None;
         if let Some(ev) = auth_context.get_event(&eid) {
-            let mut queue: VecDeque<&Id> = ev.dag_edges(version).iter().collect();
+            let mut queue: VecDeque<&Id> = ev.dag_edges_with_rules::<R>().iter().collect();
             let mut visited = crate::FastSet::default();
             while let Some(q_id) = queue.pop_front() {
                 if !visited.insert(q_id) {
@@ -340,7 +386,7 @@ where
                         found = Some(q_id.clone());
                         break;
                     }
-                    for aid in auth_ev.dag_edges(version) {
+                    for aid in auth_ev.dag_edges_with_rules::<R>() {
                         queue.push_back(aid);
                     }
                 }
@@ -364,6 +410,25 @@ pub(crate) fn compute_closest_mainline_positions<Id, C, E>(
     mainline: &[Id],
     auth_context: &impl EventProvider<Id, C, E>,
     version: StateResVersion,
+) -> HashMap<Id, usize>
+where
+    Id: EventId,
+    C: Clone + EventContent,
+    E: EventLike<Id = Id, Content = C>,
+{
+    compute_closest_mainline_positions_with_rules::<Stable, Id, C, E>(
+        events,
+        mainline,
+        auth_context,
+        version,
+    )
+}
+
+pub(crate) fn compute_closest_mainline_positions_with_rules<R: Rules, Id, C, E>(
+    events: &mut [&E],
+    mainline: &[Id],
+    auth_context: &impl EventProvider<Id, C, E>,
+    _version: StateResVersion,
 ) -> HashMap<Id, usize>
 where
     Id: EventId,
@@ -402,7 +467,7 @@ where
             // inherit that epoch. An event with no PL auth edge (create, early
             // joins) has no mainline ancestor and clamps to `mainline.len()`.
             if let Some(node) = auth_context.get_event(top) {
-                let pl_edge = node.dag_edges(version).iter().find(|aid| {
+                let pl_edge = node.dag_edges_with_rules::<R>().iter().find(|aid| {
                     auth_context
                         .get_event(aid)
                         .is_some_and(|a| a.event_type().as_ref() == M_ROOM_POWER_LEVELS)
@@ -448,6 +513,11 @@ where
 ///
 /// Events closer to the current power-levels event are applied **last**
 /// and therefore win for same-key conflicts (last-write-wins).
+///
+/// # Panics
+///
+/// Panics when `version` is not a stable version. Use
+/// [`mainline_sort_with_rules`] to select experimental rules explicitly.
 pub fn mainline_sort<Id, C, E>(
     events: &mut [&E],
     mainline: &[Id],
@@ -458,8 +528,37 @@ pub fn mainline_sort<Id, C, E>(
     C: Clone + EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
+    assert!(
+        version.is_stable(),
+        "mainline_sort uses Stable rules; call mainline_sort_with_rules for experimental versions"
+    );
+    mainline_sort_with_rules::<Stable, E>(events, mainline, auth_context, version);
+}
+
+/// Rules-aware form of [`mainline_sort`] for explicitly selected wire formats.
+///
+/// # Panics
+/// Panics when `version` is not admitted by `R`.
+pub fn mainline_sort_with_rules<R, E>(
+    events: &mut [&E],
+    mainline: &[E::Id],
+    auth_context: &impl EventProvider<E::Id, E::Content, E>,
+    version: StateResVersion,
+) where
+    R: Rules,
+    E: EventLike,
+{
+    assert!(
+        R::admits(version),
+        "{version:?} is not admitted by the selected sorting rules"
+    );
     // O(V+E) iterative DFS to find the closest mainline index for all non-power events
-    let dist = compute_closest_mainline_positions(events, mainline, auth_context, version);
+    let dist = compute_closest_mainline_positions_with_rules::<R, E::Id, E::Content, E>(
+        events,
+        mainline,
+        auth_context,
+        version,
+    );
 
     // Schwartzian transform: decorate each event with its precomputed mainline
     // position so the comparator performs zero hash lookups. This cuts the
@@ -516,6 +615,45 @@ mod tests {
     }
 
     #[test]
+    fn creator_power_uses_declared_room_rules() {
+        let event = LeanEvent::<String> {
+            sender: "@creator:example.org".into(),
+            power_level: 9,
+            ..Default::default()
+        };
+        let auth_context = HashMap::new();
+        let v11_create = LeanEvent::<String> {
+            event_type: crate::basespec::event_types::M_ROOM_CREATE.into(),
+            sender: "@creator:example.org".into(),
+            content: crate::json::json!({"room_version":"11"}),
+            ..Default::default()
+        };
+        let v12_create = LeanEvent::<String> {
+            content: crate::json::json!({"room_version":"12"}),
+            ..v11_create.clone()
+        };
+
+        assert_eq!(
+            get_power_level_from_auth_chain_with_rules::<Stable, _, _, _>(
+                &event,
+                &auth_context,
+                Some(&v11_create),
+                StateResVersion::V2_1,
+            ),
+            9
+        );
+        assert_eq!(
+            get_power_level_from_auth_chain_with_rules::<Stable, _, _, _>(
+                &event,
+                &auth_context,
+                Some(&v12_create),
+                StateResVersion::V2,
+            ),
+            MAX_POWER_LEVEL_RUST
+        );
+    }
+
+    #[test]
     fn test_build_mainline_cycle_detection() {
         #[cfg(feature = "logging")]
         crate::init_logging();
@@ -549,7 +687,7 @@ mod tests {
         );
 
         // Before the fix, this would infinite loop!
-        let mainline = build_mainline(
+        let mainline = build_mainline_with_rules::<Stable, _, _, _, _>(
             &resolved,
             &auth_context,
             &alloc::string::String::new(),
@@ -832,25 +970,22 @@ mod tests {
         resolved.insert(("m.room.power_levels".into(), String::new()), "PL2".into());
 
         // First call: populates cache for PL2 → Some(PL1), PL1 → Some(PL0), PL0 → None
-        let mut cache = FastMap::default();
-        let ml1 = build_mainline_with_cache(
-            &resolved,
-            &ctx,
-            &mut cache,
-            &String::new(),
-            StateResVersion::V2,
-        );
+        let mut cache: FastMap<String, Option<String>> = FastMap::default();
+        let run = |cache: &mut FastMap<String, Option<String>>| {
+            build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
+                &resolved,
+                &ctx,
+                cache,
+                &String::new(),
+                StateResVersion::V2,
+            )
+        };
+        let ml1 = run(&mut cache);
         assert_eq!(ml1, alloc::vec!["PL2", "PL1", "PL0"]);
         assert_eq!(cache.len(), 3, "all 3 PL events must be cached");
 
         // Second call: hits cache immediately for PL2 → skips BFS
-        let ml2 = build_mainline_with_cache(
-            &resolved,
-            &ctx,
-            &mut cache,
-            &String::new(),
-            StateResVersion::V2,
-        );
+        let ml2 = run(&mut cache);
         assert_eq!(ml2, ml1, "cached mainline must match original");
     }
 

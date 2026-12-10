@@ -8,7 +8,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use rezzy::merkle::causal::CausalSet;
+use rezzy::unstable::msc4511::merkle::causal::CausalSet;
 
 extern crate alloc;
 

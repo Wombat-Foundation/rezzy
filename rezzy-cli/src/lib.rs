@@ -42,7 +42,7 @@ pub const USER_AGENT: &str = concat!("rezzy/", env!("CARGO_PKG_VERSION"));
 use crate::timeline_order::{OrderKey, TimelineOrder};
 use format::{format_cli_output, FormattingContext};
 use rezzy::OutputFormat;
-use rezzy::{LeanEvent, StateResVersion};
+use rezzy::StateResVersion;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
@@ -50,7 +50,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 use utils::{
     apply_global_power_levels, detect_version, load_or_fetch_input_value, parse_and_extract_heads,
-    partition_state_maps_with, resolve_partitioned_state,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -91,6 +90,9 @@ pub struct Args {
     pub at: Option<String>,
 
     /// Validate input only; suppress state output and exit.
+    ///
+    /// An unsupported declared `m.room.create.content.room_version` is still
+    /// an error here, even though no resolution runs.
     pub check: bool,
 
     /// Server name embedded as the origin in `-f federation` output.
@@ -245,7 +247,8 @@ pub fn cli_command() -> clap::Command {
             clap::Arg::new("check")
                 .short('c')
                 .long("check")
-                .action(clap::ArgAction::SetTrue),
+                .action(clap::ArgAction::SetTrue)
+                .help("Validate input only (still rejects an unsupported declared room version)"),
         )
         .arg(
             clap::Arg::new("origin")
@@ -366,23 +369,34 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     let input_val = load_or_fetch_input_value(args)?;
     let (raw_events, mut heads) = parse_and_extract_heads(input_val, args.debug)?;
 
-    // --check mode: validate input only, suppress state output
+    // Validate a declared wire version before `--state-res` overrides only
+    // the algorithm. A partial export with no create event may still use the
+    // explicit algorithm override and the spec's v1 parsing fallback.
+    let detected_selection = detect_version(&raw_events, args.debug)?;
+
+    // --check mode validates the declared version when one exists, but does
+    // not need a create event or resolver selection for partial exports.
     if args.check {
         return Ok(rezzy::json!({ "status": "ok" }));
     }
 
+    let selection = match args.state_res {
+        Some(version) => utils::RoomVersionSelection {
+            version,
+            rules: detected_selection.map_or(utils::RulesSelection::Stable, |s| s.rules),
+        },
+        None => detected_selection.ok_or_else(utils::no_create_event_error)?,
+    };
+
     let event_count = raw_events.len();
     let mut room_version: Option<String> = None;
-    let version = match args.state_res {
-        Some(v) => v,
-        None => detect_version(&raw_events, args.debug)?,
-    };
     // Needed up front (not discovered mid-loop below, since `raw_events`
     // isn't guaranteed to have `m.room.create` first) for
     // `validate_syntactic`'s version-string-sensitive checks. Absent
     // room_version defaults to "1" per spec.
     let syntactic_room_version =
         utils::detect_room_version_string(&raw_events).unwrap_or_else(|| "1".to_string());
+    let version = selection.version;
 
     let needs_raw_events = format::needs_raw_events(args);
     let mut raw_map: HashMap<String, rezzy::JsonValue> = if needs_raw_events {
@@ -401,8 +415,15 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     let mut compatibility_mxids: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
 
     for val in raw_events {
-        match LeanEvent::from_value(&val, Some(syntactic_room_version.as_str())) {
-            Ok(ev) => {
+        let parsed_event = utils::with_selected_rules!(selection.rules, rules =>
+            utils::parse_and_validate_with(
+                rules,
+                &val,
+                syntactic_room_version.as_str(),
+            )
+        );
+        match parsed_event {
+            Ok((ev, checked)) => {
                 // A syntactically-invalid-but-parseable event (e.g. a
                 // malformed sender MXID a lenient origin server already
                 // accepted into a real room's history) is treated as
@@ -414,7 +435,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
                 // Excluding it here (never inserted into raw_map/events_map)
                 // keeps it out of state resolution the same way an
                 // AuthError-rejected event would be.
-                match ev.validate_syntactic(&syntactic_room_version) {
+                match checked {
                     Ok(outcome) => {
                         if args.debug && !rezzy::basespec::rezzy_types::is_valid_mxid(&ev.sender) {
                             eprintln!(
@@ -631,15 +652,24 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             eprintln!("[progress] building state maps...");
         }
         let t = Instant::now();
-        let m =
-            partition_state_maps_with(&heads, &events_map, version, args.exact, true, args.debug);
+        let m = utils::with_selected_rules!(selection.rules, rules =>
+            utils::partition_state_maps_with_rules(
+                rules,
+                &heads,
+                &events_map,
+                version,
+                args.exact,
+                true,
+                args.debug,
+            )
+        );
         if !args.quiet {
             eprintln!("[progress] state maps built in {:.2?}", t.elapsed());
         }
         m
     };
 
-    if version != rezzy::StateResVersion::V2_1 && version != rezzy::StateResVersion::V2_1_1 {
+    if version != rezzy::StateResVersion::V2_1 {
         apply_global_power_levels(&mut events_map, &creator_user_id, version);
     }
 
@@ -660,14 +690,17 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             eprintln!("[progress] resolving state...");
         }
         let t = Instant::now();
-        let r = resolve_partitioned_state(
-            &heads,
-            &events_map,
-            version,
-            &auth_graph,
-            &unconflicted_state,
-            &conflicted_state_set,
-            resolve_start,
+        let r = utils::with_selected_rules!(selection.rules, rules =>
+            utils::resolve_partitioned_state_with_rules(
+                rules,
+                &heads,
+                &events_map,
+                version,
+                &auth_graph,
+                &unconflicted_state,
+                &conflicted_state_set,
+                resolve_start,
+            )
         );
         if !args.quiet {
             eprintln!(
@@ -713,6 +746,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         auth_chain_ids: &auth_chain_ids,
         auth_graph: &auth_graph,
         version,
+        rules: selection.rules,
         room_version: room_version.as_deref(),
         duration,
         event_count,
@@ -916,6 +950,18 @@ mod tests {
         let result = run_cli(&args_for_input(fixture.path.clone())).expect("check mode succeeds");
 
         assert_eq!(result, rezzy::json!({ "status": "ok" }));
+    }
+
+    #[test]
+    fn check_mode_rejects_an_unsupported_declared_room_version() {
+        let fixture = write_fixture(
+            r#"{"events":[
+                {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@x:x","depth":1,"content":{"room_version":"9999","creator":"@x:x"},"prev_events":[],"auth_events":[]}
+            ]}"#,
+        );
+        let error = run_cli(&args_for_input(fixture.path.clone()))
+            .expect_err("--check still validates the declared version");
+        assert_eq!(error.code(), ErrorCode::UnsupportedVersion);
     }
 
     #[test]

@@ -5,9 +5,10 @@
 use crate::utils;
 use crate::utils::to_event_map;
 
-use rezzy::resolve::semilattice::{
+use rezzy::resolve::route_power_events;
+use rezzy::unstable::semilattice::{
     is_semilattice_winner_better, resolve_semilattice_fold,
-    resolve_semilattice_fold_with_conflicted_keys, route_power_events,
+    resolve_semilattice_fold_with_conflicted_keys,
 };
 use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
@@ -185,14 +186,18 @@ fn test_supplemental_key_resolution_by_version(version: StateResVersion) {
             &conflicted_keys,
         ),
     );
-    let iterative = rezzy::resolve::iterative::resolve_iterative_sort_with_conflicted_keys(
-        rezzy::resolve::iterative::ConflictedKeysInputs::new(
-            &unconflicted,
-            &supplemental_events,
-            &map,
-            version,
-            &conflicted_keys,
-        ),
+    let iterative = rezzy::with_rules!(
+        version,
+        r => rezzy::resolve::iterative::resolve_iterative_sort_with_conflicted_keys_rules(
+            r,
+            rezzy::resolve::iterative::ConflictedKeysInputs::new(
+                &unconflicted,
+                &supplemental_events,
+                &map,
+                version,
+                &conflicted_keys,
+            ),
+        )
     );
 
     let topic_key = topic_key();
@@ -210,7 +215,6 @@ fn test_supplemental_key_resolution_by_version(version: StateResVersion) {
 cases!(test_supplemental_key_resolution_by_version:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
-    v2_1_1 = StateResVersion::V2_1_1,
 );
 
 #[test]
@@ -220,14 +224,14 @@ fn test_lattice_fold_parity_with_iterative() {
     let unconflicted = utils::build_unconflicted_state_test_helper(&map);
 
     let lattice = resolve_semilattice_fold(&unconflicted, &conflicted, &map, StateResVersion::V2);
-    let iterative = rezzy::resolve_iterative_sort(rezzy::IterativeInputs::new(
+    let iterative = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
         &unconflicted,
         &conflicted,
         &map,
         StateResVersion::V2,
         &mut std::collections::HashMap::new(),
         &String::new(),
-    ));
+    )));
 
     // Lattice and iterative should agree on the topic winner
     let topic_key = topic_key();

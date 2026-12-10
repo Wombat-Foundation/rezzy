@@ -178,7 +178,9 @@ signing-consensus = ["signing-core", "dep:ed25519-zebra"]
 stress = []
 hashing = []
 unstable-refcount-gc = []
-# MSC4511C helpers whose API may change without notice.
+# Retained as a no-op for compatibility. Experimental code is separated by
+# source location under `src/unstable/` and is always compiled; it is not
+# feature-gated.
 unstable = []
 
 [dependencies]
@@ -234,6 +236,10 @@ path = "tests/test_zero_alloc.rs"
 [[test]]
 name = "unit"
 path = "tests/unit/main.rs"
+
+[[test]]
+name = "unstable"
+path = "tests/unstable/main.rs"
 
 [[test]]
 name = "test_snapshots"

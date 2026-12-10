@@ -16,7 +16,7 @@
 //   - V1-V2: server-assigned (`$localpart:domain`)
 //   - V3:    URL-safe base64 SHA-256 of canonical JSON (reference hash)
 //   - V4+:   same as V3 but with `$` prefix only (no domain)
-// Authoritative: `RoomVersionFormat::uses_reference_hash_event_ids` (v1/v2
+// Authoritative: `Rules::event_ids` (v1/v2
 // vs. v3+) in `rezzy_types.rs`; the v3-vs-v4+ base64 padding/charset split
 // is `rezzy_recon::EventIdFormat` (`V3`/`V4Plus`). Map
 // `uses_reference_hash_event_ids` onto `rezzy_recon::RoomEventIdKind` when
@@ -25,7 +25,7 @@
 // Room ID format
 //   - V1-V11: server-assigned (`!localpart:domain`)
 //   - V12:    derived from the `m.room.create` event's own event ID
-// Authoritative: `RoomVersionFormat::uses_v12_create_rules` gates the
+// Authoritative: `Rules::create_rules_v12` gates the
 // derivation; `auth::check_create_room_id` (Rule 1.2) and
 // `auth::check_room_id_matches_accepted_create` (Rule 2, V12+) enforce it.
 // See `docs/spec_audit.md` rows 1.2 and "2 (V12)".
@@ -33,7 +33,7 @@
 // State resolution algorithm
 //   - V1:  State Resolution v1
 //   - V2+: State Resolution v2 (power events, mainline ordering, auth diff)
-// Authoritative: `StateResVersion::from_room_version` -- the crate's central
+// Authoritative: `RoomVersionSpec::lookup` -- the crate's central
 // version-to-algorithm mapping; everything in `resolve/` branches on its
 // output, not on a raw version string/number.
 
@@ -41,7 +41,7 @@
 //   - V1-V11: creator is `sender` of `m.room.create` (or legacy `creator` field)
 //   - V12:    creator has infinite power level (i64::MAX), cannot be demoted;
 //             `additional_creators` array in `m.room.create` content is recognized
-// Authoritative: `RoomVersionFormat::uses_v12_create_rules`; the i64::MAX
+// Authoritative: `Rules::create_rules_v12`; the i64::MAX
 // power-level override and `additional_creators` handling live in
 // `auth::user` and the `StateResVersion::V2_1`-and-later branches of
 // `check_auth_with_context`'s power-levels validation (auth/mod.rs).
@@ -53,7 +53,7 @@
 //             preserved on every event type (`msc3389_redaction_rule`)
 //   - V12:    `m.room.redaction` events are subject to auth rules via
 //             `events` / `events_default` in `m.room.power_levels`
-// Authoritative: `RoomVersionFormat::uses_v11_redaction_rules`;
+// Authoritative: `Rules::redaction`;
 // `split_redaction_content`/`redaction_preserved_keys` in `rezzy_types.rs`
 // apply the per-version key tables.
 
@@ -67,7 +67,7 @@
 //   - V1-V7:  not supported
 //   - V8+:    `restricted` join rule (join via another room)
 //   - V10+:   `knock_restricted` join rule
-// Authoritative: `auth::room_version_at_least(state, 8 | 10)`, gating the
+// Authoritative: `Rules::restricted_join` and `Rules::knock_restricted`, gating the
 // `RULE_RESTRICTED`/`RULE_KNOCK_RESTRICTED` branches directly at their call
 // sites in `check_auth_with_context` and `check_knock_rules`.
 
@@ -82,6 +82,6 @@
 // Canonical JSON
 //   - V1-V5:  lenient JSON parsing
 //   - V6+:    strict canonical JSON required for hashing and signatures
-// Authoritative: `RoomVersionFormat::requires_strict_canonical_numbers`,
+// Authoritative: `Rules::strict_canonical_numbers`,
 // enforced by `canonical_redacted_json`'s number-encoding path
 // (`CanonicalizationError`) in `rezzy_types.rs`.

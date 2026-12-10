@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::basespec::event_types::{MAX_POWER_LEVEL_JSON, MAX_SAFE_JSON_INTEGER, M_ROOM_REDACTION};
 
-type SyntacticWarnings<Id> = Vec<crate::warnings::Warning<Id>>;
+type SyntacticWarnings<Id> = Vec<crate::basespec::warnings::Warning<Id>>;
 
 #[derive(Clone, Copy)]
 enum MxidField {
@@ -42,6 +42,11 @@ impl MxidField {
         }
     }
 }
+
+/// Result of a version-aware hashing operation.
+type HashResult = Result<alloc::string::String, alloc::string::String>;
+/// Result of syntactic event validation.
+type SyntacticOutcome<Id> = Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>;
 
 /// Marker trait for types that can serve as event identifiers.
 ///
@@ -82,27 +87,25 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 /// Selects which state resolution algorithm to use.
 ///
 /// Only [`V1`](Self::V1), [`V2`](Self::V2), and [`V2_1`](Self::V2_1) correspond
-/// to actual Matrix spec / MSC content. [`V2_1_1`](Self::V2_1_1) and
-/// [`V2_2`](Self::V2_2) are rezzy-internal designations for hardening beyond
-/// what MSC4297 itself specifies -- MSC4297's text covers only two changes
-/// (starting iterative auth checks from an empty state map, and widening the
-/// full conflicted set to include the conflicted-state subgraph) and
-/// explicitly does not touch the iterative auth checks or event sorting
-/// themselves; it says nothing about CDO, power-phase local-auth fallback
-/// gating, or ban-evasion screening. Those are rezzy's own choices, encoded
-/// as separate variants specifically because they are *not* uniformly part
-/// of stock V2.1:
+/// to actual Matrix spec / MSC content. Experimental room versions live under
+/// [`crate::unstable`] and are selected by their own rules type.
 ///
 /// | Variant | Room Versions | Key Change |
 /// |---------|:---:|---|
 /// | [`V1`](Self::V1) | 1 | Depth-based topological sort, all `m.room.member` events are power events. |
 /// | [`V2`](Self::V2) | 2–11 | Reverse topological power ordering via Kahn's algorithm, mainline sort. |
 /// | [`V2_1`](Self::V2_1) | 12+ ([MSC4297]) | Empty initial state for iterative auth checks; full conflicted set widened to include the conflicted state subgraph. |
-/// | [`V2_1_1`](Self::V2_1_1) | — (rezzy-internal) | Ban evasion fix: resolved-state screening pass + power-phase local-auth gating, beyond what V2.1/MSC4297 itself specifies. |
-/// | [`V2_2`](Self::V2_2) | — (rezzy-internal) | Reserved for State DAGs ([MSC4242]). |
 ///
 /// [MSC4297]: https://github.com/matrix-org/matrix-spec-proposals/pull/4297
-/// [MSC4242]: https://github.com/matrix-org/matrix-spec-proposals/pull/4242
+///
+/// ## Stability
+///
+/// Only [`V1`](Self::V1), [`V2`](Self::V2) and [`V2_1`](Self::V2_1) are
+/// stable. Experimental formats are not part of any accepted Matrix
+/// specification. Behavior that can live in its own module is under
+/// [`crate::unstable`]; remaining version-specific branches are tracked in
+/// `docs/tech_debt.md`. See `docs/unstable_room_versions.md` for the status
+/// table and review policy.
 ///
 /// ## Redaction preserved keys
 ///
@@ -119,45 +122,74 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 ///
 /// **Key invariant:** `users` in `m.room.power_levels` is preserved on redaction
 /// in ALL versions. Redaction alone cannot cause the PL wipeout vulnerability.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StateResVersion {
+    name: &'static str,
+    algorithm: ResolverAlgorithm,
+}
+
+/// The stable state resolution algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[allow(non_camel_case_types)]
-pub enum StateResVersion {
+pub enum ResolverAlgorithm {
     /// State Resolution V1 (room version 1).
     V1,
     /// State Resolution V2 (room versions 2–11).
     V2,
-    /// State Resolution V2.1 — [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
+    /// State Resolution V2.1 -- [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
     V2_1,
-    /// State Resolution V2.1.1 — experimental algo (restricts power-phase supplementation).
-    V2_1_1,
-    /// State Resolution V2.2 — reserved for State DAGs ([MSC4242](https://github.com/matrix-org/matrix-spec-proposals/pull/4242)).
-    V2_2,
-    /// Rezzy V3 — certified causal governance for `tk.nutra.cdo.12`.
-    V3,
 }
 
-#[cfg(feature = "cli")]
-impl clap::ValueEnum for StateResVersion {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[
-            Self::V1,
-            Self::V2,
-            Self::V2_1,
-            Self::V2_1_1,
-            Self::V2_2,
-            Self::V3,
-        ]
+impl core::fmt::Debug for StateResVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+impl StateResVersion {
+    /// State Resolution V1 (room version 1).
+    pub const V1: Self = Self::stable("V1", ResolverAlgorithm::V1);
+    /// State Resolution V2 (room versions 2–11).
+    pub const V2: Self = Self::stable("V2", ResolverAlgorithm::V2);
+    /// State Resolution V2.1 -- [MSC4297](https://github.com/matrix-org/matrix-spec-proposals/pull/4297) (room version 12+).
+    pub const V2_1: Self = Self::stable("V2_1", ResolverAlgorithm::V2_1);
+
+    const fn stable(name: &'static str, algorithm: ResolverAlgorithm) -> Self {
+        Self { name, algorithm }
     }
 
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(match self {
-            Self::V1 => clap::builder::PossibleValue::new("v1"),
-            Self::V2 => clap::builder::PossibleValue::new("v2"),
-            Self::V2_1 => clap::builder::PossibleValue::new("v2_1"),
-            Self::V2_1_1 => clap::builder::PossibleValue::new("v2_1_1"),
-            Self::V2_2 => clap::builder::PossibleValue::new("v2_2"),
-            Self::V3 => clap::builder::PossibleValue::new("v3"),
-        })
+    /// Names a child resolver variant while inheriting this variant's base
+    /// algorithm. Behavior is supplied by the corresponding compile-time
+    /// [`crate::basespec::rules::Rules`] implementation.
+    #[must_use]
+    pub const fn derive(&self, name: &'static str) -> Self {
+        Self {
+            name,
+            algorithm: self.algorithm,
+        }
+    }
+
+    /// Whether this is one of the stable resolver versions (V1, V2, V2.1).
+    #[must_use]
+    pub fn is_stable(&self) -> bool {
+        *self == Self::V1 || *self == Self::V2 || *self == Self::V2_1
+    }
+
+    /// The variant's display name (e.g. `"V2_1"`).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The base algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> ResolverAlgorithm {
+        self.algorithm
+    }
+
+    /// `true` for resolver versions based on the stable V2.1 algorithm.
+    #[must_use]
+    pub const fn is_v2_1_family(&self) -> bool {
+        matches!(self.algorithm, ResolverAlgorithm::V2_1)
     }
 }
 
@@ -173,65 +205,29 @@ impl From<&StateResVersion> for crate::json::Value {
 }
 
 impl StateResVersion {
-    /// Map a Matrix room version string (e.g. `"10"`, `"12"`) to the corresponding
-    /// state resolution algorithm version.
+    /// Maps a Matrix room version string (e.g. `"10"`, `"12"`) to the
+    /// corresponding state resolution algorithm version.
+    ///
+    /// This is the resolver axis of
+    /// [`crate::basespec::room_versions::RoomVersionSpec`]; the room's auth and
+    /// redaction rules live on [`RoomVersionSpec::rules`](crate::basespec::room_versions::RoomVersionSpec::rules)
+    /// and must be asked for separately.
     ///
     /// Returns `None` for unrecognized room versions.
-    ///
-    /// Delegates to the crate-internal `RoomVersionFormat::parse` as the
-    /// single source of truth for which room versions are supported.
     #[must_use]
     pub fn from_room_version(ver: &str) -> Option<Self> {
-        let format = RoomVersionFormat::parse(ver)?;
-        Some(match format {
-            RoomVersionFormat::Numeric(1) => Self::V1,
-            RoomVersionFormat::Numeric(2..=11) | RoomVersionFormat::Msc3389 => Self::V2,
-            RoomVersionFormat::Numeric(12) if ver == "12.1" => Self::V2_1_1,
-            RoomVersionFormat::Numeric(12) | RoomVersionFormat::Cygnus => Self::V2_1,
-            RoomVersionFormat::Msc4242 => Self::V2_2,
-            RoomVersionFormat::NutraCdo => Self::V3,
-            // Numeric(12) is the only other numeric variant; covered above.
-            RoomVersionFormat::Numeric(_) => {
-                unreachable!("RoomVersionFormat::parse returned unexpected variant")
-            }
-        })
+        crate::basespec::room_versions::lookup(ver).map(|spec| spec.resolver)
     }
 
     /// Returns `true` for V2.1 and above (MSC4297+).
     ///
-    /// Use this instead of manually matching `V2_1 | V2_1_1 | V2_2`. This is
-    /// for MSC4297-scoped behavior (empty initial state, ban/kick
-    /// supplementation direction, rule 2.4's create-citation exemption,
-    /// v12+ create/`auth_events` rules, ...) that genuinely applies starting
-    /// at stock V2.1. For rezzy-internal hardening that V2.1 predates, use
-    /// [`Self::has_ban_evasion_hardening`] instead -- conflating the two is
-    /// exactly the bug class this distinction exists to prevent (see
-    /// `docs/tech_debt.md` / the `state/at.rs` and `resolve/iterative.rs`
-    /// commits that fixed a silent merge widening the latter to match the
-    /// former).
+    /// Use this instead of manually matching `V2_1`. This is
+    /// for behavior defined by MSC4297 and inherited by room versions using
+    /// this algorithm. Resolver-specific behavior belongs to the compile-time
+    /// [`Rules`](crate::basespec::rules::Rules) implementation.
     #[must_use]
     pub const fn is_v2_1_plus(&self) -> bool {
-        matches!(self, Self::V2_1 | Self::V2_1_1 | Self::V2_2 | Self::V3)
-    }
-
-    /// Returns `true` for V2.1.1 and above.
-    ///
-    /// This is **not** an MSC4297 requirement -- "V2.1.1" is a rezzy-internal
-    /// designation (it appears nowhere in the Matrix spec) for hardening
-    /// beyond what stock V2.1 does: dropping non-power conflicted events
-    /// whose sender is already banned/under-powered in the resolved state
-    /// before mainline sort (the sound replacement for the retired CDO
-    /// pre-filter, which itself was gated `== V2_1_1` strictly, never
-    /// `V2_1`), and narrowing `OverlayState::get_event`'s power-phase
-    /// local-auth fallback. `V2_1` and `V2_1_1` are separate enum variants
-    /// specifically because `V2_1_1` does this and `V2_1` doesn't -- every
-    /// call site gating this behavior must go through this one function
-    /// (not its own `matches!`/`is_v2_1_plus` copy) so there is exactly one
-    /// place a future merge (or anyone) can get this polarity wrong, and one
-    /// place a test pins it. See `has_ban_evasion_hardening_table` below.
-    #[must_use]
-    pub const fn has_ban_evasion_hardening(&self) -> bool {
-        matches!(self, Self::V2_1_1 | Self::V2_2 | Self::V3)
+        matches!(self.algorithm, ResolverAlgorithm::V2_1)
     }
 
     /// Returns `true` for room versions that support the
@@ -245,185 +241,8 @@ impl StateResVersion {
     /// presence is an additional guard on top of this predicate.
     #[must_use]
     pub const fn has_join_authorised_via_users_server(&self) -> bool {
-        !matches!(self, Self::V1)
+        !matches!(self.algorithm, ResolverAlgorithm::V1)
     }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod state_res_version_gate_tests {
-    use super::StateResVersion;
-
-    /// Pins the gate-polarity table for every `StateResVersion` variant, for
-    /// both `is_v2_1_plus` (real MSC4297 scope) and
-    /// `has_ban_evasion_hardening` (rezzy-internal scope). This is the
-    /// safeguard `docs/tech_debt.md` calls for: a silent 3-way merge that
-    /// widens/narrows either gate's scope (no conflict marker raised,
-    /// because the changed side hadn't touched those exact lines) fails this
-    /// test immediately, whether or not the change is otherwise observable
-    /// in any behavioral test's output -- which a purely optimization-scoped
-    /// gate (like `has_ban_evasion_hardening`'s use in the resolved-state
-    /// screening pass) never is.
-    #[test]
-    fn test_gate_polarity_table() {
-        let table = [
-            // (version, is_v2_1_plus, has_ban_evasion_hardening,
-            //  has_join_authorised_via_users_server)
-            (StateResVersion::V1, false, false, false),
-            (StateResVersion::V2, false, false, true),
-            (StateResVersion::V2_1, true, false, true),
-            (StateResVersion::V2_1_1, true, true, true),
-            (StateResVersion::V2_2, true, true, true),
-            (StateResVersion::V3, true, true, true),
-        ];
-        for (version, expect_v2_1_plus, expect_ban_evasion, expect_join_authorised) in table {
-            assert_eq!(
-                version.is_v2_1_plus(),
-                expect_v2_1_plus,
-                "{version:?}.is_v2_1_plus() polarity changed"
-            );
-            assert_eq!(
-                version.has_ban_evasion_hardening(),
-                expect_ban_evasion,
-                "{version:?}.has_ban_evasion_hardening() polarity changed"
-            );
-            assert_eq!(
-                version.has_join_authorised_via_users_server(),
-                expect_join_authorised,
-                "{version:?}.has_join_authorised_via_users_server() polarity changed"
-            );
-        }
-    }
-}
-
-/// Parsed representation of a Matrix room version string that preserves
-/// enough format information to answer event-format capability questions.
-///
-/// [`StateResVersion`] collapses multiple room versions into one variant
-/// (e.g. `V2` covers versions 2–11), which loses the granularity needed to
-/// distinguish v6+ strict-number rules from v2–v5 legacy behavior. This enum
-/// retains either the numeric major version or an explicit named format,
-/// providing a single authoritative capability layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd)]
-enum RoomVersionFormat {
-    /// A known numeric room version: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
-    /// or 12 (including the supported "12.1" variant).
-    Numeric(u32),
-    /// The MSC4242 experimental room version (`"org.matrix.msc4242.12"`),
-    /// which uses State DAGs and has its own event format.
-    Msc4242,
-    /// The MSC3389 experimental room version (`"org.matrix.msc3389.10"`):
-    /// room v10 plus relation-preserving redaction (`m.relates_to.rel_type`
-    /// and `m.relates_to.event_id` survive on every event type).
-    Msc3389,
-    /// Rezzy's experimental certified-causal-governance room version.
-    NutraCdo,
-    /// MSC00FC "Cygnus" (`"tk.nutra.cygnus.12"`): room v12 plus
-    /// self-certifying link-chain identities. Base auth and state resolution
-    /// are exactly v12 (`V2_1`); the Cygnus rules are an overlay supplied by
-    /// the caller. Rezzy's redaction table knows only the v12 keys, so Cygnus
-    /// events must be hashed and redacted by the Cygnus verifier, which also
-    /// preserves epoch content and `device_certificate`.
-    Cygnus,
-}
-
-impl RoomVersionFormat {
-    /// Parse a room version string into a [`RoomVersionFormat`].
-    ///
-    /// Only matches the room versions supported by this crate. Unrecognised
-    /// version strings return `None`.
-    #[must_use]
-    fn parse(room_version: &str) -> Option<Self> {
-        match room_version {
-            "1" => Some(Self::Numeric(1)),
-            "2" => Some(Self::Numeric(2)),
-            "3" => Some(Self::Numeric(3)),
-            "4" => Some(Self::Numeric(4)),
-            "5" => Some(Self::Numeric(5)),
-            "6" => Some(Self::Numeric(6)),
-            "7" => Some(Self::Numeric(7)),
-            "8" => Some(Self::Numeric(8)),
-            "9" => Some(Self::Numeric(9)),
-            // MSC4014 (pseudonymous IDs) changes the identity fields
-            // (`sender`, `state_key`) but not the hashing, redaction,
-            // canonical JSON or state resolution rules, which are room v10's.
-            // Aliased on purpose: revisit if the MSC adds its own rules.
-            "10" | "org.matrix.msc4014" => Some(Self::Numeric(10)),
-            "11" => Some(Self::Numeric(11)),
-            "12" | "12.1" => Some(Self::Numeric(12)),
-            "org.matrix.msc4242.12" => Some(Self::Msc4242),
-            "org.matrix.msc3389.10" => Some(Self::Msc3389),
-            "tk.nutra.cdo.12" => Some(Self::NutraCdo),
-            "tk.nutra.cygnus.12" => Some(Self::Cygnus),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` for room versions that enforce strict Matrix Canonical
-    /// JSON number rules: no fractional values, no exponent
-    /// notation, and values within ±(2^53 − 1).
-    ///
-    /// Strict numbers apply to numeric versions 6+, MSC4242, and `NutraCdo`
-    /// (a v12-derived format — see `redaction_preserved_keys`).
-    #[must_use]
-    const fn requires_strict_canonical_numbers(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 6)
-            || matches!(
-                self,
-                Self::Msc4242 | Self::Msc3389 | Self::NutraCdo | Self::Cygnus
-            )
-    }
-
-    /// Returns `true` for room versions that use v11 redaction rules (v11+),
-    /// including v12 which inherits them verbatim, MSC4242, and `NutraCdo` (a
-    /// v12-derived format — see `redaction_preserved_keys`).
-    #[must_use]
-    const fn uses_v11_redaction_rules(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 11)
-            || matches!(self, Self::Msc4242 | Self::NutraCdo | Self::Cygnus)
-    }
-
-    /// Returns `true` for room versions that identify users by opaque
-    /// principal identifiers rather than MXIDs.
-    #[must_use]
-    const fn uses_principal_identifiers(self) -> bool {
-        matches!(self, Self::Cygnus)
-    }
-
-    /// Returns `true` for room versions that use v12 create-event rules (v12+,
-    /// where `m.room.create` drops `room_id` from the redacted form), MSC4242,
-    /// and `NutraCdo` (a v12-derived format).
-    #[must_use]
-    const fn uses_v12_create_rules(self) -> bool {
-        matches!(self, Self::Numeric(v) if v >= 12)
-            || matches!(self, Self::Msc4242 | Self::NutraCdo | Self::Cygnus)
-    }
-
-    /// Returns `true` when event IDs are reference hashes computed by the
-    /// receiving server rather than an `event_id` field supplied by the PDU.
-    #[must_use]
-    const fn uses_reference_hash_event_ids(self) -> bool {
-        !matches!(self, Self::Numeric(1 | 2))
-    }
-}
-
-/// Returns `true` for MSC00FC auth-event types that participate in the
-/// Cygnus overlay but are not part of the base v12 auth-event whitelist.
-#[must_use]
-pub fn is_cygnus_auth_event_type(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "m.room.user_epoch" | "m.room.server_epoch" | "m.room.server_seal" | "m.room.server_acl"
-    )
-}
-
-/// Returns `true` for room versions that identify users by opaque principal
-/// identifiers rather than MXIDs. MSC00FC "Cygnus" replaces user IDs with
-/// `@<base64url>` principals, so MXID syntax checks do not apply.
-#[must_use]
-pub fn uses_principal_identifiers(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::uses_principal_identifiers)
 }
 
 /// Returns `true` if `id` is an opaque principal identifier: `@` followed by a
@@ -444,7 +263,8 @@ pub fn is_valid_principal_identifier(id: &str) -> bool {
 /// `false` for older and unrecognised versions.
 #[must_use]
 pub fn uses_v11_redaction_rules(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v11_redaction_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.redaction.is_v11_plus())
 }
 
 /// Returns `true` for room versions that apply the v12 create-event rules (v12
@@ -452,7 +272,8 @@ pub fn uses_v11_redaction_rules(room_version: &str) -> bool {
 /// unrecognised versions.
 #[must_use]
 pub fn uses_v12_create_rules(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v12_create_rules)
+    crate::basespec::room_versions::lookup(room_version)
+        .is_some_and(|spec| spec.rules.create_rules_v12)
 }
 
 /// Error type for canonical JSON number validation failures.
@@ -485,131 +306,6 @@ impl core::fmt::Display for CanonicalizationError {
 impl From<core::fmt::Error> for CanonicalizationError {
     fn from(_: core::fmt::Error) -> Self {
         Self::FmtError
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod room_version_format_tests {
-    #[test]
-    fn public_capability_wrappers_follow_the_version_boundaries() {
-        use super::{uses_v11_redaction_rules, uses_v12_create_rules};
-        for v in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"] {
-            assert!(!uses_v11_redaction_rules(v), "{v}");
-            assert!(!uses_v12_create_rules(v), "{v}");
-        }
-        assert!(uses_v11_redaction_rules("11"));
-        assert!(!uses_v12_create_rules("11"));
-        for v in ["12", "12.1", "tk.nutra.cygnus.12"] {
-            assert!(uses_v11_redaction_rules(v), "{v}");
-            assert!(uses_v12_create_rules(v), "{v}");
-        }
-        assert!(!uses_v11_redaction_rules("not-a-version"));
-        assert!(!uses_v12_create_rules(""));
-    }
-
-    use super::RoomVersionFormat;
-
-    #[test]
-    fn parse_all_known_versions() {
-        let cases: &[(&str, RoomVersionFormat)] = &[
-            ("1", RoomVersionFormat::Numeric(1)),
-            ("2", RoomVersionFormat::Numeric(2)),
-            ("3", RoomVersionFormat::Numeric(3)),
-            ("4", RoomVersionFormat::Numeric(4)),
-            ("5", RoomVersionFormat::Numeric(5)),
-            ("6", RoomVersionFormat::Numeric(6)),
-            ("7", RoomVersionFormat::Numeric(7)),
-            ("8", RoomVersionFormat::Numeric(8)),
-            ("9", RoomVersionFormat::Numeric(9)),
-            ("10", RoomVersionFormat::Numeric(10)),
-            ("11", RoomVersionFormat::Numeric(11)),
-            ("12", RoomVersionFormat::Numeric(12)),
-            ("12.1", RoomVersionFormat::Numeric(12)),
-            ("org.matrix.msc4242.12", RoomVersionFormat::Msc4242),
-            ("org.matrix.msc3389.10", RoomVersionFormat::Msc3389),
-            ("org.matrix.msc4014", RoomVersionFormat::Numeric(10)),
-            ("tk.nutra.cygnus.12", RoomVersionFormat::Cygnus),
-        ];
-        for (input, expected) in cases {
-            assert_eq!(
-                RoomVersionFormat::parse(input),
-                Some(*expected),
-                "parse({input:?}) should be Some({expected:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn cygnus_room_version_resolves_with_v2_1() {
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.12"),
-            Some(super::StateResVersion::V2_1)
-        );
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.2"),
-            None
-        );
-        // The pre-rename identifier is not an alias.
-        assert_eq!(
-            super::StateResVersion::from_room_version("tk.nutra.cygnus.1"),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_unrecognised_returns_none() {
-        assert_eq!(RoomVersionFormat::parse(""), None);
-        assert_eq!(RoomVersionFormat::parse("not-a-version"), None);
-        assert_eq!(
-            RoomVersionFormat::parse("12.2"),
-            None,
-            "unknown minor version"
-        );
-        assert_eq!(
-            RoomVersionFormat::parse("6.anything"),
-            None,
-            "unknown minor version"
-        );
-        assert_eq!(
-            RoomVersionFormat::parse("999"),
-            None,
-            "out-of-range version"
-        );
-    }
-
-    #[test]
-    fn strict_numbers_parity() {
-        // Pre-v6: no strict numbers.
-        assert!(!RoomVersionFormat::Numeric(1).requires_strict_canonical_numbers());
-        assert!(!RoomVersionFormat::Numeric(5).requires_strict_canonical_numbers());
-        // v6+: strict numbers.
-        assert!(RoomVersionFormat::Numeric(6).requires_strict_canonical_numbers());
-        assert!(RoomVersionFormat::Numeric(11).requires_strict_canonical_numbers());
-        assert!(RoomVersionFormat::Numeric(12).requires_strict_canonical_numbers());
-        // MSC4242: strict numbers.
-        assert!(RoomVersionFormat::Msc4242.requires_strict_canonical_numbers());
-    }
-
-    #[test]
-    fn v11_redaction_rules_parity() {
-        // Pre-v11: no v11 redaction rules.
-        assert!(!RoomVersionFormat::Numeric(10).uses_v11_redaction_rules());
-        // v11+: v11 redaction rules.
-        assert!(RoomVersionFormat::Numeric(11).uses_v11_redaction_rules());
-        assert!(RoomVersionFormat::Numeric(12).uses_v11_redaction_rules());
-        // MSC4242: v11 redaction rules.
-        assert!(RoomVersionFormat::Msc4242.uses_v11_redaction_rules());
-    }
-
-    #[test]
-    fn v12_create_rules_parity() {
-        // Pre-v12: no v12 create rules.
-        assert!(!RoomVersionFormat::Numeric(11).uses_v12_create_rules());
-        // v12+: v12 create rules.
-        assert!(RoomVersionFormat::Numeric(12).uses_v12_create_rules());
-        // MSC4242: v12 create rules.
-        assert!(RoomVersionFormat::Msc4242.uses_v12_create_rules());
     }
 }
 
@@ -674,45 +370,56 @@ pub enum RedactionRule {
 /// Unknown/malformed versions fail closed.
 #[must_use]
 pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> RedactionRule {
-    // Delegates to RoomVersionFormat::parse as the single source of truth
-    // for which room versions are supported. Failing closed (preserving
-    // nothing) is safer than guessing a permissive rule set.
-    let Some(format) = RoomVersionFormat::parse(room_version) else {
-        return RedactionRule::None;
-    };
-    if format == RoomVersionFormat::Msc3389 {
-        return msc3389_redaction_rule(event_type);
-    }
-    let ver_num: u32 = match format {
-        RoomVersionFormat::Numeric(n) => n,
-        // Handled by the early return above; v10 is the nearest numeric rule set.
-        RoomVersionFormat::Msc3389 => 10,
-        // MSC4242 inherits v11's redaction rules verbatim.
-        RoomVersionFormat::Msc4242 | RoomVersionFormat::NutraCdo | RoomVersionFormat::Cygnus => 11,
-    };
+    redaction_preserved_keys_with_rules::<crate::basespec::rules::Stable>(event_type, room_version)
+}
+
+/// [`redaction_preserved_keys`] under explicitly selected compile-time rules.
+///
+/// A version whose redaction differs from its declarative profile supplies a
+/// [`Rules::redaction_rule`](crate::basespec::rules::Rules::redaction_rule)
+/// override; this generic wrapper is how callers reach it without naming an
+/// experimental id in stable code.
+#[must_use]
+pub fn redaction_preserved_keys_with_rules<R: crate::basespec::rules::Rules>(
+    event_type: &str,
+    room_version: &str,
+) -> RedactionRule {
+    R::lookup_compatible(room_version).map_or(RedactionRule::None, |spec| {
+        R::redaction_rule(spec, event_type)
+    })
+}
+
+/// Derives the redaction rule for `event_type` from a declarative redaction
+/// profile. This is the stock table; version-specific overrides live on their
+/// [`Rules`](crate::basespec::rules::Rules) types.
+#[must_use]
+pub(crate) fn redaction_rule_for_profile(
+    profile: crate::basespec::room_versions::RedactionProfile,
+    event_type: &str,
+) -> RedactionRule {
     match event_type {
         crate::basespec::event_types::M_ROOM_CREATE => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::All
             } else {
                 RedactionRule::Keys(&["creator"])
             }
         }
         crate::basespec::event_types::M_ROOM_MEMBER => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&[
                     "membership",
                     "join_authorised_via_users_server",
                     "third_party_invite.signed",
                 ])
-            } else if ver_num >= 9 {
+            } else if profile.is_v9_plus() {
                 RedactionRule::Keys(&["membership", "join_authorised_via_users_server"])
             } else {
                 RedactionRule::Keys(&["membership"])
             }
         }
         crate::basespec::event_types::M_ROOM_POWER_LEVELS => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&[
                     "ban",
                     "events",
@@ -738,7 +445,7 @@ pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> Redacti
             }
         }
         crate::basespec::event_types::M_ROOM_JOIN_RULES => {
-            if ver_num >= 8 {
+            if profile.is_v8_plus() {
                 RedactionRule::Keys(&["join_rule", "allow"])
             } else {
                 RedactionRule::Keys(&["join_rule"])
@@ -748,68 +455,20 @@ pub fn redaction_preserved_keys(event_type: &str, room_version: &str) -> Redacti
             RedactionRule::Keys(&["history_visibility"])
         }
         crate::basespec::event_types::M_ROOM_ALIASES => {
-            if ver_num <= 5 {
+            if profile == crate::basespec::room_versions::RedactionProfile::V1 {
                 RedactionRule::Keys(&["aliases"])
             } else {
                 RedactionRule::None // removed starting with v6-redactions.txt
             }
         }
         crate::basespec::event_types::M_ROOM_REDACTION => {
-            if ver_num >= 11 {
+            if profile.is_v11_plus() {
                 RedactionRule::Keys(&["redacts"]) // `redacts` only moved into `content` in v11+
             } else {
                 RedactionRule::None
             }
         }
         _ => RedactionRule::None,
-    }
-}
-
-/// Redaction rules for `org.matrix.msc3389.10`: exactly room v10's per-type
-/// tables, each extended with `m.relates_to.rel_type` and
-/// `m.relates_to.event_id` (MSC3389). Spelled out as static slices because
-/// [`RedactionRule::Keys`] borrows `'static` data.
-fn msc3389_redaction_rule(event_type: &str) -> RedactionRule {
-    use crate::basespec::event_types::{
-        M_ROOM_CREATE, M_ROOM_HISTORY_VISIBILITY, M_ROOM_JOIN_RULES, M_ROOM_MEMBER,
-        M_ROOM_POWER_LEVELS,
-    };
-    match event_type {
-        M_ROOM_CREATE => {
-            RedactionRule::Keys(&["creator", "m.relates_to.rel_type", "m.relates_to.event_id"])
-        }
-        M_ROOM_MEMBER => RedactionRule::Keys(&[
-            "membership",
-            "join_authorised_via_users_server",
-            "m.relates_to.rel_type",
-            "m.relates_to.event_id",
-        ]),
-        M_ROOM_POWER_LEVELS => RedactionRule::Keys(&[
-            "ban",
-            "events",
-            "events_default",
-            "kick",
-            "redact",
-            "state_default",
-            "users",
-            "users_default",
-            "m.relates_to.rel_type",
-            "m.relates_to.event_id",
-        ]),
-        M_ROOM_JOIN_RULES => RedactionRule::Keys(&[
-            "join_rule",
-            "allow",
-            "m.relates_to.rel_type",
-            "m.relates_to.event_id",
-        ]),
-        M_ROOM_HISTORY_VISIBILITY => RedactionRule::Keys(&[
-            "history_visibility",
-            "m.relates_to.rel_type",
-            "m.relates_to.event_id",
-        ]),
-        // Every other type (including aliases and redactions) preserves no
-        // content in v10; the relation keys are the only survivors.
-        _ => RedactionRule::Keys(&["m.relates_to.rel_type", "m.relates_to.event_id"]),
     }
 }
 
@@ -826,7 +485,27 @@ pub fn split_redaction_content(
     event_type: &str,
     room_version: &str,
 ) -> (Value, Value) {
-    let rule = redaction_preserved_keys(event_type, room_version);
+    split_redaction_content_with_rules::<crate::basespec::rules::Stable>(
+        content,
+        event_type,
+        room_version,
+    )
+}
+
+/// [`split_redaction_content`] under explicitly selected compile-time rules.
+#[must_use]
+pub fn split_redaction_content_with_rules<R: crate::basespec::rules::Rules>(
+    content: &Value,
+    event_type: &str,
+    room_version: &str,
+) -> (Value, Value) {
+    let rule = R::lookup_compatible(room_version).map_or(RedactionRule::None, |spec| {
+        R::redaction_rule(spec, event_type)
+    });
+    split_redaction_content_with_rule(content, rule)
+}
+
+fn split_redaction_content_with_rule(content: &Value, rule: RedactionRule) -> (Value, Value) {
     let redacted = redact_content(content, rule);
     let redactable = redactable_content_remainder(content, &redacted);
     (redacted, redactable)
@@ -909,13 +588,36 @@ fn redact_content(content: &Value, rule: RedactionRule) -> Value {
 /// them. v12+ (MSC4291) drops `room_id` on `m.room.create` (the room ID is
 /// derived from the event ID, so the create carries none).
 ///
-/// `org.matrix.msc3389.10`'s relation-preserving redaction is a content-level
-/// rule, modeled in [`redaction_preserved_keys`]; it needs no top-level change
-/// beyond v10's. `org.matrix.msc4242.12`'s swap of
-/// `auth_events` for `prev_state_events` is modeled in `redact_top_level`:
-/// the swapped-in field is preserved alongside `auth_events`.
+/// This is the stock algorithm only. A version that carries extra wire-level
+/// fields overrides
+/// [`Rules::redact_top_level`](crate::basespec::rules::Rules::redact_top_level)
+/// (for example MSC4242 keeping `prev_state_events`); a version with a
+/// different content table overrides
+/// [`Rules::redaction_rule`](crate::basespec::rules::Rules::redaction_rule)
+/// (for example MSC3389). Neither decision is stored on the registry row.
+#[cfg(test)]
 #[must_use]
 fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
+    crate::basespec::room_versions::lookup(room_version).map_or_else(
+        crate::json::Object::new,
+        |spec| {
+            <crate::basespec::rules::Stable as crate::basespec::rules::Rules>::redact_top_level(
+                value, spec,
+            )
+        },
+    )
+}
+
+/// Stock top-level redaction for an already-resolved registry row.
+///
+/// A version that carries extra wire-level fields overrides
+/// [`Rules::redact_top_level`](crate::basespec::rules::Rules::redact_top_level)
+/// and builds on this result; the stock implementation has no version flags.
+#[must_use]
+pub(crate) fn redact_top_level_for_spec(
+    value: &Value,
+    spec: &crate::basespec::room_versions::RoomVersionSpec,
+) -> crate::json::Object {
     use crate::basespec::event_types::{
         FIELD_AUTH_EVENTS, FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_HASHES,
         FIELD_ORIGIN_SERVER_TS, FIELD_PREV_EVENTS, FIELD_SENDER, FIELD_SIGNATURES, FIELD_STATE_KEY,
@@ -928,7 +630,7 @@ fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
     // room_id, so it must not be preserved on redaction.
     let is_v12_create = obj.get(FIELD_TYPE).and_then(Value::as_str)
         == Some(crate::basespec::event_types::M_ROOM_CREATE)
-        && room_version_is_v12_or_later(room_version);
+        && spec_is_v12_or_later(spec);
     let mut out = crate::json::Object::new();
     let take = |key: &str, out: &mut crate::json::Object| {
         if let Some(v) = obj.get(key) {
@@ -949,15 +651,7 @@ fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
     take(FIELD_PREV_EVENTS, &mut out);
     take(FIELD_AUTH_EVENTS, &mut out);
     take(FIELD_ORIGIN_SERVER_TS, &mut out);
-    // MSC4242 (org.matrix.msc4242.12, room v11+/v12) swaps `auth_events`
-    // for `prev_state_events`. Preserve the swapped-in field so events signed
-    // under that format survive redaction with their hashes/signatures intact.
-    // `take` is a no-op when the field is absent, so stable v11/v12 events
-    // (which never carry it) are unaffected.
-    if is_msc4242_room_version(room_version) {
-        take("prev_state_events", &mut out);
-    }
-    if !room_version_is_v11_or_later(room_version) {
+    if !spec_is_v11_or_later(spec) {
         take("origin", &mut out);
         take("membership", &mut out);
         take("prev_state", &mut out);
@@ -969,17 +663,13 @@ fn redact_top_level(value: &Value, room_version: &str) -> crate::json::Object {
 /// are unpadded. Mirrors Synapse's Rust (`ROOM_V3 -> STANDARD`, else
 /// `URL_SAFE`) and its `unpaddedbase64.encode_base64` (default STANDARD).
 #[must_use]
-pub(crate) fn hash_base64_engine(room_version: &str) -> base64::engine::GeneralPurpose {
+fn hash_base64_engine_for_spec(
+    spec: &crate::basespec::room_versions::RoomVersionSpec,
+) -> base64::engine::GeneralPurpose {
     use base64::engine::{general_purpose::NO_PAD, GeneralPurpose};
-    let is_v3 = room_version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major == 3);
-    let alphabet = if is_v3 {
-        &base64::alphabet::STANDARD
-    } else {
-        &base64::alphabet::URL_SAFE
+    let alphabet = match spec.rules.hash_alphabet {
+        crate::basespec::room_versions::HashAlphabet::Standard => &base64::alphabet::STANDARD,
+        crate::basespec::room_versions::HashAlphabet::UrlSafe => &base64::alphabet::URL_SAFE,
     };
     GeneralPurpose::new(alphabet, NO_PAD)
 }
@@ -995,12 +685,30 @@ pub(crate) fn hash_base64_engine(room_version: &str) -> base64::engine::GeneralP
 /// the lean-model [`LeanEvent::redacted`] both build on.
 #[must_use]
 pub fn redact_json(value: &Value, room_version: &str) -> Value {
+    redact_json_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// [`redact_json`] under explicitly selected compile-time rules.
+///
+/// The version's [`Rules`](crate::basespec::rules::Rules) type owns the
+/// top-level field set and the content-redaction table; this function has no
+/// version hook or flag of its own.
+#[must_use]
+pub fn redact_json_with_rules<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> Value {
+    // Fail closed for versions these rules do not recognise: preserve nothing
+    // rather than materializing an empty `content` object.
+    let Some(spec) = R::lookup_compatible(room_version) else {
+        return Value::Object(crate::json::Object::new());
+    };
     let event_type = value
         .get(crate::basespec::event_types::FIELD_TYPE)
         .and_then(Value::as_str)
         .unwrap_or("");
-    let rule = redaction_preserved_keys(event_type, room_version);
-    let mut out = redact_top_level(value, room_version);
+    let rule = R::redaction_rule(spec, event_type);
+    let mut out = R::redact_top_level(value, spec);
     let content = out
         .get(crate::basespec::event_types::FIELD_CONTENT)
         .map_or_else(
@@ -1016,7 +724,7 @@ pub fn redact_json(value: &Value, room_version: &str) -> Value {
 
 /// Returns whether `room_version` is a recognised room version.
 fn is_supported_room_version(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some()
+    crate::basespec::room_versions::lookup(room_version).is_some()
 }
 
 /// Computes the Matrix **reference hash** of a PDU `Value` — the event ID for
@@ -1033,13 +741,60 @@ fn is_supported_room_version(room_version: &str) -> bool {
 /// event IDs are opaque server-assigned strings, not hashes), when the room
 /// version is unsupported, or when canonical JSON serialization fails (e.g.
 /// strict-number validation rejects a fractional value in a v6+ room).
-pub fn reference_hash(
+pub fn reference_hash(value: &Value, room_version: &str) -> HashResult {
+    reference_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// A string array field as owned strings; absent or non-array yields empty.
+pub(crate) fn string_array_field(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// [`reference_hash`] under explicitly selected compile-time rules.
+///
+/// The version's [`Rules`](crate::basespec::rules::Rules) type decides whether
+/// the base pipeline applies at all; stock code has no overlay flag.
+///
+/// # Errors
+/// Returns `Err` when the rules do not recognise the version, when the version
+/// has opaque event IDs, when an overlay owns the hashing rules, or when
+/// canonical JSON serialization fails.
+pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
-    let digest = reference_hash_digest(value, room_version)?;
+) -> HashResult {
+    R::reference_hash(value, room_version)
+}
+
+/// The stock reference-hash pipeline, the default body of `Rules::reference_hash`.
+///
+/// # Errors
+/// Same as [`reference_hash_with_rules`].
+pub fn base_reference_hash<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> HashResult {
+    let spec = R::lookup_compatible(room_version).ok_or_else(|| {
+        alloc::format!(
+            "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
+        )
+    })?;
+    if spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque {
+        return Err(alloc::format!(
+            "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
+        ));
+    }
+    let digest = reference_hash_digest_with_rules::<R>(value, room_version)?;
     let mut encoded = [0_u8; 43];
-    let length = hash_base64_engine(room_version)
+    let length = hash_base64_engine_for_spec(spec)
         .encode_slice(digest, &mut encoded)
         .map_err(|error| alloc::format!("failed to encode reference hash: {error}"))?;
     let encoded = core::str::from_utf8(&encoded[..length]).map_err(|error| {
@@ -1052,49 +807,25 @@ pub fn reference_hash(
     Ok(hash)
 }
 
-/// Classifies versions with a numeric major component at most 2 as using
-/// opaque, server-assigned event IDs. This does not validate the version;
-/// an unparsable major component returns `false`.
+/// Returns `true` for registered room versions whose event IDs are opaque,
+/// server-assigned strings (v1 and v2). Unregistered versions return `false`.
 #[must_use]
 pub fn has_opaque_event_ids(room_version: &str) -> bool {
-    room_version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok())
-        .is_some_and(|major| major <= 2)
+    crate::basespec::room_versions::lookup(room_version).is_some_and(|spec| {
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque
+    })
 }
 
-/// Computes the reference-hash digest after validating the room version.
-/// Returns an error for opaque-ID or unsupported versions and canonical JSON
-/// serialization failures.
-fn reference_hash_digest(
+/// Computes the reference-hash digest after the caller has validated the
+/// version and its overlay ownership.
+fn reference_hash_digest_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
 ) -> Result<[u8; 32], alloc::string::String> {
-    if has_opaque_event_ids(room_version) {
-        return Err(alloc::format!(
-            "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
-        ));
-    }
-
-    // The Cygnus verifier owns the redaction whitelist for reference hashes;
-    // applying the base v11 table here would omit Cygnus epoch fields.
-    if RoomVersionFormat::parse(room_version) == Some(RoomVersionFormat::Cygnus) {
-        return Err(alloc::format!(
-            "no base reference hash for room version {room_version}: Cygnus events must be hashed by the Cygnus verifier, which preserves epoch content and device_certificate"
-        ));
-    }
-
-    if StateResVersion::from_room_version(room_version).is_none() {
-        return Err(alloc::format!(
-            "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
-        ));
-    }
-
     let mut hasher = Sha256::new();
     {
         let mut w = ShaWriter(&mut hasher);
-        write_redacted_canonical(&mut w, value, room_version)
+        write_redacted_canonical_with_rules::<R, _>(&mut w, value, room_version)
             .map_err(|e| alloc::format!("failed to write canonical JSON: {e}"))?;
     }
     Ok(hasher.finalize().into())
@@ -1109,24 +840,33 @@ fn reference_hash_digest(
 /// Returns `Err` when `room_version` is not a recognised room version, or
 /// when the canonical JSON writer fails (e.g. strict-number validation
 /// rejects a fractional value in a v6+ room).
-pub fn compute_content_hash(
+pub fn compute_content_hash(value: &Value, room_version: &str) -> HashResult {
+    compute_content_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// [`compute_content_hash`] under explicitly selected compile-time rules.
+///
+/// # Errors
+/// Returns `Err` when the rules do not recognise the version, or when the
+/// canonical JSON writer fails (e.g. strict-number validation rejects a
+/// fractional value in a v6+ room).
+pub fn compute_content_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
-    if !is_supported_room_version(room_version) {
+) -> HashResult {
+    let Some(spec) = R::lookup_compatible(room_version) else {
         return Err(alloc::format!(
             "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
         ));
-    }
-
-    let strict_numbers = room_version_is_v6_or_later(room_version);
+    };
+    let strict_numbers = spec_is_v6_or_later(spec);
     let mut hasher = Sha256::new();
     {
         let mut w = ShaWriter(&mut hasher);
         write_content_hash_canonical(&mut w, value, strict_numbers)
             .map_err(|e| alloc::format!("failed to write canonical JSON: {e}"))?;
     }
-    Ok(crate::base64_utils::encode(
+    Ok(crate::event::base64_utils::encode(
         &base64::engine::general_purpose::STANDARD_NO_PAD,
         &hasher.finalize(),
     ))
@@ -1141,6 +881,19 @@ pub fn compute_content_hash(
 /// Returns `Err` when `hashes.sha256` is missing/not a string, or when the
 /// recomputed content hash does not match.
 pub fn verify_content_hash(value: &Value, room_version: &str) -> Result<(), alloc::string::String> {
+    verify_content_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+}
+
+/// [`verify_content_hash`] under explicitly selected compile-time rules.
+///
+/// # Errors
+/// Returns `Err` when the rules do not recognise the version, when
+/// `hashes.sha256` is missing/not a string, or when the recomputed content
+/// hash does not match.
+pub fn verify_content_hash_with_rules<R: crate::basespec::rules::Rules>(
+    value: &Value,
+    room_version: &str,
+) -> Result<(), alloc::string::String> {
     let Some(expected) = value
         .get(crate::basespec::event_types::FIELD_HASHES)
         .and_then(|h| h.get("sha256"))
@@ -1150,7 +903,7 @@ pub fn verify_content_hash(value: &Value, room_version: &str) -> Result<(), allo
             "hashes.sha256 is missing or not a string",
         ));
     };
-    let computed = compute_content_hash(value, room_version)?;
+    let computed = compute_content_hash_with_rules::<R>(value, room_version)?;
     if computed != expected {
         return Err(alloc::format!(
             "content hash mismatch: hashes.sha256={expected}, computed={computed}"
@@ -1194,10 +947,7 @@ pub fn canonical_redacted_json(value: &Value, room_version: &str) -> alloc::stri
 /// # Errors
 /// Returns `Err` for unsupported room versions or canonical JSON write
 /// failures (e.g. strict-number validation).
-pub fn try_canonical_redacted_json(
-    value: &Value,
-    room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+pub fn try_canonical_redacted_json(value: &Value, room_version: &str) -> HashResult {
     if !is_supported_room_version(room_version) {
         return Err(alloc::format!(
             "no canonical redacted JSON for unsupported room version {room_version}"
@@ -1398,6 +1148,55 @@ fn write_redacted_canonical<W: core::fmt::Write>(
     value: &Value,
     room_version: &str,
 ) -> Result<(), CanonicalizationError> {
+    write_redacted_canonical_with_rules::<crate::basespec::rules::Stable, W>(
+        out,
+        value,
+        room_version,
+    )
+}
+
+/// [`write_redacted_canonical`] under explicitly selected compile-time rules.
+///
+/// The redaction table, top-level layout, and any extra preserved field all
+/// come from the version's [`Rules`](crate::basespec::rules::Rules) type; this
+/// writer holds no version flags of its own.
+fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core::fmt::Write>(
+    out: &mut W,
+    value: &Value,
+    room_version: &str,
+) -> Result<(), CanonicalizationError> {
+    let event_type = value
+        .get(crate::basespec::event_types::FIELD_TYPE)
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let preserved_keys = R::preserved_top_level_keys();
+    let Some(spec) = R::lookup_compatible(room_version) else {
+        // Fail closed like `redact_json_with_rules`: preserve nothing, but
+        // still emit a canonical empty object rather than zero bytes.
+        out.write_str("{}")?;
+        return Ok(());
+    };
+    write_redacted_canonical_impl(
+        out,
+        value,
+        R::redaction_rule(spec, event_type),
+        spec_is_v12_or_later(spec),
+        preserved_keys,
+        spec_is_v11_or_later(spec),
+        spec_is_v6_or_later(spec),
+    )
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+fn write_redacted_canonical_impl<W: core::fmt::Write>(
+    out: &mut W,
+    value: &Value,
+    rule: RedactionRule,
+    is_v12_or_later: bool,
+    preserved_keys: &[&str],
+    is_v11_or_later: bool,
+    strict_numbers: bool,
+) -> Result<(), CanonicalizationError> {
     use crate::basespec::event_types::{
         FIELD_AUTH_EVENTS, FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_HASHES,
         FIELD_ORIGIN_SERVER_TS, FIELD_PREV_EVENTS, FIELD_SENDER, FIELD_STATE_KEY, FIELD_TYPE,
@@ -1409,10 +1208,7 @@ fn write_redacted_canonical<W: core::fmt::Write>(
         return Ok(());
     };
     let event_type = obj.get(FIELD_TYPE).and_then(Value::as_str).unwrap_or("");
-    let rule = redaction_preserved_keys(event_type, room_version);
-    let is_v12_create = event_type == M_ROOM_CREATE && room_version_is_v12_or_later(room_version);
-    let msc4242 = is_msc4242_room_version(room_version);
-    let strict_numbers = room_version_is_v6_or_later(room_version);
+    let is_v12_create = event_type == M_ROOM_CREATE && is_v12_or_later;
 
     out.write_str("{")?;
     let mut first = true;
@@ -1442,8 +1238,8 @@ fn write_redacted_canonical<W: core::fmt::Write>(
             | FIELD_ORIGIN_SERVER_TS
             | FIELD_CONTENT => true,
             "room_id" => !is_v12_create,
-            "prev_state_events" => msc4242,
-            "origin" | "membership" | "prev_state" => !room_version_is_v11_or_later(room_version),
+            key if preserved_keys.contains(&key) => true,
+            "origin" | "membership" | "prev_state" => !is_v11_or_later,
             // `unsigned`, `signatures`, and any unrecognized key are dropped.
             _ => false,
         };
@@ -1481,7 +1277,16 @@ impl<Id: Clone, K: Clone> LeanEvent<Id, Value, K> {
     /// `origin_server_ts`, `prev_events`, `auth_events`, `depth`) is untouched.
     #[must_use]
     pub fn redacted(&self, room_version: &str) -> LeanEvent<Id, Value, K> {
-        let rule = redaction_preserved_keys(&self.event_type, room_version);
+        self.redacted_with_rules::<crate::basespec::rules::Stable>(room_version)
+    }
+
+    /// Redacts this event under explicitly selected room-format rules.
+    #[must_use]
+    pub fn redacted_with_rules<R: crate::basespec::rules::Rules>(
+        &self,
+        room_version: &str,
+    ) -> LeanEvent<Id, Value, K> {
+        let rule = redaction_preserved_keys_with_rules::<R>(&self.event_type, room_version);
         LeanEvent {
             event_id: self.event_id.clone(),
             event_type: self.event_type.clone(),
@@ -1518,6 +1323,24 @@ pub fn apply_redaction<Id: Clone + core::fmt::Display + 'static, K: Clone>(
     redaction: &LeanEvent<Id, Value, K>,
     room_version: &str,
 ) -> Option<LeanEvent<Id, Value, K>> {
+    apply_redaction_with_rules::<crate::basespec::rules::Stable, Id, K>(
+        target,
+        redaction,
+        room_version,
+    )
+}
+
+/// [`apply_redaction`] under explicitly selected room-format rules.
+#[must_use]
+pub fn apply_redaction_with_rules<
+    R: crate::basespec::rules::Rules,
+    Id: Clone + core::fmt::Display + 'static,
+    K: Clone,
+>(
+    target: &LeanEvent<Id, Value, K>,
+    redaction: &LeanEvent<Id, Value, K>,
+    room_version: &str,
+) -> Option<LeanEvent<Id, Value, K>> {
     // Compares against a borrowed wire representation of target.event_id
     // instead of allocating a fresh String via to_string() on every call.
     if redaction
@@ -1526,7 +1349,7 @@ pub fn apply_redaction<Id: Clone + core::fmt::Display + 'static, K: Clone>(
     {
         return None;
     }
-    Some(target.redacted(room_version))
+    Some(target.redacted_with_rules::<R>(room_version))
 }
 
 /// Ingest path: turns a batch of raw PDUs into lean events ready for state
@@ -1572,12 +1395,40 @@ pub fn ingest_events(
     room_version: &str,
     room_id: Option<&str>,
 ) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
-    let derives_event_ids = RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::uses_reference_hash_event_ids);
+    ingest_events_with_rules::<crate::basespec::rules::Stable>(pdus, room_version, room_id)
+}
+
+/// [`ingest_events`] under explicitly selected compile-time rules.
+///
+/// The registry row for `room_version` must be admitted by `R`, and every
+/// overlay it requires must be in
+/// [`Rules::implemented_overlays`](crate::basespec::rules::Rules::implemented_overlays); otherwise
+/// the whole batch is refused before parsing. This makes overlay admission an
+/// ingest gate, not only an auth-time check.
+///
+/// # Errors
+/// Returns `Err` when `R` does not recognise `room_version`, when a required
+/// overlay is not implemented, when a PDU fails content-hash verification, or
+/// when a PDU cannot be parsed.
+pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
+    pdus: &[Value],
+    room_version: &str,
+    room_id: Option<&str>,
+) -> Result<Vec<LeanEvent<String, Value, String>>, alloc::string::String> {
+    let spec = crate::basespec::rules::admit_room_version::<R>(room_version)?;
+    let derives_event_ids =
+        spec.rules.event_ids == crate::basespec::room_versions::EventIds::ReferenceHash;
     let shared_room_id = room_id.map(RoomId::new);
     let mut events: Vec<LeanEvent<String, Value, String>> = Vec::with_capacity(pdus.len());
     for pdu in pdus {
         validate_raw_pdu_shape(pdu).map_err(|e| alloc::format!("invalid PDU: {e}"))?;
+        if spec.rules.create_room_id_required
+            && pdu.get("room_id").and_then(Value::as_str).is_none()
+        {
+            return Err(alloc::format!(
+                "invalid PDU: missing required wire room_id for room version {room_version}"
+            ));
+        }
         if derives_event_ids
             && pdu
                 .get(crate::basespec::event_types::FIELD_EVENT_ID)
@@ -1587,15 +1438,16 @@ pub fn ingest_events(
                 "event_id must be omitted from federation PDUs in room versions v3 and later",
             ));
         }
-        let mut event = LeanEvent::from_value(pdu, Some(room_version)).map_err(|e| e.clone())?;
+        let mut event = LeanEvent::from_value_with_rules::<R>(pdu, Some(room_version))
+            .map_err(|e| e.clone())?;
         event
-            .validate_syntactic(room_version)
+            .validate_syntactic_with_rules::<R>(room_version)
             .map_err(|e| alloc::format!("invalid PDU: {e}"))?;
         if pdu
             .get(crate::basespec::event_types::FIELD_HASHES)
             .is_some()
         {
-            verify_content_hash(pdu, room_version)?;
+            verify_content_hash_with_rules::<R>(pdu, room_version)?;
         }
         event.room_id.clone_from(&shared_room_id);
         // TODO: `?` is reachable above for malformed PDU; callers currently
@@ -1604,6 +1456,40 @@ pub fn ingest_events(
     }
 
     Ok(events)
+}
+
+#[cfg(test)]
+mod ingest_room_id_tests {
+    use super::ingest_events;
+    use crate::json::json;
+
+    #[test]
+    fn caller_room_id_tag_does_not_replace_required_wire_field() {
+        // No `event_id`: this isolates the missing-wire-`room_id` check from
+        // the separate "v3+ PDUs must omit event_id" rule.
+        let pdu = json!({
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {},
+            "origin_server_ts": 1,
+        });
+        let error = ingest_events(&[pdu], "11", Some("!room:example.org"))
+            .expect_err("the caller-supplied room id must not satisfy the wire field");
+        assert!(
+            error.contains("room_id"),
+            "diagnostic should name the missing room_id, got: {error}"
+        );
+
+        // Control: supplying the wire field succeeds.
+        let pdu = json!({
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {},
+            "origin_server_ts": 1,
+            "room_id": "!room:example.org",
+        });
+        assert!(ingest_events(&[pdu], "11", None).is_ok());
+    }
 }
 
 /// Validates fields required before a raw PDU may be parsed.
@@ -1682,49 +1568,19 @@ pub trait DagNode {
         &[]
     }
 
-    /// State-predecessor edges at the given room version.
-    /// Validates the event ID, sender identity, and create-event identifiers.
-    /// For V2.2 (MSC4242): identical to `prev_state_events()`.
-    /// For V1–V2.1.1: falls back to `prev_events()`, matching the
-    /// MSC4500 `state_predecessors` definition where the general DAG
-    /// predecessor edges double as the state-predecessor relation.
-    fn state_predecessors(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
-            self.prev_state_events()
-        } else {
-            self.prev_events()
-        }
+    /// State-predecessor edges selected by the resolver rules type.
+    fn state_predecessors_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::state_predecessors(self.prev_events(), self.prev_state_events())
     }
 
-    /// `auth_events()`, but empty under [`StateResVersion::V2_2`] (MSC4242).
-    ///
-    /// Implementations that share one field between `auth_events()` and
-    /// `prev_state_events()` (see [`LeanEvent`]'s impl) make `auth_events()`
-    /// return `prev_state_events` data under V2.2 -- meaningless to any
-    /// classic auth-chain algorithm (mainline computation, topological auth
-    /// sort, citation validation). Callers walking the auth chain for those
-    /// purposes should use this instead of `auth_events()` directly, so they
-    /// get the right answer without each needing its own version check.
-    fn auth_chain_events(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
-            &[]
-        } else {
-            self.auth_events()
-        }
+    /// Auth-chain edges selected by the resolver rules type.
+    fn auth_chain_events_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::auth_chain_events(self.auth_events())
     }
 
-    /// Dependency edges for the state-resolution graph at the given version.
-    ///
-    /// For V1–V2.1.1 this is `auth_events()` (the classic auth chain).
-    /// For V2.2 (MSC4242) this is `prev_state_events()` (the State DAG),
-    /// because MSC4242 replaces the auth chain with an explicit state DAG
-    /// and `auth_chain_events()` intentionally returns empty for that version.
-    fn dag_edges(&self, version: StateResVersion) -> &[Self::Id] {
-        if version == StateResVersion::V2_2 {
-            self.prev_state_events()
-        } else {
-            self.auth_events()
-        }
+    /// State-resolution dependency edges selected by the resolver rules type.
+    fn dag_edges_with_rules<R: crate::basespec::rules::Rules>(&self) -> &[Self::Id] {
+        R::dag_edges(self.auth_events(), self.prev_state_events())
     }
 }
 
@@ -2662,14 +2518,6 @@ pub trait EventContent: Clone + core::fmt::Debug + Default {
     fn get_invite(&self) -> Option<i64>;
     fn get_redact(&self) -> Option<i64>;
     fn get_creator(&self) -> Option<&str>;
-    /// Returns the signed active-membership witness carried by the Rezzy CDO
-    /// extension (`tk.nutra.cdo.active_member`), when present.
-    ///
-    /// The default keeps existing custom content implementations compatible:
-    /// absence means the event is simply ineligible for CDO certification.
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        None
-    }
     /// Returns the `room_version` field from `m.room.create` content.
     fn get_room_version(&self) -> Option<&str> {
         None
@@ -2895,10 +2743,6 @@ impl EventContent for Value {
 
     fn get_str_field(&self, key: &str) -> Option<&str> {
         self.get(key)?.as_str()
-    }
-
-    fn get_cdo_active_member(&self) -> Option<&str> {
-        self.get("tk.nutra.cdo")?.get("active_member")?.as_str()
     }
 
     fn get_join_rule(&self) -> Option<&str> {
@@ -3159,13 +3003,18 @@ impl EventContent for Value {
 ///
 /// This is the parsed/capability-aware form of the major-version check, so it
 /// also covers non-numeric versions that map to the same redaction behavior.
+#[cfg(test)]
 fn room_version_is_v11_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v11_redaction_rules)
+    crate::basespec::room_versions::lookup(room_version).is_some_and(spec_is_v11_or_later)
+}
+
+fn spec_is_v11_or_later(spec: &crate::basespec::room_versions::RoomVersionSpec) -> bool {
+    spec.rules.redaction.is_v11_plus()
 }
 
 /// Returns `true` if the room version requires strict canonical JSON numbers.
 ///
-/// Delegates to `RoomVersionFormat::requires_strict_canonical_numbers` for
+/// Delegates to `Rules::strict_canonical_numbers` for
 /// the authoritative capability check, falling back to `false` for
 /// unparsable version strings.
 /// Returns `true` when events in `room_version` must use Matrix canonical JSON
@@ -3181,29 +3030,15 @@ pub fn requires_strict_canonical_numbers(room_version: &str) -> bool {
 }
 
 fn room_version_is_v6_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version)
-        .is_some_and(RoomVersionFormat::requires_strict_canonical_numbers)
+    crate::basespec::room_versions::lookup(room_version).is_some_and(spec_is_v6_or_later)
 }
 
-/// Returns `true` when the room version is the MSC4242 State DAG format.
-///
-/// This remains a dedicated helper because several call sites need the exact
-/// wire-level identifier, not just the broader state-resolution capability
-/// bucket.
-fn is_msc4242_room_version(room_version: &str) -> bool {
-    matches!(
-        RoomVersionFormat::parse(room_version),
-        Some(RoomVersionFormat::Msc4242)
-    )
+fn spec_is_v6_or_later(spec: &crate::basespec::room_versions::RoomVersionSpec) -> bool {
+    spec.rules.strict_canonical_numbers
 }
 
-/// Returns `true` if the room version uses v12 create-event rules.
-///
-/// Delegates to [`RoomVersionFormat::uses_v12_create_rules`] for the
-/// authoritative capability check, falling back to `false` for unparsable
-/// version strings.
-fn room_version_is_v12_or_later(room_version: &str) -> bool {
-    RoomVersionFormat::parse(room_version).is_some_and(RoomVersionFormat::uses_v12_create_rules)
+fn spec_is_v12_or_later(spec: &crate::basespec::room_versions::RoomVersionSpec) -> bool {
+    spec.rules.create_rules_v12
 }
 
 /// Returns `true` if `id` is a strictly valid *current* Matrix user ID: `@`
@@ -3213,7 +3048,7 @@ fn room_version_is_v12_or_later(room_version: &str) -> bool {
 ///
 /// This is the no-warning path for IDs found in room events; IDs which fail
 /// this but satisfy [`is_acceptable_historical_mxid`] are accepted with a
-/// [`crate::warnings::Warning::CompatibilityMxid`] instead of being rejected.
+/// [`crate::basespec::warnings::Warning::CompatibilityMxid`] instead of being rejected.
 /// It remains suitable for callers which create a new user ID. Exposed so
 /// downstream adapters can enforce the identical grammar without copying it.
 #[must_use]
@@ -3311,52 +3146,73 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     /// # Errors
     /// Returns an error if the event violates spec invariants (e.g. >20 `prev_events`).
     ///
-    /// The `Ok` side carries a [`crate::warnings::Outcome`] rather than a
+    /// The `Ok` side carries a [`crate::basespec::warnings::Outcome`] rather than a
     /// bare `()`: the pre-v11 byte-limit case below is not itself a spec
     /// violation (Synapse only warns pre-v11 too, deliberately, to avoid
     /// splitting the DAG against legacy oversized fields already baked into
     /// existing room history) -- it's a condition the caller may want to
     /// know about and apply its own policy to, not one rezzy hard-fails on.
-    /// See [`crate::warnings`]'s module docs for the full rationale.
-    pub fn validate_syntactic(
+    /// See [`crate::basespec::warnings`]'s module docs for the full rationale.
+    pub fn validate_syntactic(&self, room_version: &str) -> SyntacticOutcome<Id>
+    where
+        Id: core::fmt::Display + Clone,
+        C: EventContent,
+        K: AsRef<str>,
+    {
+        self.validate_syntactic_with_rules::<crate::basespec::rules::Stable>(room_version)
+    }
+
+    /// Rules-generic syntactic validation for explicitly selected unstable
+    /// resolver implementations.
+    ///
+    /// # Errors
+    ///
+    /// Returns a static error message if the event fails structural,
+    /// identifier, depth, or field-length validation.
+    pub fn validate_syntactic_with_rules<R: crate::basespec::rules::Rules>(
         &self,
         room_version: &str,
-    ) -> Result<crate::warnings::Outcome<(), Id>, &'static str>
+    ) -> SyntacticOutcome<Id>
     where
         Id: core::fmt::Display + Clone,
         C: EventContent,
         K: AsRef<str>,
     {
         let mut warnings = alloc::vec::Vec::new();
-        self.validate_structure(room_version)?;
+        self.validate_structure_with_rules::<R>(room_version)?;
         let id_str = alloc::format!("{}", self.event_id);
-        self.validate_identifiers(room_version, &mut warnings)?;
+        self.validate_identifiers::<R>(room_version, &mut warnings)?;
         if self.depth > MAX_SAFE_JSON_INTEGER {
             return Err("depth exceeds maximum allowed value");
         }
-        self.validate_field_lengths(&id_str, room_version, &mut warnings)?;
+        self.validate_field_lengths::<R>(&id_str, room_version, &mut warnings)?;
 
-        Ok(crate::warnings::Outcome::with_warnings((), warnings))
+        Ok(crate::basespec::warnings::Outcome::with_warnings(
+            (),
+            warnings,
+        ))
     }
 
-    fn validate_structure(&self, room_version: &str) -> Result<(), &'static str>
+    fn validate_structure_with_rules<R: crate::basespec::rules::Rules>(
+        &self,
+        room_version: &str,
+    ) -> Result<(), &'static str>
     where
         C: EventContent,
     {
-        let Some(version) = StateResVersion::from_room_version(room_version) else {
+        let Some(spec) = R::lookup_compatible(room_version) else {
             return Err("unsupported room_version");
         };
+        let version = spec.resolver;
+        if !R::admits(version) {
+            return Err("room_version is not admitted by the selected rules");
+        }
         if self.prev_events.len() > 20 {
             return Err("prev_events exceeds maximum allowed length of 20");
         }
-        if version != StateResVersion::V2_2 && self.auth_events.len() > 10 {
-            return Err("auth_events exceeds maximum allowed length of 10");
-        }
-        if version == StateResVersion::V2_2
-            && self.auth_events.len() > crate::basespec::event_types::MAX_PREV_STATE_EVENTS
-        {
-            return Err("prev_state_events exceeds maximum allowed length of 20");
-        }
+        // `LeanEvent` aliases `prev_state_events` to `auth_events`, so the same
+        // slice backs both wire-level lists.
+        R::validate_auth_event_counts(self.auth_events.len(), self.auth_events.len())?;
         if self.event_type.is_empty() {
             return Err("event_type cannot be empty");
         }
@@ -3364,7 +3220,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             && self
                 .content
                 .get_room_version()
-                .is_some_and(|v| StateResVersion::from_room_version(v).is_none())
+                .is_some_and(|v| R::lookup_compatible(v).is_none())
         {
             return Err("m.room.create content.room_version is not a recognised room version");
         }
@@ -3376,7 +3232,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     /// Validates the event ID, sender identity, and create-event identifiers.
     /// Cygnus senders use principal identifiers; other room versions retain
     /// MXID syntax and historical-ID compatibility handling.
-    fn validate_identifiers(
+    fn validate_identifiers<R: crate::basespec::rules::Rules>(
         &self,
         room_version: &str,
         warnings: &mut SyntacticWarnings<Id>,
@@ -3389,14 +3245,16 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         if event_id.is_empty() || !event_id.starts_with('$') {
             return Err("event_id must start with '$'");
         }
-        if uses_principal_identifiers(room_version) {
+        let principal_identifiers =
+            R::lookup_compatible(room_version).is_some_and(|spec| spec.rules.principal_identifiers);
+        if principal_identifiers {
             if !is_valid_principal_identifier(&self.sender) {
                 return Err("sender must be a valid principal identifier: '@' followed by base64url characters");
             }
         } else {
             self.validate_mxid(&self.sender, MxidField::Sender, warnings)?;
         }
-        self.validate_create_identifiers(room_version, warnings)
+        self.validate_create_identifiers::<R>(room_version, warnings)
     }
 
     /// Validates an MXID and records a compatibility warning for historical
@@ -3414,7 +3272,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             return Ok(());
         }
         if is_acceptable_historical_mxid(mxid) {
-            warnings.push(crate::warnings::Warning::CompatibilityMxid {
+            warnings.push(crate::basespec::warnings::Warning::CompatibilityMxid {
                 event_id: self.event_id.clone(),
                 field: field.as_str(),
                 mxid: mxid.to_string(),
@@ -3429,7 +3287,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         }
     }
 
-    fn validate_create_identifiers(
+    fn validate_create_identifiers<R: crate::basespec::rules::Rules>(
         &self,
         room_version: &str,
         warnings: &mut SyntacticWarnings<Id>,
@@ -3441,10 +3299,12 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         if self.event_type != crate::basespec::event_types::M_ROOM_CREATE {
             return Ok(());
         }
-        if StateResVersion::from_room_version(room_version).is_some_and(|v| v.is_v2_1_plus()) {
+        let spec = R::lookup_compatible(room_version);
+        if spec.is_some_and(|spec| spec.rules.create_rules_v12) {
+            let principal_identifiers = spec.is_some_and(|spec| spec.rules.principal_identifiers);
             return self
                 .content
-                .additional_creators_are_valid(uses_principal_identifiers(room_version))
+                .additional_creators_are_valid(principal_identifiers)
                 .then_some(())
                 .ok_or(
                 "m.room.create content.additional_creators must be an array of valid MXID strings",
@@ -3456,7 +3316,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         self.validate_mxid(creator, MxidField::Creator, warnings)
     }
 
-    fn validate_field_lengths(
+    fn validate_field_lengths<R: crate::basespec::rules::Rules>(
         &self,
         event_id: &str,
         room_version: &str,
@@ -3466,7 +3326,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         Id: Clone,
         K: AsRef<str>,
     {
-        let strict = room_version_is_v11_or_later(room_version);
+        let strict = R::lookup_compatible(room_version).is_some_and(spec_is_v11_or_later);
         for (field, name) in [
             (event_id, "event_id"),
             (&self.sender, "sender"),
@@ -3503,7 +3363,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
                 _ => unreachable!("only fixed PDU fields are length-checked"),
             };
         }
-        warnings.push(crate::warnings::Warning::OversizedFieldPreV11 {
+        warnings.push(crate::basespec::warnings::Warning::OversizedFieldPreV11 {
             event_id: self.event_id.clone(),
             field,
             len,
@@ -3677,24 +3537,39 @@ impl LeanEvent<String, Value, String> {
         value: &Value,
         room_version: Option<&str>,
     ) -> Result<LeanEvent<String, Value, String>, String> {
+        Self::from_value_with_rules::<crate::basespec::rules::Stable>(value, room_version)
+    }
+
+    /// [`from_value`](Self::from_value) under explicitly selected compile-time rules.
+    ///
+    /// # Errors
+    /// Returns `Err` for the same reasons as [`from_value`](Self::from_value), including a
+    /// room version the selected rules do not recognise.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_value_with_rules<R: crate::basespec::rules::Rules>(
+        value: &Value,
+        room_version: Option<&str>,
+    ) -> Result<LeanEvent<String, Value, String>, String> {
         use crate::basespec::event_types::{
-            FIELD_AUTH_EVENTS, FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_ORIGIN_SERVER_TS,
-            FIELD_POWER_LEVEL, FIELD_PREV_EVENTS, FIELD_PREV_STATE_EVENTS, FIELD_REDACTS,
-            FIELD_REJECTED, FIELD_SENDER, FIELD_SOFT_FAIL, FIELD_STATE_KEY, FIELD_TYPE,
-            M_ROOM_REDACTION,
+            FIELD_CONTENT, FIELD_DEPTH, FIELD_EVENT_ID, FIELD_ORIGIN_SERVER_TS, FIELD_POWER_LEVEL,
+            FIELD_PREV_EVENTS, FIELD_REDACTS, FIELD_REJECTED, FIELD_SENDER, FIELD_SOFT_FAIL,
+            FIELD_STATE_KEY, FIELD_TYPE, M_ROOM_REDACTION,
         };
 
-        let is_msc4242 = room_version.is_some_and(is_msc4242_room_version);
-        if is_msc4242 && value.get(FIELD_AUTH_EVENTS).is_some() {
-            return Err(String::from(
-                "auth_events is not permitted in MSC4242 events; use prev_state_events",
-            ));
+        if let Some(ver) = room_version {
+            if R::lookup_compatible(ver).is_none() {
+                return Err(alloc::format!(
+                    "no rules for room version {ver}: the selected rules do not implement that wire format"
+                ));
+            }
         }
+
+        let auth_events = R::parse_auth_edges(value)?;
 
         let event_id = if let Some(id) = value.get(FIELD_EVENT_ID).and_then(|v| v.as_str()) {
             String::from(id)
         } else if let Some(ver) = room_version {
-            let mut hash = reference_hash(value, ver)?;
+            let mut hash = reference_hash_with_rules::<R>(value, ver)?;
             hash.insert(0, '$');
             hash
         } else {
@@ -3796,24 +3671,7 @@ impl LeanEvent<String, Value, String> {
             }
         }
 
-        let parse_string_array = |key: &str| -> Vec<String> {
-            value
-                .get(key)
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-
-        let prev_events = parse_string_array(FIELD_PREV_EVENTS);
-        let auth_events = if is_msc4242 {
-            parse_string_array(FIELD_PREV_STATE_EVENTS)
-        } else {
-            parse_string_array(FIELD_AUTH_EVENTS)
-        };
+        let prev_events = string_array_field(value, FIELD_PREV_EVENTS);
         let depth = match value.get(FIELD_DEPTH) {
             Some(depth) => depth
                 .as_u64()
@@ -4024,8 +3882,8 @@ impl<E: EventLike> Ord for SortPriority<'_, E> {
             return self.version.cmp(&other.version);
         }
 
-        match self.version {
-            StateResVersion::V1 => {
+        match self.version.algorithm() {
+            ResolverAlgorithm::V1 => {
                 // Matrix Spec - State Resolution v1:
                 // "First we resolve conflicts between m.room.power_levels events...
                 //  If there is a tie, we resolve it by comparing the events' depths
@@ -4039,11 +3897,7 @@ impl<E: EventLike> Ord for SortPriority<'_, E> {
                     ord => ord,
                 }
             }
-            StateResVersion::V2
-            | StateResVersion::V2_1
-            | StateResVersion::V2_1_1
-            | StateResVersion::V2_2
-            | StateResVersion::V3 => {
+            ResolverAlgorithm::V2 | ResolverAlgorithm::V2_1 => {
                 // V2 reverse topological power ordering: worst events pop FIRST.
                 //
                 // Ruma uses Reverse(TieBreaker) on a BinaryHeap where TieBreaker.cmp is:
@@ -4212,28 +4066,6 @@ mod coerce_json_integer_parts_tests {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod redaction_preserved_keys_tests {
-    use super::{redaction_preserved_keys, RedactionRule};
-
-    /// `org.matrix.msc4242.12` is one of the unstable room-version identifiers
-    /// recognized by [`RoomVersion::from_str`] (mapped to `V2_2`, whose
-    /// serialization format is v12's). Its redaction rules must therefore
-    /// match v12's (i.e. v11's, verbatim) rather than falling through to the
-    /// fail-closed `RedactionRule::None` default for unrecognized versions.
-    #[test]
-    fn test_redaction_preserved_keys_recognizes_msc4242_12_as_v11_rules() {
-        assert_eq!(
-            redaction_preserved_keys(
-                crate::basespec::event_types::M_ROOM_CREATE,
-                "org.matrix.msc4242.12"
-            ),
-            RedactionRule::All
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod redact_content_tests {
     use super::{redact_content, RedactionRule};
     use crate::json;
@@ -4269,27 +4101,6 @@ mod redact_content_tests {
 mod redact_top_level_tests {
     use super::redact_top_level;
     use crate::json;
-
-    /// MSC4242's unstable `org.matrix.msc4242.12` room version swaps
-    /// `auth_events` for `prev_state_events`. Redaction must preserve the
-    /// swapped-in field so events signed under that format keep their
-    /// hashes/signatures valid; stable v11/v12 events (which never carry it)
-    /// must remain unaffected.
-    #[test]
-    fn preserves_prev_state_events_for_msc4242_room_version() {
-        let ev = json!({
-            "type": "m.room.message",
-            "content": { "body": "hi" },
-            "auth_events": ["$A"],
-            "prev_state_events": ["$B"],
-            "depth": 5,
-            "foo": "dropped",
-        });
-        let redacted = redact_top_level(&ev, "org.matrix.msc4242.12");
-        assert_eq!(redacted.get("prev_state_events"), Some(&json!(["$B"])));
-        assert_eq!(redacted.get("auth_events"), Some(&json!(["$A"])));
-        assert!(!redacted.contains_key("foo"));
-    }
 
     #[test]
     fn stable_v12_events_are_unaffected() {
@@ -4344,13 +4155,10 @@ mod index_by_event_id_tests {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod dag_node_tests {
+mod dag_node_rules_tests {
     use super::*;
-    use crate::basespec::event_types::M_ROOM_CREATE;
+    use crate::basespec::rules::Stable;
 
-    /// A test double with separate `auth_events` and `prev_state_events`
-    /// storage, so the version-dispatch in `dag_edges` / `auth_chain_events`
-    /// is verifiable (`LeanEvent` aliases both accessors to the same field).
     struct DualStorageNode {
         event_id: String,
         auth: Vec<String>,
@@ -4378,36 +4186,13 @@ mod dag_node_tests {
     }
 
     #[test]
-    fn auth_chain_events_returns_empty_for_v2_2() {
-        let ev = LeanEvent::<String> {
-            event_id: "$ev:example".into(),
-            event_type: M_ROOM_CREATE.into(),
-            auth_events: alloc::vec!["$prev1:example".into(), "$prev2:example".into()],
-            ..Default::default()
-        };
-        // V1–V2.1.1: returns the stored auth_events
-        assert_eq!(
-            ev.auth_chain_events(StateResVersion::V2),
-            &["$prev1:example", "$prev2:example"]
-        );
-        // V2_2: must return empty — callers must not walk these as auth-chain edges.
-        assert_eq!(ev.auth_chain_events(StateResVersion::V2_2).len(), 0);
-    }
-
-    /// `dag_edges` returns `prev_state_events` for `V2_2` and `auth_events`
-    /// otherwise. Uses a test double with *distinct* `auth` and `prev_state`
-    /// lists so a dispatch regression is caught (`LeanEvent` aliases both).
-    #[test]
-    fn dag_edges_returns_correct_edges_per_version() {
+    fn rules_select_dag_edges_without_runtime_version_dispatch() {
         let node = DualStorageNode {
             event_id: "$ev:example".into(),
             auth: alloc::vec!["$auth:example".into()],
             prev_state: alloc::vec!["$ps:example".into()],
         };
-        // V2: dag_edges returns auth_events
-        assert_eq!(node.dag_edges(StateResVersion::V2), &["$auth:example"]);
-        // V2_2: dag_edges returns prev_state_events
-        assert_eq!(node.dag_edges(StateResVersion::V2_2), &["$ps:example"]);
+        assert_eq!(node.dag_edges_with_rules::<Stable>(), &["$auth:example"]);
     }
 }
 
@@ -4566,10 +4351,6 @@ mod canonical_parity_tests {
                 "11",
             ),
             (
-                json!({ "type":"m.room.message","prev_state_events":["$B"],"auth_events":["$A"],"content":{} }),
-                "org.matrix.msc4242.12",
-            ),
-            (
                 json!({ "type":"m.room.message","origin":"x","membership":"join","prev_state":["$P"],"content":{} }),
                 "5",
             ),
@@ -4682,32 +4463,6 @@ mod canonical_parity_tests {
         );
     }
 
-    /// MSC4242 room version (`"org.matrix.msc4242.12"`) maps to
-    /// [`RoomVersionFormat::Msc4242`], so `room_version_is_v6_or_later`
-    /// enables strict canonical-number validation. A fractional number in an
-    /// MSC4242 event must produce an `Err` from `compute_content_hash`, while
-    /// valid integers must succeed.
-    #[test]
-    fn msc4242_enforces_strict_canonical_numbers() {
-        let fractional = json!({
-            "type": "m.room.message",
-            "content": {"value": 1.5}
-        });
-        assert!(
-            compute_content_hash(&fractional, "org.matrix.msc4242.12").is_err(),
-            "MSC4242 with fractional number should return Err"
-        );
-
-        let valid = json!({
-            "type": "m.room.message",
-            "content": {"value": 42}
-        });
-        assert!(
-            compute_content_hash(&valid, "org.matrix.msc4242.12").is_ok(),
-            "MSC4242 with valid integer should succeed"
-        );
-    }
-
     /// Unknown room versions must be rejected by `compute_content_hash`, not
     /// silently hashed with legacy non-strict rules.
     #[test]
@@ -4737,21 +4492,17 @@ mod canonical_parity_tests {
         );
     }
 
-    /// v6 and MSC4242 must reject fractional numbers in `content_hash`.
+    /// v6 rejects fractional numbers in `content_hash`.
     #[test]
-    fn v6_and_msc4242_reject_fractional_in_content_hash() {
+    fn v6_rejects_fractional_in_content_hash() {
         let fractional = json!({"type": "m.room.message", "content": {"v": 1.5}});
         assert!(
             compute_content_hash(&fractional, "6").is_err(),
             "v6 must reject fractional numbers"
         );
-        assert!(
-            compute_content_hash(&fractional, "org.matrix.msc4242.12").is_err(),
-            "MSC4242 must reject fractional numbers"
-        );
     }
 
-    /// v6 and MSC4242 must reject fractional numbers consistently across all
+    /// v6 must reject fractional numbers consistently across all
     /// three fallible public APIs: `compute_content_hash`, `reference_hash`, and
     /// `try_canonical_redacted_json`.
     #[test]
@@ -4775,18 +4526,6 @@ mod canonical_parity_tests {
         assert!(
             try_canonical_redacted_json(&fractional, "6").is_err(),
             "try_canonical_redacted_json v6"
-        );
-        assert!(
-            compute_content_hash(&fractional, "org.matrix.msc4242.12").is_err(),
-            "compute_content_hash MSC4242"
-        );
-        assert!(
-            reference_hash(&fractional, "org.matrix.msc4242.12").is_err(),
-            "reference_hash MSC4242"
-        );
-        assert!(
-            try_canonical_redacted_json(&fractional, "org.matrix.msc4242.12").is_err(),
-            "try_canonical_redacted_json MSC4242"
         );
     }
 
@@ -4873,6 +4612,12 @@ mod canonical_redacted_json_tests {
     }
 
     #[test]
+    fn canonical_redacted_json_fails_closed_for_unknown_versions() {
+        let event = json!({"type": "m.room.message", "content": {"body": "hi"}});
+        assert_eq!(canonical_redacted_json(&event, "unknown"), "{}");
+    }
+
+    #[test]
     fn redaction_remainder_handles_non_object_inputs() {
         assert_eq!(
             split_redaction_content(&json!(null), "m.room.message", "10"),
@@ -4882,96 +4627,5 @@ mod canonical_redacted_json_tests {
             redactable_content_remainder(&json!({"extra": 1}), &json!(null)),
             json!({"extra": 1})
         );
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod cdo_content_tests {
-    use super::EventContent;
-    use crate::json;
-
-    #[test]
-    fn cdo_active_member_is_optional_and_string_typed() {
-        assert_eq!(
-            json!({"tk.nutra.cdo": {"active_member": "$join"}}).get_cdo_active_member(),
-            Some("$join")
-        );
-        assert_eq!(json!({}).get_cdo_active_member(), None);
-        assert_eq!(
-            json!({"tk.nutra.cdo": {"active_member": ["$join"]}}).get_cdo_active_member(),
-            None
-        );
-    }
-}
-
-#[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
-mod msc3389_redaction_tests {
-    use super::{redact_json, redaction_preserved_keys, split_redaction_content, StateResVersion};
-    use crate::json::json;
-
-    const V: &str = "org.matrix.msc3389.10";
-
-    #[test]
-    fn preserves_only_relation_rel_type_and_event_id() {
-        let content = json!({
-            "body": "hi",
-            "m.relates_to": {"rel_type": "m.annotation", "event_id": "$t", "key": "x"}
-        });
-        let (kept, rest) = split_redaction_content(&content, "m.room.message", V);
-        assert_eq!(
-            kept,
-            json!({"m.relates_to": {"rel_type": "m.annotation", "event_id": "$t"}})
-        );
-        assert_eq!(rest, json!({"body": "hi", "m.relates_to": {"key": "x"}}));
-    }
-
-    #[test]
-    fn plain_event_without_relation_redacts_to_empty() {
-        let (kept, _) = split_redaction_content(&json!({"body": "hi"}), "m.room.message", V);
-        assert_eq!(kept, json!({}));
-    }
-
-    #[test]
-    fn keeps_v10_state_keys_not_v11() {
-        let content = json!({
-            "membership": "join",
-            "third_party_invite": {"signed": {"a": 1}},
-            "m.relates_to": {"rel_type": "r", "event_id": "$e"}
-        });
-        let (kept, _) = split_redaction_content(&content, "m.room.member", V);
-        assert_eq!(
-            kept,
-            json!({"membership": "join", "m.relates_to": {"rel_type": "r", "event_id": "$e"}})
-        );
-    }
-
-    #[test]
-    fn older_versions_do_not_preserve_relations() {
-        let content = json!({"m.relates_to": {"rel_type": "r", "event_id": "$e"}});
-        for v in ["10", "11"] {
-            assert_eq!(
-                redaction_preserved_keys("m.room.message", v),
-                super::RedactionRule::None
-            );
-            assert_eq!(
-                redact_json(
-                    &json!({"type":"m.room.message","content":content.clone()}),
-                    v
-                )["content"],
-                json!({})
-            );
-        }
-    }
-
-    #[test]
-    fn uses_v2_state_res_and_v10_top_level() {
-        assert_eq!(
-            StateResVersion::from_room_version(V),
-            Some(StateResVersion::V2)
-        );
-        let ev = json!({"type":"m.room.message","origin":"o","content":{}});
-        assert!(redact_json(&ev, V).get("origin").is_some());
     }
 }

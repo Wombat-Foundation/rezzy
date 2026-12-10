@@ -22,10 +22,7 @@ const MEMBER_B_A: &str = r#"{"event_id":"B","type":"m.room.member","state_key":"
 const MSG_D_BC_AUTH_A: &str = r#"{"event_id":"D","type":"m.room.message","sender":"@x:x","depth":3,"prev_events":["B","C"],"auth_events":["A"]}"#;
 
 fn event_map(jsonl: &str) -> HashMap<String, LeanEvent> {
-    utils::parse_jsonl_events(jsonl)
-        .into_iter()
-        .map(|e| (e.event_id.clone(), e))
-        .collect()
+    utils::to_event_map(&utils::parse_jsonl_events(jsonl))
 }
 
 fn dag_a(extra: &str) -> HashMap<String, LeanEvent> {
@@ -385,105 +382,6 @@ fn test_compute_topo_positions_ignores_federation_depth() {
     assert!(pos("B") < pos("D"), "B before D despite B.depth=50");
 }
 
-#[test]
-fn test_resolve_merge_fast_path_hashed_mismatch() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, HashedState, LocalAuthCache};
-
-    let creator = "@admin:example.com".to_string();
-
-    let mut hs1 = HashedState::new();
-    hs1.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.create"),
-            String::new(),
-        ),
-        "create_event".to_string(),
-    );
-    hs1.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.member"),
-            creator.clone(),
-        ),
-        "join_event_1".to_string(),
-    );
-    // Will be removed (rejected during resolution)
-    hs1.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.topic"),
-            String::new(),
-        ),
-        "topic_event".to_string(),
-    );
-
-    let mut hs2 = HashedState::new();
-    hs2.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.create"),
-            String::new(),
-        ),
-        "create_event".to_string(),
-    );
-    hs2.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.member"),
-            creator.clone(),
-        ),
-        "join_event_2".to_string(),
-    );
-    // Will be added (accepted during resolution)
-    hs2.insert(
-        (
-            rezzy::basespec::event_types::EventType::from("m.room.name"),
-            String::new(),
-        ),
-        "name_event".to_string(),
-    );
-
-    let events_map = event_map_lines(&[
-        r#"{"event_id":"create_event","type":"m.room.create","state_key":"","sender":"@admin:example.com","depth":1,"content":{"room_version":"11"},"prev_events":[],"auth_events":[]}"#,
-        r#"{"event_id":"join_event_1","type":"m.room.member","state_key":"@admin:example.com","sender":"@admin:example.com","depth":2,"content":{"membership":"join"},"prev_events":["create_event"],"auth_events":["create_event"],"origin_server_ts":1000}"#,
-        r#"{"event_id":"join_event_2","type":"m.room.member","state_key":"@admin:example.com","sender":"@admin:example.com","depth":2,"content":{"membership":"join"},"prev_events":["create_event"],"auth_events":["create_event"],"origin_server_ts":2000}"#,
-        r#"{"event_id":"name_event","type":"m.room.name","state_key":"","sender":"@admin:example.com","depth":3,"content":{"name":"Room Name"},"prev_events":["join_event_2"],"auth_events":["create_event","join_event_2"],"origin_server_ts":3000}"#,
-        r#"{"event_id":"topic_event","type":"m.room.topic","state_key":"","sender":"@evil:example.com","depth":3,"content":{"topic":"Evil Topic"},"prev_events":["create_event"],"auth_events":["create_event"],"origin_server_ts":3000}"#,
-    ]);
-
-    let mut global_auth_cache = LocalAuthCache::new(StateResVersion::V2_1_1);
-    let prev_states = vec![hs1, hs2];
-
-    let merged = resolve_merge_fast_path_hashed(
-        &prev_states,
-        &events_map,
-        &mut global_auth_cache,
-        StateResVersion::V2_1_1,
-        &String::new(),
-    );
-
-    // Verify member state: join_event_2 wins
-    let val_member = merged.state.get(&(
-        rezzy::basespec::event_types::EventType::from("m.room.member"),
-        creator.clone(),
-    ));
-    assert_eq!(val_member, Some(&"join_event_2".to_string()));
-
-    // Verify added key ("m.room.name") is present
-    let val_name = merged.state.get(&(
-        rezzy::basespec::event_types::EventType::from("m.room.name"),
-        String::new(),
-    ));
-    assert_eq!(val_name, Some(&"name_event".to_string()));
-
-    // Verify removed key ("m.room.topic") is NOT present (since it was rejected)
-    let val_topic = merged.state.get(&(
-        rezzy::basespec::event_types::EventType::from("m.room.topic"),
-        String::new(),
-    ));
-    assert_eq!(val_topic, None);
-
-    // Verify incremental LtHash correctness against fresh LtHash from resolved state
-    let expected_hash = rezzy::incremental::LtHash::from_state(&merged.state);
-    assert_eq!(merged.hash, expected_hash);
-}
-
 // ─── Coverage migrations from src/state/at.rs (unit → integration) ────────
 
 /// `compute_state_at` returns `None` for an absent target; the batch variant
@@ -761,7 +659,7 @@ fn test_resolve_merged_parent_states_update_arm() {
 /// diff arms `Add` and `Remove` when parent states genuinely differ.
 #[test]
 fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, LocalAuthCache};
+    use rezzy::state::at::LocalAuthCache;
 
     let events_map = event_map_lines(&[CREATOR_X_ROOT, CREATOR_X_JOIN]);
 
@@ -775,13 +673,13 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@creator:x", "M"),
     ]);
 
-    let resolved = resolve_merge_fast_path_hashed(
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first.clone(), second.clone()],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     assert!(resolved.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
         String::new()
@@ -804,13 +702,13 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
         ("m.room.member", "@alice:x", "GHOST2"),
     ]);
 
-    let resolved2 = resolve_merge_fast_path_hashed(
+    let resolved2 = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first2.clone(), second2.clone()],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     // The ghost members are dropped; only the create key survives.
     assert!(resolved2.state.contains_key(&(
         rezzy::basespec::event_types::EventType::from("m.room.create"),
@@ -828,7 +726,7 @@ fn test_resolve_merge_fast_path_hashed_slow_path_diff() {
 /// join), producing an Update diff.
 #[test]
 fn test_resolve_merge_fast_path_hashed_update_arm() {
-    use rezzy::state::at::{resolve_merge_fast_path_hashed, LocalAuthCache};
+    use rezzy::state::at::LocalAuthCache;
 
     let events_map = event_map_lines(&[
         CREATOR_X_ROOT,
@@ -850,13 +748,13 @@ fn test_resolve_merge_fast_path_hashed_update_arm() {
     ]);
 
     let mut cache = LocalAuthCache::new(StateResVersion::V2);
-    let resolved = resolve_merge_fast_path_hashed(
+    let resolved = rezzy::with_rules!(StateResVersion::V2, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &[first, second],
         &events_map,
         &mut cache,
         StateResVersion::V2,
         &String::new(),
-    );
+    ));
     assert_eq!(
         resolved.state.get(&(
             rezzy::basespec::event_types::EventType::from("m.room.topic"),

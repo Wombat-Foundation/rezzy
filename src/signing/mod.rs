@@ -45,10 +45,22 @@ mod consensus;
 #[cfg(feature = "signing-consensus")]
 pub use consensus::{verify_sequential, Ed25519ConsensusVerifier};
 
+pub(crate) fn require_stable_room_version(room_version: &str) -> Result<(), String> {
+    if crate::basespec::rezzy_types::StateResVersion::from_room_version(room_version).is_some() {
+        return Ok(());
+    }
+    if crate::unstable::room_versions::lookup_any(room_version).is_some() {
+        return Err(alloc::format!(
+            "recognized experimental room version {room_version} is unsupported by stable signature verification"
+        ));
+    }
+    Err(alloc::format!("undefined room version {room_version}"))
+}
+
 /// Re-export of the [`ed25519_zebra`] backend.
 ///
 /// Provisioning a signing key needs the concrete backend type, which
-/// [`attest::sign_attestation`] already exposes in its public signature.
+/// [`crate::unstable::msc4511::sign_attest::sign_attestation`] already exposes in its public signature.
 /// Re-exporting it here lets dependents sign and build verification keys
 /// through `rezzy` alone, so their `ed25519-zebra` version can never drift
 /// from the one [`Ed25519ConsensusVerifier`] verifies with.
@@ -117,16 +129,14 @@ pub(crate) fn expected_event_signer<'a>(value: &'a Value, room_version: &str) ->
 /// Returns `Err` when the event carries no `signatures` object, when a
 /// signature present for a known key fails to verify, or when its base64
 /// encoding is malformed.
+///
+/// Native signature verification supports stable room versions only.
 pub fn verify_event_signatures(
     value: &Value,
     room_version: &str,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(), String> {
-    if crate::basespec::rezzy_types::StateResVersion::from_room_version(room_version).is_none() {
-        return Err(alloc::format!(
-            "unsupported room version {room_version}: cannot verify signatures over an undefined format"
-        ));
-    }
+    require_stable_room_version(room_version)?;
 
     let Some(origin) = expected_event_signer(value, room_version) else {
         return Err(alloc::string::String::from(
@@ -142,6 +152,8 @@ pub fn verify_event_signatures(
 /// the homeserver of `join_authorised_via_users_server`, not merely the
 /// joining event's origin server.
 ///
+/// Native signature verification supports stable room versions only.
+///
 /// # Errors
 /// Returns `Err` if the expected server has no supported valid signature.
 pub fn verify_event_signatures_from_server(
@@ -150,6 +162,7 @@ pub fn verify_event_signatures_from_server(
     expected_server: &str,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(), String> {
+    require_stable_room_version(room_version)?;
     let message = try_canonical_redacted_json(value, room_version)
         .map_err(|e| alloc::format!("failed to compute canonical redacted JSON: {e}"))?
         .into_bytes();
@@ -177,7 +190,7 @@ pub fn verify_event_signatures_from_server(
                 ));
             };
             let mut sig_bytes = [0_u8; 64];
-            let sig_len = crate::base64_utils::decode_into(
+            let sig_len = crate::event::base64_utils::decode_into(
                 &base64::engine::general_purpose::STANDARD_NO_PAD,
                 sig_str,
                 &mut sig_bytes,
@@ -299,7 +312,7 @@ mod consensus_tests {
     ) -> Value {
         let canonical = canonical_redacted_json(&value, room_version);
         let sig = sk.sign(canonical.as_bytes());
-        let sig_b64 = crate::base64_utils::encode(
+        let sig_b64 = crate::event::base64_utils::encode(
             &base64::engine::general_purpose::STANDARD_NO_PAD,
             &sig.to_bytes(),
         );
@@ -525,7 +538,7 @@ mod consensus_tests {
         );
 
         // Add a second known key on example.com with a corrupted signature
-        let corrupt_sig = crate::base64_utils::encode(
+        let corrupt_sig = crate::event::base64_utils::encode(
             &base64::engine::general_purpose::STANDARD_NO_PAD,
             &[99_u8; 64],
         );

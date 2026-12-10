@@ -48,13 +48,16 @@
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{
-    EventContent, EventId, EventProvider, LeanEvent, StateKey, StateResVersion,
+    DagNode, EventContent, EventId, EventProvider, LeanEvent, StateKey, StateResVersion,
 };
 use crate::resolve::reachability::RangePrefilterReachability;
 use crate::state::at::SharedState;
 use crate::state::diff::{StateDiff, StateDiffEntry};
 use crate::{FastMap, FastSet, HashMap};
 use alloc::vec::Vec;
+
+/// Borrowed state maps being resolved.
+type StateMaps<'a, Id, K> = &'a [SharedState<Id, K>];
 
 /// Partitions N state maps into unconflicted state (agreed by all) and a set
 /// of conflicted event IDs (present in some forks with different values).
@@ -173,7 +176,8 @@ struct Occurrence<'a, Id> {
 
 /// Shared body of the public `resolve_state_maps*` entry points: resolves with
 /// an optional shared reachability index and optional reusable caches.
-fn resolve_with<Id, C, S>(
+pub(crate) fn resolve_with<R: crate::basespec::rules::Rules, Id, C, S>(
+    rules: R,
     state_maps: &[SharedState<Id>],
     event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
     version: StateResVersion,
@@ -187,13 +191,21 @@ where
     S: core::hash::BuildHasher,
 {
     let (auth_cache, mainline_cache) = match caches {
-        Some(caches) => (
-            Some(&mut caches.auth_cache),
-            Some(&mut caches.mainline_cache),
-        ),
+        Some(caches) => {
+            let rules_type = Some(core::any::TypeId::of::<R>());
+            if caches.mainline_rules != rules_type {
+                caches.mainline_cache.clear();
+                caches.mainline_rules = rules_type;
+            }
+            (
+                Some(&mut caches.auth_cache),
+                Some(&mut caches.mainline_cache),
+            )
+        }
         None => (None, None),
     };
     resolve_state_maps_generic(
+        rules,
         state_maps,
         event_context,
         version,
@@ -227,6 +239,7 @@ where
 /// `event_auth(id, with_auth)` returns the event's depth and, only when
 /// `with_auth` is set, its auth events; depth-only calls (most of them, for the
 /// unconflicted seeds) can then skip copying the auth list.
+#[allow(clippy::let_and_return)]
 pub(crate) fn auth_difference<Id, K>(
     unconflicted_state: &SharedState<Id, K>,
     state_maps: &[SharedState<Id, K>],
@@ -404,6 +417,23 @@ fn enqueue_conflicted_auth_events<Id>(
 /// auth-chain event needed for the auth difference is missing.
 ///
 /// [`resolve_iterative_sort`]: crate::resolve::iterative::resolve_iterative_sort
+/// [`resolve_state_maps`] under explicit version rules.
+#[must_use]
+pub fn resolve_state_maps_with<R, Id, C, S>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
+    version: StateResVersion,
+) -> SharedState<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    resolve_with(rules, state_maps, event_context, version, None, None, None)
+}
+
 #[must_use]
 pub fn resolve_state_maps<Id, C, S>(
     state_maps: &[SharedState<Id>],
@@ -415,7 +445,15 @@ where
     C: EventContent + Clone,
     S: core::hash::BuildHasher,
 {
-    resolve_with(state_maps, event_context, version, None, None, None)
+    resolve_with(
+        crate::basespec::rules::Stable,
+        state_maps,
+        event_context,
+        version,
+        None,
+        None,
+        None,
+    )
 }
 
 /// Like [`resolve_state_maps`], but reuses a caller-supplied MSC4297
@@ -439,6 +477,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -457,6 +496,7 @@ where
 pub struct ForkResolveCaches<Id, C, K = alloc::string::String> {
     auth_cache: crate::state::at::LocalAuthCache<Id, C, K>,
     mainline_cache: crate::FastMap<Id, Option<Id>>,
+    mainline_rules: Option<core::any::TypeId>,
 }
 
 impl<Id, C, K> ForkResolveCaches<Id, C, K> {
@@ -466,6 +506,7 @@ impl<Id, C, K> ForkResolveCaches<Id, C, K> {
         Self {
             auth_cache: crate::state::at::LocalAuthCache::new(version),
             mainline_cache: crate::FastMap::default(),
+            mainline_rules: None,
         }
     }
 }
@@ -474,6 +515,33 @@ impl<Id, C, K> ForkResolveCaches<Id, C, K> {
 /// Like [`resolve_state_maps_with_reachability`], but also threads reusable
 /// [`ForkResolveCaches`] across calls so repeated auth/mainline work is
 /// amortized. Results are identical to the uncached path.
+/// [`resolve_state_maps_cached`] under explicit version rules.
+#[must_use]
+pub fn resolve_state_maps_cached_with<R, Id, C, S>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    event_context: &HashMap<Id, LeanEvent<Id, C>, S>,
+    version: StateResVersion,
+    reachability: &RangePrefilterReachability<Id>,
+    caches: &mut ForkResolveCaches<Id, C>,
+) -> SharedState<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+{
+    resolve_with(
+        rules,
+        state_maps,
+        event_context,
+        version,
+        Some(reachability),
+        Some(caches),
+        None,
+    )
+}
+
 #[must_use]
 pub fn resolve_state_maps_cached<Id, C, S>(
     state_maps: &[SharedState<Id>],
@@ -488,6 +556,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -519,6 +588,7 @@ where
     S: core::hash::BuildHasher,
 {
     resolve_with(
+        crate::basespec::rules::Stable,
         state_maps,
         event_context,
         version,
@@ -529,16 +599,6 @@ where
 }
 // jscpd:ignore-end
 
-/// Resolves parent state maps and returns the result with the candidate keys
-/// for diffing: the genuinely conflicted slots plus any auth-difference and
-/// V2.1+ subgraph supplemental events. Versions after V1 also resolve
-/// auth-difference events; unconflicted values take precedence in the final
-/// result.
-///
-/// # Panics
-/// Panics for empty input, a missing conflicted event, a missing unconflicted
-/// state or auth-chain event needed for the auth difference, or an unsupported
-/// V3 resolution request that reaches the iterative resolver.
 struct ResolveOptions<'a, Id, C, K> {
     reachability: Option<&'a crate::resolve::reachability::RangePrefilterReachability<Id>>,
     auth_cache: Option<&'a mut crate::state::at::LocalAuthCache<Id, C, K>>,
@@ -546,7 +606,20 @@ struct ResolveOptions<'a, Id, C, K> {
     precomputed_auth_diff: Option<&'a [Id]>,
 }
 
-fn resolve_state_maps_generic<Id, C, S, K>(
+/// Resolves parent state maps and returns the result with the candidate keys
+/// for diffing: the genuinely conflicted slots plus any auth-difference and
+/// V2.1+ subgraph supplemental events. Versions after V1 also resolve
+/// auth-difference events; unconflicted values take precedence in the final
+/// result.
+///
+/// # Panics
+/// Panics for empty input, a version not admitted by the selected rules (even
+/// when the input maps are identical), a missing conflicted event, or a
+/// missing unconflicted state or auth-chain event needed for the auth
+/// difference. Versions with a dedicated resolver cannot use this entry point.
+#[allow(clippy::too_many_lines)]
+fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
+    rules: R,
     state_maps: &[SharedState<Id, K>],
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
     version: StateResVersion,
@@ -569,6 +642,14 @@ where
     assert!(
         !state_maps.is_empty(),
         "resolve_state_maps requires at least one state map"
+    );
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
+    );
+    assert!(
+        !R::has_dedicated_resolver(),
+        "{version:?} requires its dedicated resolver"
     );
 
     // Fast path: all maps identical. Check pointer identity first (O(1) per
@@ -614,7 +695,7 @@ where
         crate::resolve::iterative::derive_all_conflicted_keys(&conflicted_events, empty_key);
 
     // For V2.1+ rooms, compute the conflicted subgraph (MSC4297).
-    if matches!(version, StateResVersion::V2_1 | StateResVersion::V2_1_1) {
+    if R::includes_msc4297_conflicted_subgraph(version) {
         let subgraph_ids: Vec<Id> = if let Some(reachability) = reachability {
             crate::resolve::subgraph::conflicted_subgraph_ids_with_index(
                 event_context,
@@ -650,7 +731,7 @@ where
                 |id, with_auth| {
                     event_context.get(id).map(|ev| {
                         let auth = if with_auth {
-                            ev.auth_events.clone()
+                            ev.auth_chain_events_with_rules::<R>().to_vec()
                         } else {
                             Vec::new()
                         };
@@ -684,6 +765,7 @@ where
         None => &mut fallback_mainline,
     };
     let resolved = crate::resolve::iterative::resolve_iterative_sort_with_all_caches(
+        rules,
         crate::resolve::iterative::IterativeInputs::new(
             &unconflicted_state,
             &conflicted_events,
@@ -726,13 +808,14 @@ where
 /// # Panics
 ///
 /// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
-/// is missing from `event_context`, or if an unconflicted state or auth-chain
+/// is missing from `event_context`, if `version` is not admitted by `rules` or
+/// requires a dedicated resolver, or if an unconflicted state or auth-chain
 /// event needed for the auth difference is missing.
-///
 #[must_use]
-pub fn resolve_state_maps_diff<Id, C, S, K>(
+pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
+    rules: R,
     base_state_index: usize,
-    state_maps: &[SharedState<Id, K>],
+    state_maps: StateMaps<'_, Id, K>,
     event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
     version: StateResVersion,
     empty_key: &K,
@@ -748,6 +831,7 @@ where
         .get(base_state_index)
         .unwrap_or_else(|| panic!("base_state_index out of range: {base_state_index}"));
     let (resolved, conflicted_keys) = resolve_state_maps_generic(
+        rules,
         state_maps,
         event_context,
         version,
@@ -845,7 +929,7 @@ where
 /// `fetched_events` and caching each event found through the provider.
 /// Returns the first unconflicted state or auth-chain event the provider
 /// cannot supply.
-fn lazy_auth_difference<Id, C>(
+fn lazy_auth_difference<R, Id, C>(
     unconflicted_state: &SharedState<Id>,
     state_maps: &[SharedState<Id>],
     conflicted_ids: &[Id],
@@ -853,6 +937,7 @@ fn lazy_auth_difference<Id, C>(
     fetched_events: &mut HashMap<Id, LeanEvent<Id, C>>,
 ) -> Result<Vec<Id>, Id>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     C: EventContent + Clone,
 {
@@ -863,15 +948,16 @@ where
         state_maps,
         conflicted_ids,
         |id, with_auth| {
-            let pick = |depth: u64, auth: &Vec<Id>| {
-                (depth, if with_auth { auth.clone() } else { Vec::new() })
+            let pick = |depth: u64, auth: &[Id]| {
+                (depth, if with_auth { auth.to_vec() } else { Vec::new() })
             };
             if let Some(ev) = fetched_events.get(id) {
-                return Some(pick(ev.depth, &ev.auth_events));
+                return Some(pick(ev.depth, ev.auth_chain_events_with_rules::<R>()));
             }
             let ev = provider.get_event(id)?;
+            let out = pick(ev.depth, ev.auth_chain_events_with_rules::<R>());
             fetched_events.insert(id.clone(), ev.clone());
-            Some(pick(ev.depth, &ev.auth_events))
+            Some(out)
         },
     )
 }
@@ -916,7 +1002,7 @@ fn insert_subgraph_events<Id: EventId, C: Clone>(
 /// 2. Fetches conflicted state events and, for versions after V1, adds the
 ///    supplied or computed auth-difference events as resolution candidates.
 /// 3. Walks candidate auth chains to obtain their authorization context.
-/// 4. For V2.1 and V2.1.1, computes the conflicted subgraph from that context.
+/// 4. For V2.1, computes the conflicted subgraph from that context.
 /// 5. Delegates to [`resolve_iterative_sort`](crate::resolve::iterative::resolve_iterative_sort).
 ///
 /// `precomputed_auth_diff` supplies candidate IDs as-is, including when it is
@@ -940,7 +1026,8 @@ fn insert_subgraph_events<Id: EventId, C: Clone>(
 /// Panics if `state_maps` is empty, if a conflicted event ID from the state
 /// maps is not found via the provider, or if an unconflicted state or
 /// auth-chain event needed to compute the auth difference is missing. Also
-/// panics for V3 when distinct input maps require iterative resolution.
+/// panics if `version` is not admitted by the selected rules or requires a
+/// dedicated resolver, even when the input maps are identical.
 ///
 /// [`EventProvider`]: crate::basespec::rezzy_types::EventProvider
 #[must_use]
@@ -954,9 +1041,50 @@ where
     Id: EventId,
     C: EventContent + Clone,
 {
+    resolve_state_maps_lazy_with_diff_with(
+        crate::basespec::rules::Stable,
+        state_maps,
+        provider,
+        precomputed_auth_diff,
+        version,
+    )
+}
+
+/// Rules-generic form of [`resolve_state_maps_lazy_with_diff`].
+///
+/// # Panics
+///
+/// Panics if `state_maps` is empty, if a conflicted event ID from the state
+/// maps is not found via the provider, or if an unconflicted state or
+/// auth-chain event needed to compute the auth difference is missing. Also
+/// panics if `version` is not admitted by the selected rules or the rules
+/// require a dedicated resolver, even when the input maps are identical.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn resolve_state_maps_lazy_with_diff_with<R, Id, C, P>(
+    rules: R,
+    state_maps: &[SharedState<Id>],
+    provider: &P,
+    precomputed_auth_diff: Option<impl IntoIterator<Item = Id>>,
+    version: StateResVersion,
+) -> SharedState<Id>
+where
+    R: crate::basespec::rules::Rules,
+    Id: EventId,
+    C: EventContent + Clone,
+    P: crate::basespec::rezzy_types::EventProvider<Id, C>,
+{
     assert!(
         !state_maps.is_empty(),
         "resolve_state_maps_lazy requires at least one state map"
+    );
+    assert!(
+        R::admits(version),
+        "{version:?} does not run under these rules"
+    );
+    assert!(
+        !R::has_dedicated_resolver(),
+        "{version:?} requires its dedicated resolver"
     );
 
     // Fast path: all maps identical
@@ -997,7 +1125,7 @@ where
     } else {
         match precomputed_auth_diff {
             Some(auth_diff) => auth_diff.into_iter().collect(),
-            None => lazy_auth_difference(
+            None => lazy_auth_difference::<R, _, _>(
                 &unconflicted_state,
                 state_maps,
                 &conflicted_ids,
@@ -1023,7 +1151,7 @@ where
     // candidate auth chains in either mode, reusing events fetched above.
     let mut auth_queue: alloc::collections::VecDeque<Id> = alloc::collections::VecDeque::new();
     for ev in conflicted_events.values() {
-        for aid in &ev.auth_events {
+        for aid in ev.auth_chain_events_with_rules::<R>() {
             if !conflicted_events.contains_key(aid) {
                 auth_queue.push_back(aid.clone());
             }
@@ -1040,7 +1168,7 @@ where
         {
             fetched_events.insert(aid.clone(), ev.clone());
             auth_context.insert(aid, ev.clone());
-            for parent_id in &ev.auth_events {
+            for parent_id in ev.auth_chain_events_with_rules::<R>() {
                 if !auth_context.contains_key(parent_id)
                     && !conflicted_events.contains_key(parent_id)
                 {
@@ -1051,7 +1179,7 @@ where
     }
 
     // V2.1+ subgraph computation from the lazily-built context
-    if matches!(version, StateResVersion::V2_1 | StateResVersion::V2_1_1) {
+    if R::includes_msc4297_conflicted_subgraph(version) {
         let subgraph = compute_v2_1_subgraph(
             auth_context.iter().chain(conflicted_events.iter()),
             &conflicted_ids,
@@ -1068,6 +1196,7 @@ where
     }
 
     crate::resolve::iterative::resolve_iterative_sort_with_fresh_cache(
+        rules,
         &unconflicted_state,
         &conflicted_events,
         &auth_context,
@@ -1361,7 +1490,8 @@ mod tests {
     fn test_resolve_state_maps_diff_supports_interned_state_keys() {
         let base: SharedState<alloc::string::String, crate::InternedKey> = SharedState::new();
         let states = [base.clone()];
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &states,
             &HashMap::<
@@ -1381,7 +1511,8 @@ mod tests {
         let states: [StateMap; 1] = [StateMap::new()];
         let events: HashMap<alloc::string::String, LeanEvent> = HashMap::new();
 
-        let _ = resolve_state_maps_diff(
+        let _ = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             1,
             &states,
             &events,
@@ -1417,7 +1548,8 @@ mod tests {
         fork_b: StateMap,
         events: &HashMap<alloc::string::String, LeanEvent>,
     ) {
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &[fork_a, fork_b],
             events,
@@ -1474,7 +1606,8 @@ mod tests {
         let fork_a = topic_fork("$topic_a");
         let fork_b = topic_fork("$topic_b");
 
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &[fork_a, fork_b],
             &events,
@@ -1503,7 +1636,8 @@ mod tests {
             StateResVersion::V2,
         );
 
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             1,
             &[fork_a.clone(), fork_b.clone()],
             &events,

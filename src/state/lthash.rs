@@ -499,7 +499,7 @@ mod tests {
         });
         // Pinned identically in gomatrixcrypto/lthash.
         assert_eq!(
-            crate::base64_utils::encode(&URL_SAFE_NO_PAD, &x.digest()),
+            crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &x.digest()),
             "zDnrgYKfPuS6ztctVfakvKVx6rM7l8QVDUuGXcibrnE"
         );
     }
@@ -524,7 +524,7 @@ mod tests {
         let mut x = ResolutionInputs::ZERO;
         x.insert(&r);
         assert_eq!(
-            crate::base64_utils::encode(&URL_SAFE_NO_PAD, &x.digest()),
+            crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &x.digest()),
             "IGytaez3uh-Y5gPuZ7o2bZxlaufNhkXH558n-Unor_Y"
         );
     }
@@ -715,7 +715,7 @@ mod tests {
         }
         fn b64u(bytes: &[u8]) -> String {
             use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-            crate::base64_utils::encode(&URL_SAFE_NO_PAD, bytes)
+            crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, bytes)
         }
         fn lanes_hex(hash: &LtHash) -> String {
             hex(&hash.to_bytes()[..16])

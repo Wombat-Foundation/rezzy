@@ -13,6 +13,11 @@
 // limitations under the License.
 
 //! Cuckoo Cycle proof-of-work verification and key minting primitives.
+//!
+//! Experimental MSC00E4 (`tk.nutra.msc45xx.pow...`) code. It is not part of
+//! stable Matrix state handling and is reached only as
+//! `rezzy::unstable::cuckoo_verify::…`; do not depend on these names,
+//! signatures or constants.
 
 extern crate alloc;
 

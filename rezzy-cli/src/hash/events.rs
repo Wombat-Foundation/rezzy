@@ -42,11 +42,13 @@ pub(super) fn run(m: &ArgMatches) -> Result<JsonValue, AppError> {
     let path = m.get_one::<PathBuf>("input").expect("required");
     let room_version = m.get_one::<String>("room-version").expect("required");
     // A typo'd version should fail the run, not turn every event into an error record.
-    crate::utils::parse_room_version(room_version)?;
+    let selection = crate::utils::parse_room_version(room_version)?;
     let text = super::read_input(path)?;
-    let records = rezzy::event_report::describe_jsonl(&text, room_version);
+    let records = crate::utils::with_selected_rules!(selection.rules, rules =>
+        rezzy::format::event_report::describe_jsonl_under_rules(rules, &text, room_version)
+    );
     if records.is_empty() {
         return Err(AppError::new(ErrorCode::EmptyInput, "no events in input"));
     }
-    Ok(rezzy::event_report::report(records, room_version))
+    Ok(rezzy::format::event_report::report(records, room_version))
 }

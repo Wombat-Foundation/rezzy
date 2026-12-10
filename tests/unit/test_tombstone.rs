@@ -67,10 +67,4 @@ fn test_tombstone_auth() {
         r2.is_ok(),
         "PL-100 sender must be authorized to send a tombstone under V2.1, got: {r2:?}"
     );
-
-    let r3 = check_auth(&tombstone, &state, StateResVersion::V2_1_1, None);
-    assert!(
-        r3.is_ok(),
-        "PL-100 sender must be authorized to send a tombstone under V2.1.1, got: {r3:?}"
-    );
 }

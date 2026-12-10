@@ -35,9 +35,6 @@
 //! Panics if the resolved mainline does not begin with the resolved
 //! `m.room.power_levels` event.
 //!
-//! Also contains [`route_power_events`], which classifies events into
-//! power vs. non-power buckets.
-//!
 //! ### Internal Pipeline
 //!
 //! The non-power phase is implemented by three internal functions:
@@ -52,8 +49,9 @@
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateResVersion};
+use crate::basespec::rules::Stable;
 use crate::{
-    resolve::sorting::{build_mainline, compute_closest_mainline_positions},
+    resolve::sorting::{build_mainline_with_rules, compute_closest_mainline_positions},
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
     HashMap,
 };
@@ -161,13 +159,8 @@ fn process_lattice_event<'a, Id, C, K, S2: BuildHasher, S3: BuildHasher>(
     K: crate::basespec::rezzy_types::StateKey + Send + Sync + 'static,
 {
     // VALIDATE FIRST (filters out Byzantine garbage/supremum deletion attacks)
-    let local_auth = compute_local_auth(
-        ev,
-        ctx.auth_context,
-        ctx.sort_set,
-        local_auth_cache,
-        ctx.version,
-    );
+    let local_auth =
+        compute_local_auth(ev, ctx.auth_context, ctx.sort_set, local_auth_cache, Stable);
 
     if !iterative_auth_ok(
         ev,
@@ -177,6 +170,7 @@ fn process_lattice_event<'a, Id, C, K, S2: BuildHasher, S3: BuildHasher>(
         local_auth,
         ctx.create_ev,
         ctx.version,
+        Stable,
         false,
     ) {
         return; // Drop unauthorized events before they can compete for the LUB!
@@ -285,38 +279,6 @@ fn compute_lattice_coordinatized_winners<
     }
 }
 
-/// Classifies conflicted events into power events and non-power events.
-///
-/// Power events are those that affect the room's administrative state:
-/// - `m.room.create`
-/// - `m.room.power_levels`
-/// - `m.room.join_rules`
-/// - V1: all `m.room.member` events (its separate membership-conflict pass)
-/// - V2 and later: member events that are bans or kicks
-///
-/// Non-power events are everything else (messages, topics, `m.room.third_party_invite`, etc.).
-pub fn route_power_events<
-    Id: EventId,
-    C: Clone + EventContent,
-    S1: BuildHasher,
-    S2: BuildHasher,
-    S3: BuildHasher,
-    K: Clone + AsRef<str>,
->(
-    sort_set: &HashMap<Id, LeanEvent<Id, C, K>, S1>,
-    power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S2>,
-    non_power_events: &mut HashMap<Id, LeanEvent<Id, C, K>, S3>,
-    version: crate::StateResVersion,
-) {
-    for (id, ev) in sort_set {
-        if ev.is_power_event(version) {
-            power_events.insert(id.clone(), ev.clone());
-        } else {
-            non_power_events.insert(id.clone(), ev.clone());
-        }
-    }
-}
-
 /// Resolves conflicted state using causal coordinatization projection
 /// and commutative join-semilattice folding.
 ///
@@ -338,7 +300,7 @@ pub fn route_power_events<
 /// # Panics
 ///
 /// Panics if the resolved mainline does not begin with the resolved
-/// `m.room.power_levels` event.
+/// `m.room.power_levels` event, or if no rules type implements `version`.
 #[must_use]
 pub fn resolve_semilattice_fold<
     Id,
@@ -382,7 +344,7 @@ where
 /// internally.
 ///
 /// # Panics
-/// Panics if `inputs.version` is [`StateResVersion::V3`].
+/// Panics if no rules type implements `inputs.version`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_semilattice_fold_with_conflicted_keys<Id, C, S1, S2>(
@@ -402,7 +364,12 @@ where
     let empty_key = alloc::string::String::new();
 
     if inputs.version.is_v2_1_plus() {
-        return crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys(inputs);
+        return crate::with_rules!(
+            inputs.version,
+            r => crate::resolve::iterative::resolve_iterative_sort_with_conflicted_keys_rules(
+                r, inputs
+            )
+        );
     }
 
     let original_conflicted_keys = crate::resolve::iterative::prepare_conflicted_and_keys(
@@ -437,6 +404,7 @@ where
         inputs.conflicted_events,
         inputs.version,
         &mut local_auth_cache,
+        Stable,
         create_ev,
         &mut pl_cache,
         inputs.conflicted_keys,
@@ -445,7 +413,12 @@ where
     let sort_set = inputs.conflicted_events;
 
     // Coordinate Projection Phase (Mainline distance mapping)
-    let mainline = build_mainline(&resolved, &sort_context, &empty_key, inputs.version);
+    let mainline = build_mainline_with_rules::<Stable, _, _, _, _>(
+        &resolved,
+        &sort_context,
+        &empty_key,
+        inputs.version,
+    );
     let mut target_events: alloc::vec::Vec<&LeanEvent<Id, C>> = non_power_events.values().collect();
     let mainline_distances = compute_closest_mainline_positions(
         &mut target_events,

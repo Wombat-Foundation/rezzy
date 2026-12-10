@@ -23,7 +23,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_zebra::{Signature, SigningKey, VerificationKey};
 
 use crate::json::json;
-use crate::merkle::UnsignedRoot;
+use crate::unstable::msc4511::merkle::UnsignedRoot;
 
 /// A [`UnsignedRoot`] signed by a single responder, plus enough context to
 /// verify it: which root, over what kind of structure, how many entries it
@@ -53,11 +53,11 @@ fn envelope_bytes(
     algorithm: &str,
     count: u64,
     signer: &str,
-) -> Result<Vec<u8>, crate::merkle::MerkleError> {
+) -> Result<Vec<u8>, crate::unstable::msc4511::merkle::MerkleError> {
     let value = json!({
         "algorithm": algorithm,
         "count": count,
-        "root": crate::base64_utils::encode(&URL_SAFE_NO_PAD, &root.into_inner()),
+        "root": crate::event::base64_utils::encode(&URL_SAFE_NO_PAD, &root.into_inner()),
         "signer": signer,
     });
     // `algorithm`/`root`/`signer` are always strings, and `count` fits
@@ -69,7 +69,7 @@ fn envelope_bytes(
     // panicking, and callers that know their `count` is locally trusted
     // (`sign_attestation`) are the ones that turn it into a fail-loud
     // `expect`.
-    crate::merkle::canonical_json(&value)
+    crate::unstable::msc4511::merkle::canonical_json(&value)
 }
 
 /// Signs `root` with `key`, producing a [`SignedAttestation`] a holder of

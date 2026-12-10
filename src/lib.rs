@@ -3,7 +3,11 @@
 //! # Rezzy — Matrix State Resolution Engine
 //!
 //! Spec-compliant implementation of Matrix state resolution versions
-//! **V1**, **V2**, **V2.1** ([MSC4297]), **V2.1.1**, and **V2.2** ([MSC4242]).
+//! **V1**, **V2**, and **V2.1** ([MSC4297]). The **V2.1.1**, **V2.2**
+//! ([MSC4242]), and **V3** (`tk.nutra.cdo.12`) paths are experimental and
+//! unstable. Non-spec code that can live in its own module is under
+//! [`unstable`] (see `docs/unstable_room_versions.md`); its presence there is
+//! the stability contract, not a feature gate.
 //! Runs in `#![no_std]` environments with `alloc`.
 //!
 //! ## Feature Flags
@@ -68,34 +72,34 @@ pub use rezzy_log::{debug, error, info, trace, warn};
 pub use rezzy_json as json;
 pub use rezzy_json::json;
 
-mod base64_utils;
-
 use alloc::string::String;
 use alloc::vec::Vec;
 
 pub mod auth;
 pub mod basespec;
 pub mod bitmap;
-pub mod cuckoo_verify;
-pub mod dense_index;
-#[cfg(feature = "std")]
-pub mod event_report;
+pub mod event;
+pub mod format;
 pub mod hamt;
 pub use rezzy_recon::incremental;
-pub mod merkle;
-pub mod raw_event;
 pub mod resolve;
 #[cfg(feature = "signing-core")]
 pub mod signing;
 pub mod state;
-#[cfg(feature = "unstable")]
 pub mod unstable;
-pub mod warnings;
+
+// Keep the original root module paths while grouping implementation files.
+pub use basespec::warnings;
+pub use bitmap::dense_index;
+pub use event::raw_event;
+#[cfg(feature = "std")]
+pub use format::event_report;
 
 pub use basespec::event_types::EventType;
 pub use basespec::rezzy_types::*;
-pub use dense_index::{DenseIndex, IndexTooLarge};
-pub use raw_event::*;
+pub use basespec::warnings::{Outcome, Warning};
+pub use bitmap::dense_index::{DenseIndex, IndexTooLarge};
+pub use event::raw_event::*;
 pub use resolve::*;
 pub use rezzy_json::{
     to_canonical_bytes, to_canonical_string, to_canonical_string_filtered,
@@ -104,7 +108,6 @@ pub use rezzy_json::{
     TokenizerError, Value as JsonValue, ValueRef, ValueType as JsonValueType,
 };
 pub use state::*;
-pub use warnings::{Outcome, Warning};
 
 /// Selects the presentation shape for resolved room data.
 ///

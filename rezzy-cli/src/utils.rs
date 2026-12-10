@@ -35,13 +35,69 @@ pub use rezzy::{
 /// A resolved state shared between events without copying.
 pub type SharedStateMap = std::sync::Arc<ResolvedState>;
 
+/// The rules implementation selected for a room version.
+///
+/// Most versions run under the stock [`rezzy::basespec::rules::Stable`] rules.
+/// The one retained experimental format has its own rules type; using the
+/// stock rules for it would reject every event as an unknown room version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RulesSelection {
+    /// Stock V1/V2/V2.1 rules.
+    Stable,
+    /// MSC3389 relation-preserving redaction rules.
+    Msc3389,
+}
+
+impl RulesSelection {
+    /// Selects the rules type that owns `room_version`'s wire format.
+    #[must_use]
+    pub fn for_room_version(room_version: &str) -> Self {
+        if room_version == rezzy::unstable::msc3389::VERSION {
+            Self::Msc3389
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+/// The resolver version and rules type chosen for one CLI run.
+#[derive(Clone, Copy, Debug)]
+pub struct RoomVersionSelection {
+    /// State-resolution algorithm.
+    pub version: StateResVersion,
+    /// Compile-time rules type that owns the wire format.
+    pub rules: RulesSelection,
+}
+
+/// Binds `$r` to the rules type named by a [`RulesSelection`].
+macro_rules! with_selected_rules {
+    ($selection:expr, $r:ident => $body:expr) => {{
+        match $selection {
+            $crate::utils::RulesSelection::Stable => {
+                let $r = rezzy::basespec::rules::Stable;
+                $body
+            }
+            $crate::utils::RulesSelection::Msc3389 => {
+                let $r = rezzy::unstable::msc3389::Msc3389;
+                $body
+            }
+        }
+    }};
+}
+pub(crate) use with_selected_rules;
+
 /// Parse a room version string.
 ///
 /// # Errors
 ///
 /// Returns an error when the room version is unsupported.
-pub fn parse_room_version(ver: &str) -> Result<StateResVersion, AppError> {
-    StateResVersion::from_room_version(ver).ok_or_else(|| {
+pub fn parse_room_version(ver: &str) -> Result<RoomVersionSelection, AppError> {
+    let spec = rezzy::unstable::room_versions::lookup_any(ver);
+    spec.map(|spec| RoomVersionSelection {
+        version: spec.resolver,
+        rules: RulesSelection::for_room_version(ver),
+    })
+    .ok_or_else(|| {
         err!(
             ErrorCode::UnsupportedVersion,
             "Unsupported room version: {ver}"
@@ -49,16 +105,34 @@ pub fn parse_room_version(ver: &str) -> Result<StateResVersion, AppError> {
     })
 }
 
+/// Result of syntactic validation for one parsed event.
+pub type SyntacticCheck = Result<rezzy::Outcome<(), String>, &'static str>;
+
+/// Parses one event under `R`'s room-version rules, then validates it.
+///
+/// # Errors
+///
+/// Returns the parse error, or the syntactic-validation reason with its outcome.
+pub fn parse_and_validate_with<R: rezzy::basespec::rules::Rules>(
+    _rules: R,
+    value: &rezzy::JsonValue,
+    room_version: &str,
+) -> Result<(LeanEvent, SyntacticCheck), String> {
+    let ev = LeanEvent::from_value_with_rules::<R>(value, Some(room_version))?;
+    let checked = ev.validate_syntactic_with_rules::<R>(room_version);
+    Ok((ev, checked))
+}
+
 /// Detect the room version from a state map.
 ///
 /// # Errors
 ///
-/// Returns an error when no create event is present or its room version is
-/// unsupported.
+/// Returns an error when a create event's room version is unsupported or
+/// malformed. `Ok(None)` means no create event is present.
 pub fn detect_version(
     events: &[rezzy::JsonValue],
     debug: bool,
-) -> Result<StateResVersion, AppError> {
+) -> Result<Option<RoomVersionSelection>, AppError> {
     let mut saw_create_event = false;
     for ev in events {
         if ev.get(FIELD_TYPE).and_then(|t| t.as_str()) == Some(M_ROOM_CREATE) {
@@ -77,7 +151,12 @@ pub fn detect_version(
                 if debug {
                     eprintln!("[DEBUG] Found m.room.create with version: {ver}");
                 }
-                return parse_room_version(ver);
+                return parse_room_version(ver).map(Some).map_err(|_| {
+                    err!(
+                        ErrorCode::UnsupportedVersion,
+                        "Unsupported m.room.create content.room_version: {ver}"
+                    )
+                });
             }
         }
     }
@@ -87,10 +166,19 @@ pub fn detect_version(
         if debug {
             eprintln!("[DEBUG] m.room.create has no room_version; defaulting to 1");
         }
-        return parse_room_version("1");
+        return parse_room_version("1").map(Some);
     }
 
-    bail_code!(
+    Ok(None)
+}
+
+/// The single message for input with no `m.room.create` event.
+///
+/// Used by the `--state-res` fallback path when the input has no create event,
+/// so its wording matches what detection used to report for the same condition.
+#[must_use]
+pub fn no_create_event_error() -> AppError {
+    err!(
         ErrorCode::NoCreateEvent,
         "No m.room.create event found — cannot detect room version. \
          Use --state-res to specify the algorithm manually."
@@ -99,8 +187,8 @@ pub fn detect_version(
 
 /// Detect the literal `content.room_version` string from `m.room.create`.
 ///
-/// Distinct from [`detect_version`]: that returns the coarser
-/// [`StateResVersion`] (which state-resolution algorithm to run), while
+/// Distinct from [`detect_version`]: that returns a [`RoomVersionSelection`]
+/// containing the state-resolution algorithm and selected rules, while
 /// [`LeanEvent::validate_syntactic`](rezzy::LeanEvent::validate_syntactic)
 /// needs the exact version string for its version-string-sensitive checks
 /// (e.g. the pre-v11 255-byte field limit). Returns `None` if no
@@ -510,9 +598,10 @@ pub fn partition_state_maps_fast<S1: std::hash::BuildHasher>(
     heads: &[String],
     events_map: &HashMap<String, LeanEvent, S1>,
     version: StateResVersion,
+    rules: RulesSelection,
     debug: bool,
 ) -> (ResolvedState, Vec<String>) {
-    partition_state_maps_with(heads, events_map, version, false, true, debug)
+    partition_state_maps_with(heads, events_map, version, rules, false, true, debug)
 }
 
 /// Like [`partition_state_maps_fast`]; `exact` forces the per-head
@@ -526,6 +615,41 @@ pub fn partition_state_maps_fast<S1: std::hash::BuildHasher>(
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_lines)]
 #[must_use]
 pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
+    heads: &[String],
+    events_map: &HashMap<String, LeanEvent, S1>,
+    version: StateResVersion,
+    rules: RulesSelection,
+    exact: bool,
+    exact_conflicts: bool,
+    debug: bool,
+) -> (ResolvedState, Vec<String>) {
+    with_selected_rules!(rules, selected => partition_state_maps_with_rules(
+        selected,
+        heads,
+        events_map,
+        version,
+        exact,
+        exact_conflicts,
+        debug,
+    ))
+}
+
+/// Borrowed event map used by the partitioning helpers.
+type EventsMap<'a, S> = &'a HashMap<String, LeanEvent, S>;
+
+/// Rules-aware state partitioning for wire formats with non-stock auth rules.
+///
+/// # Panics
+///
+/// Panics only if an event index built from `events_map` is missing from that
+/// same map, which cannot happen for a consistent snapshot.
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_lines)]
+#[must_use]
+pub fn partition_state_maps_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S1: std::hash::BuildHasher,
+>(
+    rules: R,
     heads: &[String],
     events_map: &HashMap<String, LeanEvent, S1>,
     version: StateResVersion,
@@ -574,13 +698,22 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
         // merged room).
         let head_refs: Vec<&str> = heads.iter().map(String::as_str).collect();
         let mut states: Vec<SharedState> = Vec::with_capacity(head_refs.len());
-        rezzy::StreamingInputs::compute(
+        // A cyclic graph is detected by the caller's own `order.len() != n`
+        // check, so a cycle error here is warned about but not fatal.
+        let traversal = rezzy::StreamingInputs::with_rules(
+            rules,
             &head_refs,
             events_map,
             version,
-            |_, state| states.push(state),
             &String::new(),
-        );
+        )
+        .try_compute(|_, state| -> Result<(), core::convert::Infallible> {
+            states.push(state);
+            Ok(())
+        });
+        if let Err(err) = traversal {
+            eprintln!("[WARN] state-at-event traversal ended early: {err}");
+        }
         let (unconflicted, conflicted) =
             rezzy::partition_state_maps(states.iter().map(SharedState::iter), states.len());
         if debug {
@@ -731,14 +864,26 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
 pub type ResolvedState = SharedState<String, String>;
 
 /// Resolve parent states for a set of events.
+///
+/// # Panics
+///
+/// Panics if the rules do not admit `version` or require a dedicated resolver.
 #[must_use]
-pub fn resolve_parent_states<S: std::hash::BuildHasher>(
+pub fn resolve_parent_states_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S: std::hash::BuildHasher,
+>(
+    rules: R,
     parent_states: &[SharedStateMap],
     events_map: &HashMap<String, LeanEvent, S>,
     version: StateResVersion,
     reachability: &rezzy::resolve::reachability::RangePrefilterReachability<String>,
     caches: &mut rezzy::ForkResolveCaches<String, rezzy::JsonValue>,
 ) -> SharedStateMap {
+    assert!(
+        R::admits(version) && !R::has_dedicated_resolver(),
+        "{version:?} is not admitted by these rules or requires its dedicated resolver"
+    );
     // Fast path: all parent states are identical (Arc::ptr_eq or value equality).
     // Common in linear DAGs where every parent shares the same resolved state.
     if parent_states.len() > 1 {
@@ -759,8 +904,14 @@ pub fn resolve_parent_states<S: std::hash::BuildHasher>(
         .iter()
         .map(|arc| arc.as_ref().clone())
         .collect();
-    let resolved =
-        rezzy::resolve_state_maps_cached(&bare_maps, events_map, version, reachability, caches);
+    let resolved = rezzy::resolve_state_maps_cached_with(
+        rules,
+        &bare_maps,
+        events_map,
+        version,
+        reachability,
+        caches,
+    );
     std::sync::Arc::new(resolved)
 }
 
@@ -772,13 +923,14 @@ pub fn resolve_parent_states<S: std::hash::BuildHasher>(
 /// # Panics
 ///
 /// Panics if an auth-chain bitmap contains an index absent from its own
-/// graph index, or if `version` is [`StateResVersion::V3`].
+/// graph index.
 #[must_use]
 pub fn partition_and_resolve_state<S1: std::hash::BuildHasher>(
     heads: &[String],
     events_map: &HashMap<String, LeanEvent, S1>,
     state_maps: &[ResolvedState],
     version: StateResVersion,
+    rules: RulesSelection,
     auth_graph: &rezzy::auth::roaring::AuthGraph,
 ) -> (ResolvedState, std::time::Duration) {
     let start = Instant::now();
@@ -789,6 +941,7 @@ pub fn partition_and_resolve_state<S1: std::hash::BuildHasher>(
         heads,
         events_map,
         version,
+        rules,
         auth_graph,
         &unconflicted_state,
         &conflicted_state_set,
@@ -805,9 +958,43 @@ pub fn partition_and_resolve_state<S1: std::hash::BuildHasher>(
 ///
 /// Panics if an auth-chain bitmap references an index absent from its own
 /// graph index.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     heads: &[String],
     events_map: &HashMap<String, LeanEvent, S1>,
+    version: StateResVersion,
+    rules: RulesSelection,
+    auth_graph: &rezzy::auth::roaring::AuthGraph,
+    unconflicted_state: &ResolvedState,
+    conflicted_state_set: &[String],
+    start: Instant,
+) -> (ResolvedState, std::time::Duration) {
+    with_selected_rules!(rules, selected => resolve_partitioned_state_with_rules(
+        selected,
+        heads,
+        events_map,
+        version,
+        auth_graph,
+        unconflicted_state,
+        conflicted_state_set,
+        start,
+    ))
+}
+
+/// Resolves partitioned state under explicitly selected room rules.
+///
+/// # Panics
+///
+/// Panics if an auth-chain bitmap references an index absent from its own
+/// graph index.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_partitioned_state_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S1: std::hash::BuildHasher,
+>(
+    rules: R,
+    heads: &[String],
+    events_map: EventsMap<'_, S1>,
     version: StateResVersion,
     auth_graph: &rezzy::auth::roaring::AuthGraph,
     unconflicted_state: &ResolvedState,
@@ -853,12 +1040,11 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     // (and its auth closure). Start from it so each event is cloned once,
     // instead of cloning the conflicted set and then cloning it again when the
     // subgraph is merged in.
-    let mut conflicted_events =
-        if version == StateResVersion::V2_1 || version == StateResVersion::V2_1_1 {
-            rezzy::compute_v2_1_conflicted_subgraph(events_map, conflicted_state_set)
-        } else {
-            HashMap::new()
-        };
+    let mut conflicted_events = if R::includes_msc4297_conflicted_subgraph(version) {
+        rezzy::compute_v2_1_conflicted_subgraph(events_map, conflicted_state_set)
+    } else {
+        HashMap::new()
+    };
     for id in conflicted_state_set {
         if conflicted_events.contains_key(id) {
             continue;
@@ -875,14 +1061,17 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     }
 
     let mut pl_cache = HashMap::new();
-    let final_state_map = rezzy::resolve_iterative_sort(rezzy::IterativeInputs::new(
-        unconflicted_state,
-        &conflicted_events,
-        events_map,
-        version,
-        &mut pl_cache,
-        &String::new(),
-    ));
+    let final_state_map = rezzy::resolve_iterative_sort_rules(
+        rules,
+        rezzy::IterativeInputs::new(
+            unconflicted_state,
+            &conflicted_events,
+            events_map,
+            version,
+            &mut pl_cache,
+            &String::new(),
+        ),
+    );
 
     let duration = start.elapsed();
     (final_state_map, duration)
@@ -1036,6 +1225,36 @@ mod tests {
         map_from_jsonl(&format!("{CREATE_AND_JOIN}{extra}"))
     }
 
+    #[test]
+    fn msc3389_selection_is_preserved_through_event_parsing() {
+        let selection =
+            parse_room_version(rezzy::unstable::msc3389::VERSION).expect("MSC3389 is registered");
+        assert_eq!(selection.version, StateResVersion::V2);
+        assert_eq!(selection.rules, RulesSelection::Msc3389);
+
+        let value = rezzy::json!({
+            "event_id": "$message",
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {"body": "hello"}
+        });
+        let (parsed_event, checked) = with_selected_rules!(selection.rules, rules =>
+            parse_and_validate_with(rules, &value, rezzy::unstable::msc3389::VERSION)
+        )
+        .expect("MSC3389 event parses");
+        assert!(checked.is_ok(), "MSC3389 syntactic validation succeeds");
+        assert!(
+            parse_and_validate_with(
+                rezzy::basespec::rules::Stable,
+                &value,
+                rezzy::unstable::msc3389::VERSION,
+            )
+            .is_err(),
+            "stable rules reject the MSC3389 room-version id"
+        );
+        let _ = parsed_event;
+    }
+
     /// A gap in `auth_events` must be reported distinctly from a `prev_events`
     /// gap, and both must be absent when no oracle gap exists.
     #[test]
@@ -1108,7 +1327,7 @@ mod tests {
         events: &HashMap<String, LeanEvent>,
     ) -> ResolvedState {
         let bare: Vec<ResolvedState> = parents.iter().map(|s| s.as_ref().clone()).collect();
-        rezzy::resolve_state_maps(&bare, events, StateResVersion::V2_1)
+        rezzy::with_rules!(StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&bare, events, StateResVersion::V2_1))
     }
 
     fn resolve_indexed(
@@ -1119,7 +1338,8 @@ mod tests {
             rezzy::resolve::reachability::RangePrefilterReachability::<String>::build(events);
         let mut caches =
             rezzy::ForkResolveCaches::<String, rezzy::JsonValue>::new(StateResVersion::V2_1);
-        resolve_parent_states(
+        resolve_parent_states_with_rules(
+            rezzy::basespec::rules::Stable,
             parents,
             events,
             StateResVersion::V2_1,
@@ -1291,6 +1511,7 @@ mod tests {
             &events,
             &state_maps,
             StateResVersion::V1,
+            RulesSelection::Stable,
             &auth_graph,
         );
         let name_key = (EventType::from("m.room.name"), String::new());
@@ -1474,6 +1695,7 @@ mod tests {
                     &subset,
                     &events,
                     StateResVersion::V2_1,
+                    RulesSelection::Stable,
                     false,
                     false,
                     false,
@@ -1509,8 +1731,13 @@ mod tests {
     #[test]
     fn partition_state_maps_fast_with_no_heads_is_empty() {
         let events = random_dag(1, 10, 2);
-        let (unconflicted, conflicted) =
-            partition_state_maps_fast(&[], &events, StateResVersion::V2_1, false);
+        let (unconflicted, conflicted) = partition_state_maps_fast(
+            &[],
+            &events,
+            StateResVersion::V2_1,
+            RulesSelection::Stable,
+            false,
+        );
         assert_eq!(unconflicted.iter().count(), 0);
         assert_eq!(conflicted, [] as [std::string::String; 0]);
     }
@@ -1526,8 +1753,13 @@ mod tests {
         );
         let heads = vec![String::from("$merge")];
 
-        let (unconflicted, mut conflicted) =
-            partition_state_maps_fast(&heads, &events, StateResVersion::V2_1, false);
+        let (unconflicted, mut conflicted) = partition_state_maps_fast(
+            &heads,
+            &events,
+            StateResVersion::V2_1,
+            RulesSelection::Stable,
+            false,
+        );
         assert!(unconflicted
             .get(&(
                 EventType::from("m.room.member"),
@@ -1540,8 +1772,15 @@ mod tests {
             vec![String::from("$ban"), String::from("$join")]
         );
 
-        let (approx_unconflicted, approx_conflicted) =
-            partition_state_maps_with(&heads, &events, StateResVersion::V2_1, false, false, false);
+        let (approx_unconflicted, approx_conflicted) = partition_state_maps_with(
+            &heads,
+            &events,
+            StateResVersion::V2_1,
+            RulesSelection::Stable,
+            false,
+            false,
+            false,
+        );
         assert_eq!(
             approx_unconflicted.get(&(
                 EventType::from("m.room.member"),

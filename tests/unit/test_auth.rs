@@ -12,6 +12,26 @@ fn make_create(id: &str, sender: &str, content: rezzy::JsonValue) -> LeanEvent {
     make_event(id, M_ROOM_CREATE, Some(""), sender, content)
 }
 
+/// Tags a fixture with a `room_id`, which v1-v11 PDUs must carry.
+fn with_room(mut event: LeanEvent) -> LeanEvent {
+    event.room_id = Some(rezzy::RoomId::new("!r:example.com"));
+    event
+}
+
+fn make_room_event(
+    id: &str,
+    ty: &str,
+    key: Option<&str>,
+    sender: &str,
+    content: rezzy::JsonValue,
+) -> LeanEvent {
+    with_room(make_event(id, ty, key, sender, content))
+}
+
+fn make_room_create(id: &str, sender: &str, content: rezzy::JsonValue) -> LeanEvent {
+    with_room(make_create(id, sender, content))
+}
+
 fn make_member(id: &str, target: &str, sender: &str, membership: &str) -> LeanEvent {
     make_event(
         id,
@@ -712,26 +732,6 @@ fn test_create_event_no_prev_events() {
 }
 
 #[test]
-fn test_cygnus_create_sender_must_be_principal_identifier() {
-    let state: RoomState = RoomState::new();
-    let version = rezzy::basespec::rezzy_types::StateResVersion::V2_1;
-
-    let mxid_sender = make_create(
-        "$create",
-        "@alice:example.com",
-        json!({"room_version": "tk.nutra.cygnus.12"}),
-    );
-    assert!(check_auth(&mxid_sender, &state, version, None).is_err());
-
-    let principal_sender = make_create(
-        "$create",
-        "@alice",
-        json!({"room_version": "tk.nutra.cygnus.12"}),
-    );
-    assert!(check_auth(&principal_sender, &state, version, None).is_ok());
-}
-
-#[test]
 fn test_create_event_with_prev_events() {
     let mut create = make_create("$create", "@alice:example.com", json!({}));
     create.prev_events = vec!["$other".into()];
@@ -841,7 +841,11 @@ fn test_join_self_only() {
 
 #[test]
 fn test_iterative_auth_chain() {
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
     let mut msg = make_event(
         "$msg",
@@ -925,7 +929,11 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
     // than being rejected earlier by Rule 2 for an unrelated reason.
     let room_a = rezzy::RoomId::new("!create");
 
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     // create.room_id stays None -- caller never populated it for this event.
 
     let join = make_member("$join", "@alice:example.com", "@alice:example.com", "join");
@@ -958,7 +966,11 @@ fn test_iterative_auth_chain_rejects_untagged_auth_event_once_citing_side_popula
 /// requirement on every event that never populates `room_id` at all.
 #[test]
 fn test_iterative_auth_chain_room_id_none_on_citing_side_is_never_checked() {
-    let create = make_create("$create", "@alice:example.com", json!({}));
+    let create = make_create(
+        "$create",
+        "@alice:example.com",
+        json!({"room_version": "12"}),
+    );
     // create.room_id stays None -- caller never populated it for this event.
 
     // Not a create event -- citing *any* m.room.create in auth_events is
@@ -1052,12 +1064,12 @@ fn test_auth_chain_propagates_rejection_via_auth_events() {
     // check_auth_chain) without rerunning full auth checks against it.
     let events = utils::parse_jsonl_events(
         r#"
-{"event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{},"prev_events":[],"auth_events":[]}
-{"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
-{"event_id":"$join_rules","type":"m.room.join_rules","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"join_rule":"public"},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
-{"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:x.com","sender":"@bob:x.com","depth":3,"origin_server_ts":1003,"content":{"membership":"join"},"prev_events":["$join_rules"],"auth_events":["$create","$join_rules"]}
-{"event_id":"$bad_ban","type":"m.room.member","state_key":"@carol:x.com","sender":"@bob:x.com","depth":4,"origin_server_ts":1004,"content":{"membership":"ban"},"prev_events":["$bob_join"],"auth_events":["$create","$bob_join"]}
-{"event_id":"$downstream","type":"m.room.message","sender":"@alice:x.com","depth":5,"origin_server_ts":1005,"content":{"body":"hi"},"prev_events":["$bad_ban"],"auth_events":["$create","$alice_join","$bad_ban"]}
+{"room_id":"!r:x.com","event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:x.com","depth":0,"origin_server_ts":1000,"content":{},"prev_events":[],"auth_events":[]}
+{"room_id":"!r:x.com","event_id":"$alice_join","type":"m.room.member","state_key":"@alice:x.com","sender":"@alice:x.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
+{"room_id":"!r:x.com","event_id":"$join_rules","type":"m.room.join_rules","state_key":"","sender":"@alice:x.com","depth":2,"origin_server_ts":1002,"content":{"join_rule":"public"},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
+{"room_id":"!r:x.com","event_id":"$bob_join","type":"m.room.member","state_key":"@bob:x.com","sender":"@bob:x.com","depth":3,"origin_server_ts":1003,"content":{"membership":"join"},"prev_events":["$join_rules"],"auth_events":["$create","$join_rules"]}
+{"room_id":"!r:x.com","event_id":"$bad_ban","type":"m.room.member","state_key":"@carol:x.com","sender":"@bob:x.com","depth":4,"origin_server_ts":1004,"content":{"membership":"ban"},"prev_events":["$bob_join"],"auth_events":["$create","$bob_join"]}
+{"room_id":"!r:x.com","event_id":"$downstream","type":"m.room.message","sender":"@alice:x.com","depth":5,"origin_server_ts":1005,"content":{"body":"hi"},"prev_events":["$bad_ban"],"auth_events":["$create","$alice_join","$bad_ban"]}
     "#,
     );
 
@@ -1724,15 +1736,23 @@ fn test_msc4289_v2_creator_gets_pl_100_not_max() {
         .is_err(),
         "V2 creator (PL 100) should NOT be able to ban (requires PL 150)"
     );
+    // The creator's implicit infinite power follows the declared room version,
+    // not the resolver the caller picks.
+    insert_create(
+        &mut state,
+        "$create",
+        "@creator:example.com",
+        json!({"room_version": "12"}),
+    );
     assert!(
         check_auth(
             &ban_event,
             &state,
-            rezzy::basespec::rezzy_types::StateResVersion::V2_1,
+            rezzy::basespec::rezzy_types::StateResVersion::V2,
             None
         )
         .is_ok(),
-        "V2.1 creator (MAX_POWER_LEVEL) should be able to ban (requires PL 150)"
+        "a v12 creator (MAX_POWER_LEVEL) should be able to ban (requires PL 150)"
     );
 }
 
@@ -1771,16 +1791,25 @@ fn test_msc4289_v2_additional_creators_ignored() {
         "V2 should ignore additional_creators — user should have PL 0 and fail kick"
     );
 
-    // Same kick should SUCCEED in V2.1
+    // Same kick should SUCCEED once the room declares v12.
+    insert_create(
+        &mut state,
+        "$create",
+        "@creator:example.com",
+        json!({
+            "room_version": "12",
+            "additional_creators": ["@additional:example.com"]
+        }),
+    );
     assert!(
         check_auth(
             &kick_event,
             &state,
-            rezzy::basespec::rezzy_types::StateResVersion::V2_1,
+            rezzy::basespec::rezzy_types::StateResVersion::V2,
             None
         )
         .is_ok(),
-        "V2.1 should honor additional_creators — user should have MAX_POWER_LEVEL"
+        "a v12 room should honor additional_creators — user should have MAX_POWER_LEVEL"
     );
 }
 
@@ -1885,7 +1914,7 @@ fn test_auth_types_for_event() {
         None,
         &json!({}),
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(!types.contains(&("m.room.create".to_string(), String::new())));
 
@@ -1903,7 +1932,7 @@ fn test_auth_types_for_event() {
         Some("@bob:x.com"),
         &content,
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(types.contains(&("m.room.member".to_string(), "@bob:x.com".to_string())));
     assert!(types.contains(&("m.room.join_rules".to_string(), String::new())));
@@ -1929,7 +1958,7 @@ fn test_auth_types_for_event() {
         Some("@bob:x.com"),
         &invite_content,
         StateResVersion::V2_1,
-        "11",
+        "12",
     );
     assert!(types.contains(&(
         "m.room.third_party_invite".to_string(),
@@ -3623,6 +3652,8 @@ fn test_rule_4_aliases_missing_state_key_rejected() {
 
 #[test]
 fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_events() {
+    let make_event = make_room_event;
+    let make_create = make_room_create;
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));
     let mut state = RoomState::new();
     insert_event(&mut state, M_ROOM_CREATE, "", create_ev);
@@ -3664,6 +3695,8 @@ fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_even
 
 #[test]
 fn test_check_auth_chain_aliases_v5_checks_power_levels_citations_and_duplicates() {
+    let make_event = make_room_event;
+    let make_create = make_room_create;
     // Room v5 with both create and power-levels in state. Rule 2.2 now
     // requires the alias event to cite the current power-levels event too.
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));
@@ -3994,7 +4027,7 @@ fn test_rule_2_2_absent_from_state_not_required() {
 #[test]
 fn test_rule_2_2_invalid_auth_event_type_and_v12_create() {
     let mut state = RoomState::new();
-    let create_ev = make_create("$c", "@admin:example.com", json!({}));
+    let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "11"}));
     insert_event(&mut state, M_ROOM_CREATE, "", create_ev.clone());
 
     let msg_as_auth = make_event(
@@ -4024,7 +4057,14 @@ fn test_rule_2_2_invalid_auth_event_type_and_v12_create() {
         "Unexpected event type in auth_events must be rejected, got {res:?}"
     );
 
-    // In V12+ (V2_1), referencing m.room.create in auth_events is forbidden
+    // In V12+, referencing m.room.create in auth_events is forbidden.
+    // Declare the room version so the rule follows the room, not the resolver.
+    insert_event(
+        &mut state,
+        M_ROOM_CREATE,
+        "",
+        make_create("$c", "@admin:example.com", json!({"room_version": "12"})),
+    );
     let mut msg_v12 = make_event(
         "$msg2",
         "m.room.name",
@@ -4211,130 +4251,6 @@ fn test_interned_key_as_lean_event_state_key() {
     // A cheap clone (refcount bump, not a string copy) still compares equal.
     let cloned = ev.state_key.clone();
     assert_eq!(cloned, ev.state_key);
-}
-
-#[test]
-fn test_msc4242_prev_state_events_limit_in_check_auth() {
-    struct EventWithSeparateStateEdges {
-        event_id: String,
-        auth_events: Vec<String>,
-        prev_state_events: Vec<String>,
-        content: rezzy::JsonValue,
-    }
-
-    impl DagNode for EventWithSeparateStateEdges {
-        type Id = String;
-
-        fn event_id(&self) -> &Self::Id {
-            &self.event_id
-        }
-
-        fn depth(&self) -> u64 {
-            0
-        }
-
-        fn prev_events(&self) -> &[Self::Id] {
-            &[]
-        }
-
-        fn auth_events(&self) -> &[Self::Id] {
-            &self.auth_events
-        }
-
-        fn prev_state_events(&self) -> &[Self::Id] {
-            &self.prev_state_events
-        }
-    }
-
-    crate::impl_event_like_stub!(
-        EventWithSeparateStateEdges,
-        "@alice:example.com",
-        rezzy::JsonValue
-    );
-
-    struct EmptyState;
-
-    impl StateProvider<String, rezzy::JsonValue, EventWithSeparateStateEdges> for EmptyState {
-        fn get_event(
-            &self,
-            _event_type: &str,
-            _state_key: &str,
-        ) -> Option<&EventWithSeparateStateEdges> {
-            None
-        }
-    }
-
-    let ev = EventWithSeparateStateEdges {
-        event_id: "$ev:example.com".into(),
-        auth_events: Vec::new(),
-        prev_state_events: (0..21).map(|i| format!("$state{i}")).collect(),
-        content: json!({}),
-    };
-    let state = EmptyState;
-    let res = rezzy::auth::check_auth(&ev, &state, StateResVersion::V2_2, None);
-    assert!(matches!(
-        res,
-        Err(AuthError::InvalidSyntax(ref msg)) if msg.contains("prev_state_events exceeds maximum allowed length of 20")
-    ));
-}
-
-/// Rules 2.1–2.4 (`auth_events` selection/whitelist) must not run against
-/// `LeanEvent` under V2.2: `DagNode::prev_state_events` aliases the same
-/// `auth_events` storage (MSC4242 has no separate field on `LeanEvent`), so
-/// `event.auth_events()` under V2.2 is really the wire-level
-/// `prev_state_events` list — up to 20 entries of arbitrary state-event
-/// types. Before the version gate, `check_auth_with_context` misapplied the
-/// classic `auth_events` selection algorithm to that list (10-entry citation
-/// count, `VALID_AUTH_TYPES` whitelist), incorrectly rejecting valid State
-/// DAG events. See cubic PR review on `src/basespec/rezzy_types.rs:1104`.
-#[test]
-fn test_v2_2_auth_context_skips_auth_events_selection_rules() {
-    let mut provider: rezzy::HashMap<String, LeanEvent> = rezzy::HashMap::new();
-    // 15 non-whitelisted-type "auth_events" entries: more than the classic
-    // 10-citation cap and none in VALID_AUTH_TYPES, which the pre-fix code
-    // path would have rejected on both counts.
-    let prev_state: Vec<String> = (0..15)
-        .map(|i| {
-            let id = format!("$state{i}:example.com");
-            provider.insert(
-                id.clone(),
-                make_event(
-                    &id,
-                    "m.room.topic",
-                    Some(""),
-                    "@admin:example.com",
-                    json!({}),
-                ),
-            );
-            id
-        })
-        .collect();
-
-    let create = make_create(
-        "$create:example.com",
-        "@admin:example.com",
-        json!({"room_version": "org.matrix.msc4242.12"}),
-    );
-    let mut state = RoomState::new();
-    state.insert((M_ROOM_CREATE.to_string(), String::new()), create);
-    insert_join(&mut state, "$admin_join:example.com", "@admin:example.com");
-
-    let event = LeanEvent {
-        event_id: "$msg:example.com".to_string(),
-        event_type: "m.room.message".into(),
-        sender: "@admin:example.com".into(),
-        auth_events: prev_state,
-        content: json!({}),
-        ..Default::default()
-    };
-
-    let result =
-        check_auth_with_context(&event, &state, StateResVersion::V2_2, None, Some(&provider));
-    assert!(
-        result.is_ok(),
-        "V2.2 auth_context checks must not validate prev_state_events against the \
-         classic auth_events selection algorithm: {result:?}"
-    );
 }
 
 #[test]
