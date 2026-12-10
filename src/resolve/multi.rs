@@ -948,19 +948,16 @@ where
         state_maps,
         conflicted_ids,
         |id, with_auth| {
-            let pick = |depth: u64, auth: &Vec<Id>| {
-                (depth, if with_auth { auth.clone() } else { Vec::new() })
+            let pick = |depth: u64, auth: &[Id]| {
+                (depth, if with_auth { auth.to_vec() } else { Vec::new() })
             };
             if let Some(ev) = fetched_events.get(id) {
-                return Some(pick(
-                    ev.depth,
-                    &ev.auth_chain_events_with_rules::<R>().to_vec(),
-                ));
+                return Some(pick(ev.depth, ev.auth_chain_events_with_rules::<R>()));
             }
             let ev = provider.get_event(id)?;
-            let auth = ev.auth_chain_events_with_rules::<R>().to_vec();
+            let out = pick(ev.depth, ev.auth_chain_events_with_rules::<R>());
             fetched_events.insert(id.clone(), ev.clone());
-            Some(pick(ev.depth, &auth))
+            Some(out)
         },
     )
 }

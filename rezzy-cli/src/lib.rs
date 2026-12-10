@@ -372,14 +372,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     // Validate a declared wire version before `--state-res` overrides only
     // the algorithm. A partial export with no create event may still use the
     // explicit algorithm override and the spec's v1 parsing fallback.
-    let has_create = raw_events
-        .iter()
-        .any(|ev| ev.get("type").and_then(|t| t.as_str()) == Some("m.room.create"));
-    let detected_selection = if has_create {
-        Some(detect_version(&raw_events, args.debug)?)
-    } else {
-        None
-    };
+    let detected_selection = detect_version(&raw_events, args.debug)?;
 
     // --check mode validates the declared version when one exists, but does
     // not need a create event or resolver selection for partial exports.

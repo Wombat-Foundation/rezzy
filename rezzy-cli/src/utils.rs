@@ -127,12 +127,12 @@ pub fn parse_and_validate_with<R: rezzy::basespec::rules::Rules>(
 ///
 /// # Errors
 ///
-/// Returns an error when no create event is present or its room version is
-/// unsupported.
+/// Returns an error when a create event's room version is unsupported or
+/// malformed. `Ok(None)` means no create event is present.
 pub fn detect_version(
     events: &[rezzy::JsonValue],
     debug: bool,
-) -> Result<RoomVersionSelection, AppError> {
+) -> Result<Option<RoomVersionSelection>, AppError> {
     let mut saw_create_event = false;
     for ev in events {
         if ev.get(FIELD_TYPE).and_then(|t| t.as_str()) == Some(M_ROOM_CREATE) {
@@ -151,7 +151,7 @@ pub fn detect_version(
                 if debug {
                     eprintln!("[DEBUG] Found m.room.create with version: {ver}");
                 }
-                return parse_room_version(ver).map_err(|_| {
+                return parse_room_version(ver).map(Some).map_err(|_| {
                     err!(
                         ErrorCode::UnsupportedVersion,
                         "Unsupported m.room.create content.room_version: {ver}"
@@ -166,10 +166,10 @@ pub fn detect_version(
         if debug {
             eprintln!("[DEBUG] m.room.create has no room_version; defaulting to 1");
         }
-        return parse_room_version("1");
+        return parse_room_version("1").map(Some);
     }
 
-    Err(no_create_event_error())
+    Ok(None)
 }
 
 /// The single message for input with no `m.room.create` event.
