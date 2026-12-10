@@ -174,8 +174,8 @@ pub fn detect_version(
 
 /// The single message for input with no `m.room.create` event.
 ///
-/// Shared by detection and the `--state-res` fallback path so the wording
-/// cannot drift between them.
+/// Used by the `--state-res` fallback path when the input has no create event,
+/// so its wording matches what detection used to report for the same condition.
 #[must_use]
 pub fn no_create_event_error() -> AppError {
     err!(
