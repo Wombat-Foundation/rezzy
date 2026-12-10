@@ -779,6 +779,32 @@ where
     (resolved, diff_keys)
 }
 
+/// Stable-rules wrapper around [`resolve_state_maps_diff_with`].
+#[must_use]
+pub fn resolve_state_maps_diff<Id, C, S, K>(
+    base_state_index: usize,
+    state_maps: StateMaps<'_, Id, K>,
+    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
+    version: StateResVersion,
+    empty_key: &K,
+) -> StateDiff<Id, K>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+    K: StateKey,
+    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    resolve_state_maps_diff_with(
+        crate::basespec::rules::Stable,
+        base_state_index,
+        state_maps,
+        event_context,
+        version,
+        empty_key,
+    )
+}
+
 /// Computes the exact state mutations needed to update the selected input
 /// state map to the result of resolving `state_maps`.
 ///
@@ -1005,7 +1031,7 @@ fn insert_subgraph_events<Id: EventId, C: Clone>(
 /// 2. Fetches conflicted state events and, for versions after V1, adds the
 ///    supplied or computed auth-difference events as resolution candidates.
 /// 3. Walks candidate auth chains to obtain their authorization context.
-/// 4. For V2.1 and V2.1.1, computes the conflicted subgraph from that context.
+/// 4. For V2.1, computes the conflicted subgraph from that context.
 /// 5. Delegates to [`resolve_iterative_sort`](crate::resolve::iterative::resolve_iterative_sort).
 ///
 /// `precomputed_auth_diff` supplies candidate IDs as-is, including when it is
@@ -1060,8 +1086,8 @@ where
 /// Panics if `state_maps` is empty, if a conflicted event ID from the state
 /// maps is not found via the provider, or if an unconflicted state or
 /// auth-chain event needed to compute the auth difference is missing. Also
-/// panics if `version` is not admitted by the selected rules, even when the
-/// input maps are identical.
+/// panics if `version` is not admitted by the selected rules or the rules
+/// require a dedicated resolver, even when the input maps are identical.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn resolve_state_maps_lazy_with_diff_with<R, Id, C, P>(

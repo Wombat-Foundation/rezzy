@@ -960,6 +960,18 @@ mod tests {
     }
 
     #[test]
+    fn check_mode_rejects_an_unsupported_declared_room_version() {
+        let fixture = write_fixture(
+            r#"{"events":[
+                {"event_id":"$create","type":"m.room.create","state_key":"","sender":"@x:x","depth":1,"content":{"room_version":"9999","creator":"@x:x"},"prev_events":[],"auth_events":[]}
+            ]}"#,
+        );
+        let error = run_cli(&args_for_input(fixture.path.clone()))
+            .expect_err("--check still validates the declared version");
+        assert_eq!(error.code(), ErrorCode::UnsupportedVersion);
+    }
+
+    #[test]
     fn malformed_file_returns_malformed_json_error() {
         let fixture = write_fixture("not JSON");
         let error =

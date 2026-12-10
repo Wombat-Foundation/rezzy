@@ -124,7 +124,7 @@ where
 
         // V2.1+ (MSC4297): required auth keys come from the (resolved) state in
         // ALL phases — power phase included. The prior PL-only power-phase
-        // restriction and the V2.1.1 ban/kick-only member supplement were both
+        // restriction and the removed ban/kick-only member supplement were both
         // non-spec "causal-domination" scaffolding; a banned sender's later
         // power event must be rejected against the resolved ban.
 
@@ -1646,8 +1646,8 @@ impl<'a, Id, C, S, K, R> MergeContext<'a, Id, C, S, K, R> {
 ///
 /// # Panics
 /// Panics if an unconflicted state or auth-chain event needed for the auth
-/// difference is missing, or for V3 when distinct parent states require
-/// iterative resolution.
+/// difference is missing, or if the context's rules do not admit its version or
+/// require a dedicated resolver.
 pub(crate) fn resolve_merged_parent_states<Id, C, S, K, R: crate::basespec::rules::Rules>(
     prev_states: &[SharedState<Id, K>],
     ctx: &mut MergeContext<'_, Id, C, S, K, R>,
