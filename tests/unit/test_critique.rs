@@ -308,6 +308,7 @@ fn test_dueling_admins_backdated_kick(version: StateResVersion) {
     .into_iter()
     .map(|event_id| (event_id.to_owned(), auth_context[event_id].clone()))
     .collect();
+
     let resolved = rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
         &unconflicted,
         &conflicted,
@@ -342,7 +343,6 @@ cases!(test_dueling_admins_backdated_kick:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
     v2_1_1 = rezzy::unstable::v2_1_1::VERSION,
-    v2_2 = rezzy::unstable::msc4242::VERSION,
 );
 
 #[test]

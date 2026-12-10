@@ -1933,8 +1933,8 @@ fn auth_diff_context_event_scenario(version: StateResVersion) -> Option<String> 
     final_state.get(&jr_key).cloned()
 }
 
-/// Runs the auth-diff clobbering scenario across every resolution version.
-/// All five must resolve `m.room.join_rules` to `$jr_new` (agreed by both
+/// Runs the auth-diff clobbering scenario across the timeline-based resolution versions.
+/// All four must resolve `m.room.join_rules` to `$jr_new` (agreed by both
 /// merge parents) rather than the auth-diff-context-only `$jr_old`:
 ///
 /// - V1/V2: fixed by making the power/non-power phases only allowed to
@@ -1957,7 +1957,6 @@ fn test_auth_diff_context_event_does_not_clobber_agreed_key() {
         StateResVersion::V2,
         StateResVersion::V2_1,
         rezzy::unstable::v2_1_1::VERSION,
-        rezzy::unstable::msc4242::VERSION,
     ] {
         assert_eq!(
             auth_diff_context_event_scenario(version),

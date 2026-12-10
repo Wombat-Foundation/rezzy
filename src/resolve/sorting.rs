@@ -30,7 +30,7 @@ pub(crate) fn get_power_level_from_auth_chain_with_rules<R: Rules, Id, C, E>(
     event: &E,
     auth_context: &impl EventProvider<Id, C, E>,
     create_ev: Option<&E>,
-    version: StateResVersion,
+    _version: StateResVersion,
 ) -> i64
 where
     Id: EventId,
@@ -49,8 +49,13 @@ where
         }
     }
 
-    // V12+ (MSC4289): creators have spec-mandated infinite power level.
-    if version.is_v2_1_family() {
+    // Creator power follows the create event's declared wire rules, not the
+    // caller's resolver family. A resolver may also process pre-v12 formats.
+    let creator_has_infinite_power = create_ev
+        .and_then(|ev| ev.content().get_room_version())
+        .and_then(R::lookup)
+        .is_some_and(|spec| spec.rules.creator_infinite_power);
+    if creator_has_infinite_power {
         let is_creator = create_ev.is_some_and(|ev| {
             ev.sender() == event.sender() || ev.content().has_additional_creator(event.sender())
         });
@@ -248,11 +253,17 @@ where
     ///
     /// # Panics
     ///
+    /// Panics if `version` is experimental; use [`Self::sort_with_rules`] for it.
+    ///
     /// Will panic if graph invariants are violated (specifically, if an event returned
     /// in the cycle-breaking list of stuck nodes is missing from the input `events` map).
     #[must_use]
     #[allow(clippy::implicit_hasher)]
     pub fn sort(self) -> Vec<Id> {
+        assert!(
+            self.version.is_stable(),
+            "sort uses Stable rules; call sort_with_rules for experimental versions"
+        );
         self.sort_with_rules::<Stable>()
     }
 
@@ -535,7 +546,11 @@ pub fn mainline_sort<Id, C, E>(
     mainline_sort_with_rules::<Stable, Id, C, E>(events, mainline, auth_context, version);
 }
 
-pub(crate) fn mainline_sort_with_rules<R: Rules, Id, C, E>(
+/// Rules-aware form of [`mainline_sort`] for explicitly selected wire formats.
+///
+/// # Panics
+/// Panics when `version` is not admitted by `R`.
+pub fn mainline_sort_with_rules<R: Rules, Id, C, E>(
     events: &mut [&E],
     mainline: &[Id],
     auth_context: &impl EventProvider<Id, C, E>,
@@ -545,6 +560,10 @@ pub(crate) fn mainline_sort_with_rules<R: Rules, Id, C, E>(
     C: Clone + EventContent,
     E: EventLike<Id = Id, Content = C>,
 {
+    assert!(
+        R::admits(version),
+        "{version:?} is not admitted by the selected sorting rules"
+    );
     // O(V+E) iterative DFS to find the closest mainline index for all non-power events
     let dist = compute_closest_mainline_positions_with_rules::<R, Id, C, E>(
         events,
@@ -605,6 +624,45 @@ mod tests {
         let mainline: Vec<String> = alloc::vec!["pl0".into()];
         let mut events = alloc::vec![ev];
         compute_closest_mainline_positions(&mut events, &mainline, auth_ctx, StateResVersion::V2)
+    }
+
+    #[test]
+    fn creator_power_uses_declared_room_rules() {
+        let event = LeanEvent::<String> {
+            sender: "@creator:example.org".into(),
+            power_level: 9,
+            ..Default::default()
+        };
+        let auth_context = HashMap::new();
+        let v11_create = LeanEvent::<String> {
+            event_type: crate::basespec::event_types::M_ROOM_CREATE.into(),
+            sender: "@creator:example.org".into(),
+            content: crate::json::json!({"room_version":"11"}),
+            ..Default::default()
+        };
+        let v12_create = LeanEvent::<String> {
+            content: crate::json::json!({"room_version":"12"}),
+            ..v11_create.clone()
+        };
+
+        assert_eq!(
+            get_power_level_from_auth_chain_with_rules::<Stable, _, _, _>(
+                &event,
+                &auth_context,
+                Some(&v11_create),
+                StateResVersion::V2_1,
+            ),
+            9
+        );
+        assert_eq!(
+            get_power_level_from_auth_chain_with_rules::<Stable, _, _, _>(
+                &event,
+                &auth_context,
+                Some(&v12_create),
+                StateResVersion::V2,
+            ),
+            MAX_POWER_LEVEL_RUST
+        );
     }
 
     #[test]

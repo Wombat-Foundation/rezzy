@@ -69,6 +69,8 @@ pub type LocalAuthCacheMap<Id, C, K> = BTreeMap<(EventType, K), LocalAuthEntry<I
 /// (higher-level helpers like `resolve_iterative_sort_with_cache*` do this automatically).
 pub struct LocalAuthCache<Id = String, C = crate::json::Value, K = String> {
     pub version: StateResVersion,
+    /// Rules type that produced the cached auth entries.
+    pub rules_type: &'static str,
     pub map: crate::HashMap<Id, LocalAuthCacheMap<Id, C, K>>,
 }
 
@@ -78,6 +80,7 @@ impl<Id, C, K> LocalAuthCache<Id, C, K> {
     pub fn new(version: StateResVersion) -> Self {
         Self {
             version,
+            rules_type: "",
             map: crate::HashMap::default(),
         }
     }
@@ -219,7 +222,12 @@ where
 
 /// Merges an event into a local auth map if it is an auth event (e.g. power levels, join rules).
 /// Ensures that newer auth events replace older ones during chain traversal.
-pub(crate) fn update_local_auth<Id: Clone + Ord, C: Clone, K: Clone + Ord + AsRef<str>>(
+pub(crate) fn update_local_auth<
+    R: crate::basespec::rules::Rules,
+    Id: Clone + Ord,
+    C: Clone,
+    K: Clone + Ord + AsRef<str>,
+>(
     local_auth: &mut BTreeMap<(EventType, K), LocalAuthEntry<Id, C, K>>,
     aev: &LeanEvent<Id, C, K>,
     depth: usize,
@@ -237,7 +245,12 @@ pub(crate) fn update_local_auth<Id: Clone + Ord, C: Clone, K: Clone + Ord + AsRe
             });
         }
         alloc::collections::btree_map::Entry::Occupied(mut e) => {
-            if depth < e.get().auth_depth {
+            let current = e.get();
+            if depth < current.auth_depth
+                || (depth == current.auth_depth
+                    && R::parent_traversal_depth(0).is_some()
+                    && aev.event_id < current.event.event_id)
+            {
                 e.insert(LocalAuthEntry {
                     event: arc_ev,
                     auth_depth: depth,
@@ -262,6 +275,12 @@ where
     S2: BuildHasher,
     K: Clone + Ord + AsRef<str>,
 {
+    let rules_type = core::any::type_name::<R>();
+    if cache.rules_type != rules_type {
+        cache.map.clear();
+        cache.rules_type = rules_type;
+    }
+
     if let Some(cached) = cache.map.get(&event.event_id) {
         return cached
             .iter()
@@ -287,7 +306,7 @@ where
         if let Some(cached_ancestor) = cache.map.get(aid) {
             // The cache only contains the parents of `aid`. We must also insert `aid` itself!
             if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
-                update_local_auth(&mut local_auth, aev, current_depth);
+                update_local_auth::<R, _, _, _>(&mut local_auth, aev, current_depth);
             }
 
             // Whether memoized ancestors are merged, and at what depth, is the
@@ -305,7 +324,12 @@ where
                         });
                     }
                     alloc::collections::btree_map::Entry::Occupied(mut e) => {
-                        if total_depth < e.get().auth_depth {
+                        let current = e.get();
+                        if total_depth < current.auth_depth
+                            || (total_depth == current.auth_depth
+                                && R::parent_traversal_depth(0).is_some()
+                                && entry.event.event_id < current.event.event_id)
+                        {
                             e.insert(LocalAuthEntry {
                                 event: entry.event.clone(),
                                 auth_depth: total_depth,
@@ -318,7 +342,7 @@ where
         }
 
         if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
-            update_local_auth(&mut local_auth, aev, current_depth);
+            update_local_auth::<R, _, _, _>(&mut local_auth, aev, current_depth);
 
             // Whether (and at what depth) the event's own auth parents are
             // enqueued is the version's decision (`Rules::parent_traversal_depth`).
@@ -482,6 +506,8 @@ where
 /// Errors that can occur during streaming state computation.
 #[derive(Debug, PartialEq, Eq)]
 pub enum StateComputationError<E> {
+    /// The rules/version pair cannot be represented by timeline-only streaming.
+    UnsupportedVersion,
     /// The timeline DAG contains a cycle, making topological sorting impossible.
     CycleDetected,
     /// The caller-provided callback returned an error.
@@ -491,6 +517,9 @@ pub enum StateComputationError<E> {
 impl<E: core::fmt::Display> core::fmt::Display for StateComputationError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::UnsupportedVersion => {
+                write!(f, "unsupported resolver version for timeline streaming")
+            }
             Self::CycleDetected => {
                 write!(f, "Cycle detected in DAG. Reachable subgraph is malformed.")
             }
@@ -622,6 +651,9 @@ where
         &self,
         run: impl FnOnce(PipelineRun<'_, Id, C, S, K, R>) -> Result<(), StateComputationError<E>>,
     ) -> Result<(), StateComputationError<E>> {
+        if !R::admits(self.version) || !R::supports_timeline_streaming() {
+            return Err(StateComputationError::UnsupportedVersion);
+        }
         with_target_index(
             self.target_event_ids,
             self.events_map,
@@ -712,6 +744,9 @@ where
                     "rezzy::compute_state_at: Cycle detected! Reachable subgraph is malformed."
                 );
             }
+            Err(StateComputationError::UnsupportedVersion) => {
+                panic!("unsupported resolver version for timeline streaming")
+            }
             Err(StateComputationError::Callback(infallible)) => match infallible {},
         }
     }
@@ -721,6 +756,9 @@ where
     ///
     /// Returns `true` if the graph traversal completed successfully, or `false`
     /// if a cycle was detected in the reachable subgraph.
+    ///
+    /// # Panics
+    /// Panics if the selected rules do not admit `version` or do not support timeline streaming.
     #[must_use = "a `false` return means a cycle was detected and results are incomplete; silently discarding it defeats the purpose of cycle detection"]
     pub fn compute_optimized(
         target_event_ids: &[&Q],
@@ -738,6 +776,9 @@ where
         match result {
             Ok(()) => true,
             Err(StateComputationError::CycleDetected) => false,
+            Err(StateComputationError::UnsupportedVersion) => {
+                panic!("unsupported resolver version for timeline streaming")
+            }
             Err(StateComputationError::Callback(infallible)) => match infallible {},
         }
     }
@@ -2816,6 +2857,10 @@ where
     K: StateKey,
     for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
 {
+    assert!(
+        R::admits(ctx.version),
+        "resolver version is not admitted by the selected rules"
+    );
     let first = &prev_states[0];
 
     // Fast-path comparison design:
@@ -4083,20 +4128,16 @@ mod tests {
         );
 
         let target = ["A"];
-        let plain_error = StreamingInputs::new(
-            &target,
-            &events_map,
-            crate::unstable::v2_1_1::VERSION,
-            &String::new(),
-        )
-        .try_compute(|_, _| Ok::<_, ()>(()))
-        .expect_err("the plain pipeline must reject a cycle");
+        let plain_error =
+            StreamingInputs::new(&target, &events_map, StateResVersion::V2, &String::new())
+                .try_compute(|_, _| Ok::<_, ()>(()))
+                .expect_err("the plain pipeline must reject a cycle");
         assert_eq!(plain_error, StateComputationError::CycleDetected);
 
         let completed = StreamingInputs::compute_optimized(
             &target,
             &events_map,
-            crate::unstable::v2_1_1::VERSION,
+            StateResVersion::V2,
             |_, _| {},
             &String::new(),
         );
@@ -4104,6 +4145,35 @@ mod tests {
             !completed,
             "cycle A <-> B must be reported, not silently ignored"
         );
+    }
+
+    #[test]
+    fn timeline_streaming_rejects_state_dag_rules_before_callback() {
+        let event = LeanEvent::<String> {
+            event_id: "$target".into(),
+            event_type: "m.room.topic".into(),
+            ..Default::default()
+        };
+        let mut events = HashMap::new();
+        events.insert(event.event_id.clone(), event);
+        let target = ["$target"];
+        let empty_key = String::new();
+        let input = StreamingInputs::with_rules(
+            crate::unstable::msc4242::V2_2,
+            &target,
+            &events,
+            crate::unstable::msc4242::VERSION,
+            &empty_key,
+        );
+        let mut called = false;
+        let error = input
+            .try_compute(|_, _| {
+                called = true;
+                Ok::<_, core::convert::Infallible>(())
+            })
+            .expect_err("timeline-only streaming cannot represent State DAG parents");
+        assert_eq!(error, StateComputationError::UnsupportedVersion);
+        assert!(!called);
     }
 
     #[test]
@@ -4389,6 +4459,29 @@ mod tests {
         assert_eq!(
             result.state, state_a,
             "matching content must take the fast path rather than re-resolving"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "resolver version is not admitted by the selected rules")]
+    fn hashed_identical_parent_fast_path_rejects_unadmitted_version() {
+        let state: SharedState<String> = SharedState::new();
+        let hash = crate::incremental::LtHash::from_state(&state);
+        let prev_states = alloc::vec![
+            HashedState {
+                state: state.clone(),
+                hash,
+            },
+            HashedState { state, hash },
+        ];
+        let events_map: HashMap<String, LeanEvent> = HashMap::new();
+        let mut cache = LocalAuthCache::new(crate::unstable::v2_1_1::VERSION);
+        resolve_merge_fast_path_hashed(
+            &prev_states,
+            &events_map,
+            &mut cache,
+            crate::unstable::v2_1_1::VERSION,
+            &String::new(),
         );
     }
 
@@ -4843,14 +4936,14 @@ mod tests {
             sender: "@x:x".into(),
             ..Default::default()
         };
-        update_local_auth(&mut local_auth, &msg, 5);
+        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &msg, 5);
         assert!(local_auth.is_empty());
 
         // Two state events on the same key: the shallower depth replaces the deeper.
         let m1 = member_join("M1", "@alice:x", "@alice:x");
         let m2 = member_join("M2", "@alice:x", "@alice:x");
-        update_local_auth(&mut local_auth, &m1, 3);
-        update_local_auth(&mut local_auth, &m2, 1);
+        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &m1, 3);
+        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &m2, 1);
 
         let key = (EventType::from("m.room.member"), "@alice:x".to_string());
         let entry = local_auth
@@ -4858,6 +4951,45 @@ mod tests {
             .expect("member key must be present in local auth");
         assert_eq!(entry.event.event_id, "M2", "shallower depth must win");
         assert_eq!(entry.auth_depth, 1);
+    }
+
+    #[test]
+    fn transitive_auth_cache_ties_match_cold_walk_order_independently() {
+        let z_parent = member_join("$z_parent", "@same:x", "@same:x");
+        let a_parent = member_join("$a_parent", "@same:x", "@same:x");
+        let z_branch = LeanEvent {
+            auth_events: vec!["$z_parent".into()],
+            ..test_event("$z_branch", "m.room.message", "@sender:x")
+        };
+        let a_branch = LeanEvent {
+            auth_events: vec!["$a_parent".into()],
+            ..test_event("$a_branch", "m.room.message", "@sender:x")
+        };
+        let target = LeanEvent {
+            auth_events: vec!["$z_branch".into(), "$a_branch".into()],
+            ..test_event("$target", "m.room.message", "@sender:x")
+        };
+        let events = test_events_map(vec![
+            z_parent,
+            a_parent,
+            z_branch.clone(),
+            a_branch.clone(),
+            target.clone(),
+        ]);
+        let conflicted = HashMap::new();
+        let rules = crate::unstable::v2_1_1::V2_1_1;
+
+        let mut cold_cache = LocalAuthCache::new(crate::unstable::v2_1_1::VERSION);
+        let cold = compute_local_auth(&target, &events, &conflicted, &mut cold_cache, rules);
+
+        let mut warm_cache = LocalAuthCache::new(crate::unstable::v2_1_1::VERSION);
+        compute_local_auth(&a_branch, &events, &conflicted, &mut warm_cache, rules);
+        compute_local_auth(&z_branch, &events, &conflicted, &mut warm_cache, rules);
+        let warm = compute_local_auth(&target, &events, &conflicted, &mut warm_cache, rules);
+
+        let key = (EventType::from("m.room.member"), "@same:x".to_string());
+        assert_eq!(cold[&key].event_id, "$a_parent");
+        assert_eq!(warm[&key].event_id, cold[&key].event_id);
     }
 
     /// Coverage: `compute_local_auth` — the duplicate-auth visited guard

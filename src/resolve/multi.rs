@@ -188,10 +188,17 @@ where
     S: core::hash::BuildHasher,
 {
     let (auth_cache, mainline_cache) = match caches {
-        Some(caches) => (
-            Some(&mut caches.auth_cache),
-            Some(&mut caches.mainline_cache),
-        ),
+        Some(caches) => {
+            let rules_type = core::any::type_name::<R>();
+            if caches.mainline_rules != rules_type {
+                caches.mainline_cache.clear();
+                caches.mainline_rules = rules_type;
+            }
+            (
+                Some(&mut caches.auth_cache),
+                Some(&mut caches.mainline_cache),
+            )
+        }
         None => (None, None),
     };
     resolve_state_maps_generic(
@@ -485,6 +492,7 @@ where
 pub struct ForkResolveCaches<Id, C, K = alloc::string::String> {
     auth_cache: crate::state::at::LocalAuthCache<Id, C, K>,
     mainline_cache: crate::FastMap<Id, Option<Id>>,
+    mainline_rules: &'static str,
 }
 
 impl<Id, C, K> ForkResolveCaches<Id, C, K> {
@@ -494,6 +502,7 @@ impl<Id, C, K> ForkResolveCaches<Id, C, K> {
         Self {
             auth_cache: crate::state::at::LocalAuthCache::new(version),
             mainline_cache: crate::FastMap::default(),
+            mainline_rules: "",
         }
     }
 }

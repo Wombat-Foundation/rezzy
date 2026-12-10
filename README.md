@@ -20,19 +20,19 @@ presence in this crate does not make them supported stable behavior.
 
 <!-- markdownlint-disable MD013 -->
 
-|       Room Version       |  State Resolution   | Notes                                     |
-| :----------------------: | :-----------------: | ----------------------------------------- |
-|          _1_ \*          |        _V1_         | _Legacy — depth-based ordering_           |
-|          _2_ \*          |        _V2_         | _Mainline sort + iterative auth_          |
-|           3–6            |         V2          | Event ID format changes only              |
-|           7–10           |         V2          | Knocking, restricted joins                |
-|            11            |         V2          | Redaction rules update                    |
-|          **12**          |      **V2.1**       | [MSC4297] — conflicted subgraph expansion |
-|        _12.1_ \*         |      _V2.1.1_       | Experimental resolver variant             |
-| _org.matrix.msc4242_ \*  |       _V2.2_        | Unstable — State DAGs ([MSC4242])         |
-| _tk.nutra.cygnus.12_ \*  |  _V2.1_ + overlay   | Unstable MSC00FC overlay (experimental)   |
+|       Room Version       |  State Resolution   | Notes                                                                                                       |
+| :----------------------: | :-----------------: | ----------------------------------------------------------------------------------------------------------- |
+|          _1_ \*          |        _V1_         | _Legacy — depth-based ordering_                                                                             |
+|          _2_ \*          |        _V2_         | _Mainline sort + iterative auth_                                                                            |
+|           3–6            |         V2          | Event ID format changes only                                                                                |
+|           7–10           |         V2          | Knocking, restricted joins                                                                                  |
+|            11            |         V2          | Redaction rules update                                                                                      |
+|          **12**          |      **V2.1**       | [MSC4297] — conflicted subgraph expansion                                                                   |
+|        _12.1_ \*         |      _V2.1.1_       | Experimental resolver variant                                                                               |
+| _org.matrix.msc4242_ \*  |       _V2.2_        | Unstable — State DAGs ([MSC4242])                                                                           |
+| _tk.nutra.cygnus.12_ \*  |  _V2.1_ + overlay   | Unstable MSC00FC overlay (experimental)                                                                     |
 | _tk.nutra.msc4511.12_ \* | _V2.1_ + checkpoint | Unstable MSC4511C profile — not a recognized room version; select V2.1 and opt in to the checkpoint helpers |
-|   _tk.nutra.cdo.12_ \*   |        _V3_         | Unstable Rezzy-specific experimental path |
+|   _tk.nutra.cdo.12_ \*   |        _V3_         | Unstable Rezzy-specific experimental path                                                                   |
 
 <!-- markdownlint-enable MD013 -->
 

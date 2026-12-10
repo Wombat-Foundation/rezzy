@@ -26,6 +26,11 @@ pub fn admit_room_version<R: Rules>(
 ) -> Result<&'static crate::basespec::room_versions::RoomVersionSpec, alloc::string::String> {
     let spec = R::lookup(room_version)
         .ok_or_else(|| alloc::format!("no rules for unsupported room version {room_version}"))?;
+    if !R::wire_format_matches(spec) {
+        return Err(alloc::format!(
+            "room version {room_version} does not use the wire format implemented by these rules"
+        ));
+    }
     spec.require_overlays(R::implemented_overlays())
         .map_err(|missing| {
             alloc::format!(
@@ -68,6 +73,13 @@ pub trait Rules: Copy {
         false
     }
 
+    /// Whether the timeline-only streaming reconstruction API can represent
+    /// the wire predecessors required by this ruleset.
+    #[must_use]
+    fn supports_timeline_streaming() -> bool {
+        !Self::has_dedicated_resolver()
+    }
+
     /// Resolves a wire room-version id to its registry row. Stock rules see
     /// only the stable table; unstable rules override this to also see their
     /// experimental rows, so stable code never reaches unstable rows.
@@ -76,6 +88,20 @@ pub trait Rules: Copy {
         room_version: &str,
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
         crate::basespec::room_versions::lookup(room_version)
+    }
+
+    /// Looks up a row only when its wire format is supported by this ruleset.
+    #[must_use]
+    fn lookup_compatible(
+        room_version: &str,
+    ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
+        Self::lookup(room_version).filter(|spec| Self::wire_format_matches(spec))
+    }
+
+    /// Whether the selected registry row uses the wire format these rules implement.
+    #[must_use]
+    fn wire_format_matches(_spec: &crate::basespec::room_versions::RoomVersionSpec) -> bool {
+        true
     }
 
     /// Overlays these rules implement. Stock rules implement none; an overlay
@@ -105,7 +131,9 @@ pub trait Rules: Copy {
     ///
     /// The stock implementation implements the spec's top-level whitelist. A
     /// version that carries extra top-level fields on the wire overrides the
-    /// whole operation and adds them to the stock result.
+    /// whole operation and adds them to the stock result. Any extra keys must
+    /// also be listed by [`Self::preserved_top_level_keys`] so DOM redaction
+    /// and streaming canonical hashing preserve the same fields.
     #[must_use]
     fn redact_top_level(
         value: &crate::json::Value,
@@ -115,6 +143,7 @@ pub trait Rules: Copy {
     }
 
     /// Extra top-level keys a redacted event keeps; stock rules keep none.
+    /// Every key listed here must also be emitted by [`Self::redact_top_level`].
     #[must_use]
     fn preserved_top_level_keys() -> &'static [&'static str] {
         &[]

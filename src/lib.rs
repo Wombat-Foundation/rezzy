@@ -88,6 +88,13 @@ pub mod signing;
 pub mod state;
 pub mod unstable;
 
+// Keep the original root module paths while grouping implementation files.
+pub use basespec::warnings;
+pub use bitmap::dense_index;
+pub use event::raw_event;
+#[cfg(feature = "std")]
+pub use format::event_report;
+
 pub use basespec::event_types::EventType;
 pub use basespec::rezzy_types::*;
 pub use basespec::warnings::{Outcome, Warning};

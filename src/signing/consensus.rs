@@ -97,18 +97,13 @@ impl SignatureVerifier for Ed25519ConsensusVerifier {
 /// Returns `Err` if any event has no signature this verifier holds a key for,
 /// if a signature is malformed, or if verification fails for any signature.
 ///
-/// Native verification covers stable room versions only; experimental formats
-/// are rejected as undefined rather than verified.
+/// Native signature verification supports stable room versions only.
 pub fn verify_sequential(
     events: &[Value],
     room_version: &str,
     keys: &Ed25519ConsensusVerifier,
 ) -> Result<(), String> {
-    if crate::basespec::rezzy_types::StateResVersion::from_room_version(room_version).is_none() {
-        return Err(alloc::format!(
-            "unsupported room version {room_version}: cannot verify signatures over an undefined format"
-        ));
-    }
+    super::require_stable_room_version(room_version)?;
 
     for value in events {
         let message = super::try_canonical_redacted_json(value, room_version)

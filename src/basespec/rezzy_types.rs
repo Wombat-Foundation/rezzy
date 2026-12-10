@@ -392,7 +392,7 @@ pub fn redaction_preserved_keys_with_rules<R: crate::basespec::rules::Rules>(
     event_type: &str,
     room_version: &str,
 ) -> RedactionRule {
-    R::lookup(room_version).map_or(RedactionRule::None, |spec| {
+    R::lookup_compatible(room_version).map_or(RedactionRule::None, |spec| {
         R::redaction_rule(spec, event_type)
     })
 }
@@ -507,7 +507,7 @@ pub fn split_redaction_content_with_rules<R: crate::basespec::rules::Rules>(
     event_type: &str,
     room_version: &str,
 ) -> (Value, Value) {
-    let rule = R::lookup(room_version).map_or(RedactionRule::None, |spec| {
+    let rule = R::lookup_compatible(room_version).map_or(RedactionRule::None, |spec| {
         R::redaction_rule(spec, event_type)
     });
     split_redaction_content_with_rule(content, rule)
@@ -708,7 +708,7 @@ pub fn redact_json_with_rules<R: crate::basespec::rules::Rules>(
 ) -> Value {
     // Fail closed for versions these rules do not recognise: preserve nothing
     // rather than materializing an empty `content` object.
-    let Some(spec) = R::lookup(room_version) else {
+    let Some(spec) = R::lookup_compatible(room_version) else {
         return Value::Object(crate::json::Object::new());
     };
     let event_type = value
@@ -793,7 +793,7 @@ pub fn base_reference_hash<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
-    let Some(spec) = R::lookup(room_version) else {
+    let Some(spec) = R::lookup_compatible(room_version) else {
         return Err(alloc::format!(
             "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
         ));
@@ -868,7 +868,7 @@ pub fn compute_content_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
 ) -> Result<alloc::string::String, alloc::string::String> {
-    let Some(spec) = R::lookup(room_version) else {
+    let Some(spec) = R::lookup_compatible(room_version) else {
         return Err(alloc::format!(
             "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
         ));
@@ -1187,7 +1187,7 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
         .and_then(Value::as_str)
         .unwrap_or("");
     let preserved_keys = R::preserved_top_level_keys();
-    match R::lookup(room_version) {
+    match R::lookup_compatible(room_version) {
         Some(spec) => write_redacted_canonical_impl(
             out,
             value,
@@ -1291,7 +1291,16 @@ impl<Id: Clone, K: Clone> LeanEvent<Id, Value, K> {
     /// `origin_server_ts`, `prev_events`, `auth_events`, `depth`) is untouched.
     #[must_use]
     pub fn redacted(&self, room_version: &str) -> LeanEvent<Id, Value, K> {
-        let rule = redaction_preserved_keys(&self.event_type, room_version);
+        self.redacted_with_rules::<crate::basespec::rules::Stable>(room_version)
+    }
+
+    /// Redacts this event under explicitly selected room-format rules.
+    #[must_use]
+    pub fn redacted_with_rules<R: crate::basespec::rules::Rules>(
+        &self,
+        room_version: &str,
+    ) -> LeanEvent<Id, Value, K> {
+        let rule = redaction_preserved_keys_with_rules::<R>(&self.event_type, room_version);
         LeanEvent {
             event_id: self.event_id.clone(),
             event_type: self.event_type.clone(),
@@ -1328,6 +1337,24 @@ pub fn apply_redaction<Id: Clone + core::fmt::Display + 'static, K: Clone>(
     redaction: &LeanEvent<Id, Value, K>,
     room_version: &str,
 ) -> Option<LeanEvent<Id, Value, K>> {
+    apply_redaction_with_rules::<crate::basespec::rules::Stable, Id, K>(
+        target,
+        redaction,
+        room_version,
+    )
+}
+
+/// [`apply_redaction`] under explicitly selected room-format rules.
+#[must_use]
+pub fn apply_redaction_with_rules<
+    R: crate::basespec::rules::Rules,
+    Id: Clone + core::fmt::Display + 'static,
+    K: Clone,
+>(
+    target: &LeanEvent<Id, Value, K>,
+    redaction: &LeanEvent<Id, Value, K>,
+    room_version: &str,
+) -> Option<LeanEvent<Id, Value, K>> {
     // Compares against a borrowed wire representation of target.event_id
     // instead of allocating a fresh String via to_string() on every call.
     if redaction
@@ -1336,7 +1363,7 @@ pub fn apply_redaction<Id: Clone + core::fmt::Display + 'static, K: Clone>(
     {
         return None;
     }
-    Some(target.redacted(room_version))
+    Some(target.redacted_with_rules::<R>(room_version))
 }
 
 /// Ingest path: turns a batch of raw PDUs into lean events ready for state
@@ -1409,6 +1436,13 @@ pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
     let mut events: Vec<LeanEvent<String, Value, String>> = Vec::with_capacity(pdus.len());
     for pdu in pdus {
         validate_raw_pdu_shape(pdu).map_err(|e| alloc::format!("invalid PDU: {e}"))?;
+        if spec.rules.create_room_id_required
+            && pdu.get("room_id").and_then(Value::as_str).is_none()
+        {
+            return Err(alloc::format!(
+                "invalid PDU: missing required wire room_id for room version {room_version}"
+            ));
+        }
         if derives_event_ids
             && pdu
                 .get(crate::basespec::event_types::FIELD_EVENT_ID)
@@ -1436,6 +1470,24 @@ pub fn ingest_events_with_rules<R: crate::basespec::rules::Rules>(
     }
 
     Ok(events)
+}
+
+#[cfg(test)]
+mod ingest_room_id_tests {
+    use super::ingest_events;
+    use crate::json::json;
+
+    #[test]
+    fn caller_room_id_tag_does_not_replace_required_wire_field() {
+        let pdu = json!({
+            "event_id": "$event",
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {},
+            "origin_server_ts": 1,
+        });
+        assert!(ingest_events(&[pdu], "11", Some("!room:example.org")).is_err());
+    }
 }
 
 /// Validates fields required before a raw PDU may be parsed.
@@ -3149,7 +3201,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     where
         C: EventContent,
     {
-        let Some(spec) = R::lookup(room_version) else {
+        let Some(spec) = R::lookup_compatible(room_version) else {
             return Err("unsupported room_version");
         };
         let version = spec.resolver;
@@ -3169,7 +3221,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             && self
                 .content
                 .get_room_version()
-                .is_some_and(|v| R::lookup(v).is_none())
+                .is_some_and(|v| R::lookup_compatible(v).is_none())
         {
             return Err("m.room.create content.room_version is not a recognised room version");
         }
@@ -3195,7 +3247,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
             return Err("event_id must start with '$'");
         }
         let principal_identifiers =
-            R::lookup(room_version).is_some_and(|spec| spec.rules.principal_identifiers);
+            R::lookup_compatible(room_version).is_some_and(|spec| spec.rules.principal_identifiers);
         if principal_identifiers {
             if !is_valid_principal_identifier(&self.sender) {
                 return Err("sender must be a valid principal identifier: '@' followed by base64url characters");
@@ -3248,7 +3300,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         if self.event_type != crate::basespec::event_types::M_ROOM_CREATE {
             return Ok(());
         }
-        let spec = R::lookup(room_version);
+        let spec = R::lookup_compatible(room_version);
         if spec.is_some_and(|spec| spec.rules.create_rules_v12) {
             let principal_identifiers = spec.is_some_and(|spec| spec.rules.principal_identifiers);
             return self
@@ -3275,7 +3327,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
         Id: Clone,
         K: AsRef<str>,
     {
-        let strict = R::lookup(room_version).is_some_and(spec_is_v11_or_later);
+        let strict = R::lookup_compatible(room_version).is_some_and(spec_is_v11_or_later);
         for (field, name) in [
             (event_id, "event_id"),
             (&self.sender, "sender"),
@@ -3506,7 +3558,7 @@ impl LeanEvent<String, Value, String> {
         };
 
         if let Some(ver) = room_version {
-            if R::lookup(ver).is_none() {
+            if R::lookup_compatible(ver).is_none() {
                 return Err(alloc::format!(
                     "no rules for room version {ver}: the selected rules do not implement that wire format"
                 ));

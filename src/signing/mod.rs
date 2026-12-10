@@ -45,6 +45,18 @@ mod consensus;
 #[cfg(feature = "signing-consensus")]
 pub use consensus::{verify_sequential, Ed25519ConsensusVerifier};
 
+pub(crate) fn require_stable_room_version(room_version: &str) -> Result<(), String> {
+    if crate::basespec::rezzy_types::StateResVersion::from_room_version(room_version).is_some() {
+        return Ok(());
+    }
+    if crate::unstable::room_versions::lookup_any(room_version).is_some() {
+        return Err(alloc::format!(
+            "recognized experimental room version {room_version} is unsupported by stable signature verification"
+        ));
+    }
+    Err(alloc::format!("undefined room version {room_version}"))
+}
+
 /// Re-export of the [`ed25519_zebra`] backend.
 ///
 /// Provisioning a signing key needs the concrete backend type, which
@@ -118,18 +130,13 @@ pub(crate) fn expected_event_signer<'a>(value: &'a Value, room_version: &str) ->
 /// signature present for a known key fails to verify, or when its base64
 /// encoding is malformed.
 ///
-/// Native verification covers stable room versions only; experimental formats
-/// are rejected as undefined rather than verified.
+/// Native signature verification supports stable room versions only.
 pub fn verify_event_signatures(
     value: &Value,
     room_version: &str,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(), String> {
-    if crate::basespec::rezzy_types::StateResVersion::from_room_version(room_version).is_none() {
-        return Err(alloc::format!(
-            "unsupported room version {room_version}: cannot verify signatures over an undefined format"
-        ));
-    }
+    require_stable_room_version(room_version)?;
 
     let Some(origin) = expected_event_signer(value, room_version) else {
         return Err(alloc::string::String::from(
@@ -145,6 +152,8 @@ pub fn verify_event_signatures(
 /// the homeserver of `join_authorised_via_users_server`, not merely the
 /// joining event's origin server.
 ///
+/// Native signature verification supports stable room versions only.
+///
 /// # Errors
 /// Returns `Err` if the expected server has no supported valid signature.
 pub fn verify_event_signatures_from_server(
@@ -153,6 +162,7 @@ pub fn verify_event_signatures_from_server(
     expected_server: &str,
     verifier: &dyn SignatureVerifier,
 ) -> Result<(), String> {
+    require_stable_room_version(room_version)?;
     let message = try_canonical_redacted_json(value, room_version)
         .map_err(|e| alloc::format!("failed to compute canonical redacted JSON: {e}"))?
         .into_bytes();

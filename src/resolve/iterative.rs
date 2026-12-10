@@ -48,18 +48,23 @@ use core::hash::BuildHasher;
 
 /// Picks the caller-supplied local auth cache, or `fallback_cache` when no
 /// external cache was provided, resetting it when the version does not match.
-pub(crate) fn select_local_auth_cache<'a, Id, C, K>(
+pub(crate) fn select_local_auth_cache<'a, R, Id, C, K>(
     external_auth_cache: Option<&'a mut LocalAuthCache<Id, C, K>>,
     fallback_cache: &'a mut LocalAuthCache<Id, C, K>,
     version: StateResVersion,
-) -> &'a mut LocalAuthCache<Id, C, K> {
+) -> &'a mut LocalAuthCache<Id, C, K>
+where
+    R: Rules,
+{
     let local_auth_cache = match external_auth_cache {
         Some(cache) => cache,
         None => fallback_cache,
     };
-    if local_auth_cache.version != version {
+    let rules_type = core::any::type_name::<R>();
+    if local_auth_cache.version != version || local_auth_cache.rules_type != rules_type {
         local_auth_cache.map.clear();
         local_auth_cache.version = version;
+        local_auth_cache.rules_type = rules_type;
     }
     local_auth_cache
 }
@@ -1015,8 +1020,11 @@ where
     );
 
     let mut fallback_cache = crate::state::at::LocalAuthCache::<Id, C, K>::new(version);
-    let local_auth_cache =
-        select_local_auth_cache(caches.external_auth_cache, &mut fallback_cache, version);
+    let local_auth_cache = select_local_auth_cache::<R, _, _, _>(
+        caches.external_auth_cache,
+        &mut fallback_cache,
+        version,
+    );
 
     run_power_phase_iterative_checks(
         &mut resolved,
@@ -1442,8 +1450,11 @@ where
     );
 
     let mut fallback_cache = LocalAuthCache::new(version);
-    let local_auth_cache =
-        select_local_auth_cache(options.external_auth_cache, &mut fallback_cache, version);
+    let local_auth_cache = select_local_auth_cache::<R, _, _, _>(
+        options.external_auth_cache,
+        &mut fallback_cache,
+        version,
+    );
 
     let sort_set = &conflicted_events;
 

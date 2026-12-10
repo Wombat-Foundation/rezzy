@@ -33,9 +33,9 @@ use crate::basespec::event_types::{
     RULE_KNOCK_RESTRICTED, RULE_PUBLIC, RULE_RESTRICTED,
 };
 use crate::basespec::rezzy_types::{
-    apply_redaction, domain_matches, is_acceptable_historical_mxid, is_valid_principal_identifier,
-    EventContent, EventId, EventLike, EventProvider, EventVerifier, LeanEvent, StateKey,
-    StateResVersion,
+    apply_redaction_with_rules, domain_matches, is_acceptable_historical_mxid,
+    is_valid_principal_identifier, EventContent, EventId, EventLike, EventProvider, EventVerifier,
+    LeanEvent, StateKey, StateResVersion,
 };
 use crate::basespec::rules::{Rules, Stable};
 
@@ -333,7 +333,7 @@ impl<R: Rules, Id, C, E, S: StateProvider<Id, C, E> + ?Sized> StateProvider<Id, 
         &self,
         room_version: &str,
     ) -> Option<&'static crate::basespec::room_versions::RoomVersionSpec> {
-        R::lookup(room_version)
+        R::lookup_compatible(room_version)
     }
 }
 
@@ -580,7 +580,32 @@ pub fn validate_forward_extremity_with_overlays<
     verifier: Option<&dyn EventVerifier<Id>>,
     supported_overlays: crate::basespec::room_versions::Overlays,
 ) -> ForwardExtremityResult<Id> {
-    if let Err(e) = check_auth_with_overlays(
+    validate_forward_extremity_with_overlays_with_rules::<Stable, Id, C, E>(
+        event,
+        auth_events_state,
+        current_room_state,
+        version,
+        verifier,
+        supported_overlays,
+    )
+}
+
+/// Rules-generic counterpart to [`validate_forward_extremity_with_overlays`].
+/// Both auth passes use the selected room-format rules.
+pub fn validate_forward_extremity_with_overlays_with_rules<
+    R: Rules,
+    Id: EventId,
+    C: EventContent,
+    E: EventLike<Id = Id, Content = C>,
+>(
+    event: &E,
+    auth_events_state: &impl StateProvider<Id, C, E>,
+    current_room_state: &impl StateProvider<Id, C, E>,
+    version: StateResVersion,
+    verifier: Option<&dyn EventVerifier<Id>>,
+    supported_overlays: crate::basespec::room_versions::Overlays,
+) -> ForwardExtremityResult<Id> {
+    if let Err(e) = check_auth_with_overlays_with_rules::<R, E>(
         event,
         auth_events_state,
         version,
@@ -590,9 +615,13 @@ pub fn validate_forward_extremity_with_overlays<
         return ForwardExtremityResult::Rejected(e);
     }
 
-    if let Err(e) =
-        check_auth_with_overlays(event, current_room_state, version, None, supported_overlays)
-    {
+    if let Err(e) = check_auth_with_overlays_with_rules::<R, E>(
+        event,
+        current_room_state,
+        version,
+        None,
+        supported_overlays,
+    ) {
         return ForwardExtremityResult::SoftFailed(e);
     }
 
@@ -1635,7 +1664,25 @@ where
     E: EventLike<Id = Id, Content = crate::json::Value>,
     K: StateKey + Clone,
 {
-    apply_authorized_redactions_with_state_at(
+    apply_authorized_redactions_with_rules::<Stable, Id, E, K>(events, state, version, room_version)
+}
+
+/// Like [`apply_authorized_redactions`], using explicitly selected room rules
+/// for both authorization and redaction.
+#[must_use]
+pub fn apply_authorized_redactions_with_rules<R, Id, E, K>(
+    events: &mut [LeanEvent<Id, crate::json::Value, K>],
+    state: &impl StateProvider<Id, crate::json::Value, E>,
+    version: StateResVersion,
+    room_version: &str,
+) -> RedactionReport<Id>
+where
+    R: Rules,
+    Id: EventId + Clone + 'static,
+    E: EventLike<Id = Id, Content = crate::json::Value>,
+    K: StateKey + Clone,
+{
+    apply_authorized_redactions_with_state_at_with_rules::<R, Id, E, K, _>(
         events,
         |_redaction_id| Some(state),
         version,
@@ -1666,6 +1713,31 @@ pub fn apply_authorized_redactions_with_state_at<'s, Id, E, K, S>(
     room_version: &str,
 ) -> RedactionReport<Id>
 where
+    Id: EventId + Clone + 'static,
+    E: EventLike<Id = Id, Content = crate::json::Value>,
+    K: StateKey + Clone,
+    S: StateProvider<Id, crate::json::Value, E> + 's,
+{
+    apply_authorized_redactions_with_state_at_with_rules::<Stable, Id, E, K, S>(
+        events,
+        state_at,
+        version,
+        room_version,
+    )
+}
+
+/// [`apply_authorized_redactions_with_state_at`] under explicitly selected
+/// room rules.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn apply_authorized_redactions_with_state_at_with_rules<'s, R, Id, E, K, S>(
+    events: &mut [LeanEvent<Id, crate::json::Value, K>],
+    state_at: impl Fn(&Id) -> Option<&'s S>,
+    version: StateResVersion,
+    room_version: &str,
+) -> RedactionReport<Id>
+where
+    R: Rules,
     Id: EventId + Clone + 'static,
     E: EventLike<Id = Id, Content = crate::json::Value>,
     K: StateKey + Clone,
@@ -1775,16 +1847,20 @@ where
         // redaction's own `prev_events`, not a shared/final snapshot. A
         // missing lookup result is treated as unauthorized rather than
         // guessed at.
-        let authorized = match state_at(&events[rp].event_id) {
-            Some(state_at_redaction) => redaction_is_authorized(
-                &events[rp],
-                &events[tp],
-                state_at_redaction,
-                version,
-                room_version,
-            ),
-            None => false,
-        };
+        let authorized = R::lookup_compatible(room_version).is_some()
+            && match state_at(&events[rp].event_id) {
+                Some(state_at_redaction) => {
+                    let rules_state = WithRules::<R, _>::new(state_at_redaction);
+                    redaction_is_authorized(
+                        &events[rp],
+                        &events[tp],
+                        &rules_state,
+                        version,
+                        room_version,
+                    )
+                }
+                None => false,
+            };
         if !authorized {
             report
                 .skipped_unauthorized
@@ -1800,7 +1876,9 @@ where
         };
         let redaction_id = redaction.event_id.clone();
         let target_id = target.event_id.clone();
-        if let Some(redacted) = apply_redaction(target, redaction, room_version) {
+        if let Some(redacted) =
+            apply_redaction_with_rules::<R, Id, K>(target, redaction, room_version)
+        {
             *target = redacted;
             report.applied.push((redaction_id, target_id));
         } else {
@@ -2293,22 +2371,6 @@ where
     Ok(())
 }
 
-/// Enforces the v11 wire requirement that every PDU carries `room_id`.
-fn check_required_room_id<Id: EventId, C, K>(
-    event: &LeanEvent<Id, C, K>,
-    required: bool,
-) -> Result<(), AuthError<Id>>
-where
-    K: StateKey,
-{
-    if required && event.room_id.is_none() {
-        return Err(AuthError::InvalidSyntax(
-            "room_id is required for this room version".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// Rules for an event's room, using its own declared version for create and
 /// the accepted create event in state for all other events.
 fn rules_for_auth_chain_event<R: Rules, Id, C, K>(
@@ -2338,11 +2400,13 @@ where
         }
         return Ok(Some(crate::basespec::room_versions::v1_default_rules()));
     };
-    R::lookup(id).map(|spec| Some(&spec.rules)).ok_or_else(|| {
-        AuthError::InvalidSyntax(
-            "m.room.create content.room_version is not a recognised room version".into(),
-        )
-    })
+    R::lookup_compatible(id)
+        .map(|spec| Some(&spec.rules))
+        .ok_or_else(|| {
+            AuthError::InvalidSyntax(
+                "m.room.create content.room_version is not a recognised room version".into(),
+            )
+        })
 }
 
 /// Rule 2 (V12+, `spec/rooms/v12.txt:98`): an event's `room_id` must be the
@@ -2538,11 +2602,9 @@ where
                 continue;
             }
         };
-        let room_id_required = rules.is_some_and(|rules| rules.create_room_id_required);
         let room_id_is_create_hash = rules.is_some_and(|rules| rules.room_id_is_create_hash);
 
-        let pre_check = check_required_room_id(event, room_id_required)
-            .and_then(|()| check_create_room_id(event, room_id_is_create_hash))
+        let pre_check = check_create_room_id(event, room_id_is_create_hash)
             .and_then(|()| {
                 check_room_id_matches_accepted_create(
                     event,
@@ -2688,7 +2750,7 @@ fn auth_types_for_event_core<'a, R: Rules>(
     // v12+ omits m.room.create from auth events. Follow the declared version
     // only: an unregistered label is not a licence to fall back to the
     // caller's resolver choice.
-    let declared = R::lookup(room_version);
+    let declared = R::lookup_compatible(room_version);
     let create_citation_forbidden =
         declared.is_some_and(|spec| spec.rules.create_citation_forbidden);
     if !create_citation_forbidden {
@@ -3496,7 +3558,7 @@ mod tests {
     }
 
     #[test]
-    fn test_v11_room_id_requirement_uses_declared_room_version() {
+    fn test_auth_chain_does_not_infer_missing_wire_room_id_from_optional_tag() {
         let create = make_test_event(
             "$create",
             M_ROOM_CREATE,
@@ -3505,11 +3567,8 @@ mod tests {
         );
         let (accepted, rejected) =
             check_auth_chain(&[create], &RoomState::new(), StateResVersion::V2_1);
-        assert!(accepted.is_empty());
-        assert!(matches!(
-            rejected.first().map(|(_, error)| error),
-            Some(AuthError::InvalidSyntax(message)) if message.contains("room_id is required")
-        ));
+        assert_eq!(accepted, vec!["$create"]);
+        assert!(rejected.is_empty());
     }
 
     /// Coverage: `apply_authorized_redactions` — self-redaction no-op (line 1279).
