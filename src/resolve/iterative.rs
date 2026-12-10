@@ -973,7 +973,7 @@ where
 /// supplemental events to update working state during authorization.
 ///
 /// # Panics
-/// Panics if `version` is [`crate::unstable::v2_1_1::cdo::VERSION`].
+/// Panics if `version` is not admitted by the selected rules.
 pub(crate) fn resolve_iterative_sort_with_all_caches<
     R: Rules,
     Id: EventId,
@@ -1356,7 +1356,7 @@ where
 /// Power events missing from both event maps or lacking a state key are skipped.
 ///
 /// # Panics
-/// Panics if `version` is [`crate::unstable::v2_1_1::cdo::VERSION`].
+/// Panics if `version` is not admitted by the selected rules.
 #[must_use]
 #[allow(
     clippy::type_complexity,
@@ -1730,240 +1730,6 @@ mod tests {
     /// sender is already banned in `resolved` (fixed by the power phase), while
     /// keeping an unbanned sender's event. V2.1 must NOT apply the filter.
     #[test]
-    fn non_power_screening_filter_drops_banned_sender_in_v2_1_1() {
-        let (unconflicted, ac) = screening_room_fixture();
-        let bob_msg = LeanEvent {
-            event_id: "$bob_msg".into(),
-            event_type: "m.room.message".into(),
-            state_key: Some(String::new()),
-            sender: "@bob:example.com".into(),
-            content: crate::json!({"body": "spam"}),
-            auth_events: alloc::vec![
-                "$create".to_string(),
-                "$bob_join".to_string(),
-                "$pl".to_string()
-            ],
-            ..Default::default()
-        };
-        let carol_msg = LeanEvent {
-            event_id: "$carol_msg".into(),
-            event_type: "m.room.message".into(),
-            state_key: Some(String::new()),
-            sender: "@carol:example.com".into(),
-            content: crate::json!({"body": "hello"}),
-            auth_events: alloc::vec![
-                "$create".to_string(),
-                "$carol_join".to_string(),
-                "$pl".to_string()
-            ],
-            ..Default::default()
-        };
-
-        let mk_conflicted = || {
-            let mut m = HashMap::new();
-            m.insert("$ban_bob".to_string(), ac["$ban_bob"].clone());
-            m.insert("$bob_msg".to_string(), bob_msg.clone());
-            m.insert("$carol_msg".to_string(), carol_msg.clone());
-            m
-        };
-
-        // V2.1.1's screening rule: bob's banned-sender message is
-        // screened out of the resolved state but still surfaces as a rejected
-        // per-event delta (the screening pass is part of the delta contract),
-        // while carol's unbanned message survives.
-        let deltas = deltas_for(
-            crate::unstable::v2_1_1::V2_1_1,
-            &unconflicted,
-            &mk_conflicted(),
-            &ac,
-            crate::unstable::v2_1_1::VERSION,
-        );
-        let bob_delta = deltas
-            .iter()
-            .find(|d| d.event_id == "$bob_msg")
-            .expect("a banned sender's non-power event must surface a rejected delta in V2.1.1");
-        assert!(
-            !bob_delta.accepted,
-            "a banned sender's non-power event must be rejected in V2.1.1"
-        );
-        assert!(
-            deltas.iter().any(|d| d.event_id == "$carol_msg"),
-            "an unbanned sender's non-power event must survive the V2.1.1 screening filter"
-        );
-
-        // V2.1 predates the hardening: bob's message is processed, not screened.
-        let deltas = deltas_for(
-            Stable,
-            &unconflicted,
-            &mk_conflicted(),
-            &ac,
-            StateResVersion::V2_1,
-        );
-        assert!(
-            deltas.iter().any(|d| d.event_id == "$bob_msg"),
-            "V2.1 must not apply the ban-evasion screening filter"
-        );
-    }
-
-    /// The delta path must record a screened event's rejected delta at its
-    /// mainline position, not append it after the survivors, and the
-    /// screen-once main path must agree with it. Both non-power events share a
-    /// state key, so the screened event's `replaced` value reveals whether it
-    /// was recorded before or after the surviving event.
-    #[allow(clippy::too_many_lines)]
-    #[test]
-    fn screened_delta_keeps_mainline_position_and_matches_main_path() {
-        let (unconflicted, ac) = screening_room_fixture();
-        // An admin (power 100) can set the topic; bob cannot, and is screened
-        // anyway. Sharing `(m.room.topic, "")` makes `replaced` reveal order.
-        let topic = |id: &str, sender: &str, join: &str, ts: u64| LeanEvent {
-            event_id: id.into(),
-            event_type: "m.room.topic".into(),
-            state_key: Some(String::new()),
-            sender: sender.into(),
-            origin_server_ts: ts,
-            content: crate::json!({ "topic": id }),
-            auth_events: alloc::vec!["$create".to_string(), join.to_string(), "$pl".to_string()],
-            ..Default::default()
-        };
-        let conflicted = |bob_ts: u64, admin_ts: u64| {
-            let mut events = HashMap::new();
-            events.insert("$ban_bob".to_string(), ac["$ban_bob"].clone());
-            events.insert(
-                "$bob_topic".to_string(),
-                topic("$bob_topic", "@bob:example.com", "$bob_join", bob_ts),
-            );
-            events.insert(
-                "$admin_topic".to_string(),
-                topic(
-                    "$admin_topic",
-                    "@admin:example.com",
-                    "$admin_join",
-                    admin_ts,
-                ),
-            );
-            events
-        };
-
-        // Bob sorts first (earlier timestamp): his screened delta records the
-        // key before the admin's accepted event lands.
-        let first = conflicted(10, 20);
-        // The hook itself must drop bob and keep the admin.
-        let mut resolved = unconflicted.clone();
-        resolved.insert(
-            (
-                EventType::from(M_ROOM_MEMBER),
-                "@bob:example.com".to_string(),
-            ),
-            "$ban_bob".to_string(),
-        );
-        let mut candidates: Vec<&LeanEvent> = first.values().collect();
-        let dropped = <crate::unstable::v2_1_1::V2_1_1 as Rules>::screen_events(
-            &mut candidates,
-            &resolved,
-            &unconflicted,
-            &ac,
-        );
-        assert!(dropped.iter().any(|e| e.event_id == "$bob_topic"));
-        assert!(candidates.iter().any(|e| e.event_id == "$admin_topic"));
-        assert!(candidates.iter().all(|e| e.event_id != "$bob_topic"));
-        let deltas = deltas_for(
-            crate::unstable::v2_1_1::V2_1_1,
-            &unconflicted,
-            &first,
-            &ac,
-            crate::unstable::v2_1_1::VERSION,
-        );
-        let bob = deltas
-            .iter()
-            .find(|d| d.event_id == "$bob_topic")
-            .expect("screened event must surface a delta");
-        let admin = deltas
-            .iter()
-            .find(|d| d.event_id == "$admin_topic")
-            .expect("surviving event must surface a delta");
-        assert!(!bob.accepted);
-        assert!(admin.accepted);
-        assert!(
-            bob.replaced.is_none(),
-            "bob sorts before the admin, so nothing had replaced the key yet"
-        );
-        let bob_pos = deltas
-            .iter()
-            .position(|d| d.event_id == "$bob_topic")
-            .unwrap();
-        let admin_pos = deltas
-            .iter()
-            .position(|d| d.event_id == "$admin_topic")
-            .unwrap();
-        assert!(
-            bob_pos < admin_pos,
-            "screened delta must keep mainline order"
-        );
-
-        // Flipped timestamps: the admin first, so bob's rejected delta records
-        // the admin's event as the value it would have replaced.
-        let second = conflicted(20, 10);
-        let deltas = deltas_for(
-            crate::unstable::v2_1_1::V2_1_1,
-            &unconflicted,
-            &second,
-            &ac,
-            crate::unstable::v2_1_1::VERSION,
-        );
-        let bob = deltas
-            .iter()
-            .find(|d| d.event_id == "$bob_topic")
-            .expect("screened event must surface a delta");
-        assert_eq!(bob.replaced.as_deref(), Some("$admin_topic"));
-        let bob_pos = deltas
-            .iter()
-            .position(|d| d.event_id == "$bob_topic")
-            .unwrap();
-        let admin_pos = deltas
-            .iter()
-            .position(|d| d.event_id == "$admin_topic")
-            .unwrap();
-        assert!(
-            admin_pos < bob_pos,
-            "screened delta must keep mainline order"
-        );
-
-        // The screen-once main path and the delta path must agree.
-        for conflicted in [&first, &second] {
-            let mut pl_cache = HashMap::new();
-            let main = resolve_iterative_sort_rules(
-                crate::unstable::v2_1_1::V2_1_1,
-                IterativeInputs::new(
-                    &unconflicted,
-                    conflicted,
-                    &ac,
-                    crate::unstable::v2_1_1::VERSION,
-                    &mut pl_cache,
-                    &String::new(),
-                ),
-            );
-            let mut pl_cache = HashMap::new();
-            let (delta_state, _) = resolve_iterative_sort_with_cache_and_deltas_rules(
-                crate::unstable::v2_1_1::V2_1_1,
-                IterativeInputs::new(
-                    &unconflicted,
-                    conflicted,
-                    &ac,
-                    crate::unstable::v2_1_1::VERSION,
-                    &mut pl_cache,
-                    &String::new(),
-                ),
-                ResolveOptions::new(None, None),
-            );
-            assert_eq!(main, delta_state, "main and delta paths must agree");
-        }
-    }
-
-    /// Covers the `let Some(sk) = &ev.state_key else { continue }` guard in the
-    /// delta path: a non-power event with no `state_key` is skipped (no delta,
-    /// no insert) rather than panicking or polluting the resolved state.
-    #[test]
     fn non_power_event_without_state_key_is_skipped() {
         let (unconflicted, ac) = screening_room_fixture();
         let alice_join = member_ev(
@@ -2017,8 +1783,10 @@ mod tests {
     /// `conflicted_events` and `auth_context` (e.g. a malformed/inconsistent
     /// `m.room.power_levels` event that slipped through routing without a
     /// backing entry) must be skipped rather than panicking via `.expect(...)`.
-    #[test]
-    fn power_phase_skips_power_event_missing_from_conflicted_and_auth_context() {
+    /// The power-phase skip guard is generic over the rules type and the
+    /// resolver version, so exercise every supported stable algorithm and the
+    /// experimental rules type whose row uses V2.
+    fn assert_unresolvable_power_event_is_skipped<R: Rules>(rules: R, version: StateResVersion) {
         let malformed_pl: LeanEvent = LeanEvent {
             event_id: "$malformed_pl".into(),
             event_type: "m.room.power_levels".into(),
@@ -2041,7 +1809,7 @@ mod tests {
         let conflicted_keys = crate::FastSet::default();
 
         let mut resolved: SharedState<String, String> = SharedState::new();
-        let mut local_auth_cache = LocalAuthCache::new(crate::unstable::v2_1_1::VERSION);
+        let mut local_auth_cache = LocalAuthCache::new(version);
         let mut pl_cache = HashMap::new();
 
         // Must not panic.
@@ -2051,9 +1819,9 @@ mod tests {
             &auth_context,
             &auth_context,
             &conflicted_events,
-            crate::unstable::v2_1_1::VERSION,
+            version,
             &mut local_auth_cache,
-            crate::unstable::v2_1_1::V2_1_1,
+            rules,
             None,
             &mut pl_cache,
             &conflicted_keys,
@@ -2061,7 +1829,23 @@ mod tests {
 
         assert!(
             resolved.is_empty(),
-            "an unresolvable power event must not contribute to the resolved state"
+            "{version:?} under {}: an unresolvable power event must not contribute to the resolved state",
+            core::any::type_name::<R>()
+        );
+    }
+
+    #[test]
+    fn power_phase_skips_power_event_missing_from_conflicted_and_auth_context() {
+        for version in [
+            StateResVersion::V1,
+            StateResVersion::V2,
+            StateResVersion::V2_1,
+        ] {
+            assert_unresolvable_power_event_is_skipped(Stable, version);
+        }
+        assert_unresolvable_power_event_is_skipped(
+            crate::unstable::msc3389::Msc3389,
+            StateResVersion::V2,
         );
     }
 

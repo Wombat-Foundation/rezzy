@@ -10,16 +10,10 @@
 //! `crate::basespec::room_versions`: each resolver variant derives from its
 //! parent and overrides only its own capabilities.
 //!
-//! The module tree mirrors the resolver / room-version lineage; a child lives
-//! under the node it derives from:
-//!
 //! ```text
 //! unstable/
-//! ├── v2_1_1/            V2.1.1 hardening (room version 12.1), child of stable V2.1
-//! │   └── cdo/           V3 certified causal governance (tk.nutra.cdo.12), child of V2.1.1;
-//! │                      the retired CDO filter is kept as design history
-//! ├── msc4242/           V2.2 State DAGs (child of stable V2.1)
 //! ├── msc4511/           tk.nutra.msc4511.12 checkpoint overlay on v12 (experimental)
+//! ├── msc3389.rs         MSC3389 relation-preserving redaction (v10 base)
 //! ├── room_versions.rs   registry rows for the unstable room versions
 //! └── cli.rs             CLI parsing of the unstable resolver names
 //! ```
@@ -30,20 +24,16 @@
 #[cfg(feature = "cli")]
 mod cli;
 pub mod cuckoo_verify;
-pub mod cygnus;
 pub mod msc3389;
-pub mod msc4242;
 pub mod msc4511;
 pub mod room_versions;
 pub mod semilattice;
-pub mod v2_1_1;
 
 /// Runs `$body` with `$r` bound to the zero-sized [`Rules`](crate::basespec::rules::Rules)
 /// value for `$version`.
 ///
-/// Panics if no rules type implements `$version`. Reject unsupported versions at
-/// the admission boundary before dispatching, so this panic is an invariant
-/// violation rather than input handling.
+/// Panics if `$version` is not a stable version. Experimental room versions are
+/// selected by their own rules type directly, not by resolver version.
 ///
 /// This is the one place a runtime version value is mapped to a rules type; it
 /// belongs to callers at the edge (CLI, tests), never to resolver code.
@@ -51,25 +41,13 @@ pub mod v2_1_1;
 macro_rules! with_rules {
     ($version:expr, $r:ident => $body:expr) => {{
         let __version: $crate::StateResVersion = $version;
-        match __version.name() {
-            "V2_1_1" => {
-                let $r = $crate::unstable::v2_1_1::V2_1_1;
-                $body
-            }
-            "V3" => {
-                let $r = $crate::unstable::v2_1_1::cdo::V3;
-                $body
-            }
-            "V2_2" => {
-                let $r = $crate::unstable::msc4242::V2_2;
-                $body
-            }
-            _ if __version.is_stable() => {
-                let $r = $crate::basespec::rules::Stable;
-                $body
-            }
-            other => panic!("with_rules!: no rules type for resolver version {other}"),
-        }
+        assert!(
+            __version.is_stable(),
+            "with_rules!: no rules type for resolver version {}",
+            __version.name()
+        );
+        let $r = $crate::basespec::rules::Stable;
+        $body
     }};
 }
 

@@ -1,5 +1,5 @@
 use crate::utils;
-use rezzy::{LeanEvent, LocalAuthCache, StateResVersion};
+use rezzy::{LeanEvent, StateResVersion};
 use std::collections::HashMap;
 
 /// Resolves the standard fixture for `version` with fresh caches.
@@ -20,155 +20,6 @@ fn resolve_v(
             &String::new(),
         ),
     ))
-}
-
-/// Like [`resolve_v`], but threads a caller-owned local-auth `cache`.
-fn resolve_v_with_cache(
-    auth_context: &HashMap<String, LeanEvent>,
-    conflicted_events: &HashMap<String, LeanEvent>,
-    version: StateResVersion,
-    cache: &mut LocalAuthCache,
-) -> rezzy::SharedState<String, String> {
-    let mut pl_cache = HashMap::new();
-    rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_with_cache_rules(
-        r,
-        rezzy::IterativeInputs::new(
-            &utils::build_unconflicted_state_test_helper(auth_context),
-            conflicted_events,
-            auth_context,
-            version,
-            &mut pl_cache,
-            &String::new(),
-        ),
-        rezzy::ResolveOptions::new(Some(cache), None),
-    ))
-}
-
-#[test]
-fn test_pathology_duplicate_auth_poisoning() {
-    let path = "tests/fixtures/pathology_data/03-duplicate-auth-poisoning.jsonl";
-    let events = utils::parse_jsonl_dag(path);
-
-    let mut auth_context = HashMap::new();
-    let mut conflicted_events = HashMap::new();
-    for ev in events {
-        // The two competing `@x:X` member events and the poisoned message
-        // are the conflicted set; `m.room.create`/`m.room.power_levels`
-        // stay in the (unconflicted) auth context.
-        if ev.event_type == "m.room.message" || ev.event_type == "m.room.member" {
-            conflicted_events.insert(ev.event_id.clone(), ev.clone());
-        }
-        auth_context.insert(ev.event_id.clone(), ev);
-    }
-
-    // The "poisoning" here is a `m.room.message` event whose `auth_events`
-    // walk reaches `$6Is...` (m.room.create) and `$2CiK...` (m.room.power_levels)
-    // twice, once via each of its two diamond-shaped `prev_events` branches.
-    // Rather than a wall-clock margin (flaky under CI load and not actually
-    // deterministic), assert on the functional/structural claim directly:
-    // V2.1.1's local-auth cache -- which is keyed per distinct event id, so
-    // deduplicated auth-chain walks show up as fewer cache entries -- must
-    // not end up larger than V2.1's for the same DAG, and resolution must
-    // still converge cleanly (both versions produce the same resolved state).
-    let mut cache_v21 = LocalAuthCache::new(StateResVersion::V2_1);
-    let resolved_v21 = resolve_v_with_cache(
-        &auth_context,
-        &conflicted_events,
-        StateResVersion::V2_1,
-        &mut cache_v21,
-    );
-
-    let mut cache_v211 = LocalAuthCache::new(rezzy::unstable::v2_1_1::VERSION);
-    let resolved_v211 = resolve_v_with_cache(
-        &auth_context,
-        &conflicted_events,
-        rezzy::unstable::v2_1_1::VERSION,
-        &mut cache_v211,
-    );
-
-    // The poisoned event doesn't ruin resolution: both versions converge to
-    // the same resolved state.
-    assert_eq!(
-        resolved_v21, resolved_v211,
-        "V2.1 and V2.1.1 must converge to the same resolved state on the \
-         duplicate-auth-poisoning fixture"
-    );
-
-    // `$T0Jg...` and `$Xv8a...` (two competing `m.room.member`/`@x:X` joins
-    // on divergent branches, both auth'd off `$2CiK...`) don't have a valid
-    // `m.room.join_rules` in this minimal fixture, so neither authorizes and
-    // `@x:X`'s membership key legitimately has no winner in either version
-    // -- consistent between versions is still the property under test.
-    let member_key = (
-        rezzy::basespec::event_types::EventType::from("m.room.member"),
-        "@x:X".to_string(),
-    );
-    assert_eq!(
-        resolved_v21.get(&member_key),
-        resolved_v211.get(&member_key),
-        "V2.1 and V2.1.1 must agree on @x:X's membership resolution (or lack \
-         thereof) despite the duplicated auth-chain references"
-    );
-}
-
-#[test]
-fn test_pathology_invite_lock() {
-    let path = "tests/fixtures/pathology_data/02-invite-lock-regression.jsonl";
-    let events = utils::parse_jsonl_dag(path);
-
-    let mut auth_context = HashMap::new();
-    let mut conflicted_events = HashMap::new();
-    for ev in events {
-        let contested_join_rules =
-            ev.event_type == "m.room.join_rules" && matches!(ev.depth, 4 | 5);
-        if ev.sender == "@nexy:B" || contested_join_rules {
-            if contested_join_rules {
-                auth_context.insert(ev.event_id.clone(), ev.clone());
-            }
-            conflicted_events.insert(ev.event_id.clone(), ev);
-        } else {
-            auth_context.insert(ev.event_id.clone(), ev);
-        }
-    }
-
-    // The "invite-lock" regression: a transient `join_rules: invite` on a fork
-    // (depth 4) must NOT lock out @nexy:B, who joined under the *later* public
-    // `join_rules` (depth 5). The resolved join rule is public, so @nexy:B's
-    // join is valid and must be present in the resolved state. (The filter
-    // targets @nexy:B, the fixture's actual join -- the test previously checked
-    // a @user:B that never existed, making it trivially satisfied.)
-    let user_key = (
-        rezzy::basespec::event_types::EventType::from("m.room.member"),
-        "@nexy:B".to_string(),
-    );
-
-    let expected_join_id = "$g9ncvyzCxY7U+znAlCxynnqcyZfM7jkJy140WWkxrbo";
-
-    let resolved_v21 = resolve_v(&auth_context, &conflicted_events, StateResVersion::V2_1);
-    let winning_v21 = resolved_v21.get(&user_key).expect(
-        "V2.1 must keep @nexy:B joined: the later public join_rules wins over the invite lock",
-    );
-    assert_eq!(winning_v21, expected_join_id);
-    let event_v21 = conflicted_events
-        .get(winning_v21)
-        .or_else(|| auth_context.get(winning_v21))
-        .expect("winning event must exist");
-    assert_eq!(event_v21.get_membership(), Some("join"));
-
-    let resolved_v211 = resolve_v(
-        &auth_context,
-        &conflicted_events,
-        rezzy::unstable::v2_1_1::VERSION,
-    );
-    let winning_v211 = resolved_v211
-        .get(&user_key)
-        .expect("V2.1.1 must also keep @nexy:B joined (no hallucinated missing join)");
-    assert_eq!(winning_v211, expected_join_id);
-    let event_v211 = conflicted_events
-        .get(winning_v211)
-        .or_else(|| auth_context.get(winning_v211))
-        .expect("winning event must exist");
-    assert_eq!(event_v211.get_membership(), Some("join"));
 }
 
 fn simulate_federation_lag(
@@ -214,6 +65,51 @@ fn simulate_federation_lag(
         }
     }
     std::time::Duration::from_secs(simulated_latency_secs)
+}
+
+#[test]
+fn test_pathology_invite_lock() {
+    let path = "tests/fixtures/pathology_data/02-invite-lock-regression.jsonl";
+    let events = utils::parse_jsonl_dag(path);
+
+    let mut auth_context = HashMap::new();
+    let mut conflicted_events = HashMap::new();
+    for ev in events {
+        let contested_join_rules =
+            ev.event_type == "m.room.join_rules" && matches!(ev.depth, 4 | 5);
+        if ev.sender == "@nexy:B" || contested_join_rules {
+            if contested_join_rules {
+                auth_context.insert(ev.event_id.clone(), ev.clone());
+            }
+            conflicted_events.insert(ev.event_id.clone(), ev);
+        } else {
+            auth_context.insert(ev.event_id.clone(), ev);
+        }
+    }
+
+    // The "invite-lock" regression: a transient `join_rules: invite` on a fork
+    // (depth 4) must NOT lock out @nexy:B, who joined under the *later* public
+    // `join_rules` (depth 5). The resolved join rule is public, so @nexy:B's
+    // join is valid and must be present in the resolved state. (The filter
+    // targets @nexy:B, the fixture's actual join -- the test previously checked
+    // a @user:B that never existed, making it trivially satisfied.)
+    let user_key = (
+        rezzy::basespec::event_types::EventType::from("m.room.member"),
+        "@nexy:B".to_string(),
+    );
+
+    let expected_join_id = "$g9ncvyzCxY7U+znAlCxynnqcyZfM7jkJy140WWkxrbo";
+
+    let resolved_v21 = resolve_v(&auth_context, &conflicted_events, StateResVersion::V2_1);
+    let winning_v21 = resolved_v21.get(&user_key).expect(
+        "V2.1 must keep @nexy:B joined: the later public join_rules wins over the invite lock",
+    );
+    assert_eq!(winning_v21, expected_join_id);
+    let event_v21 = conflicted_events
+        .get(winning_v21)
+        .or_else(|| auth_context.get(winning_v21))
+        .expect("winning event must exist");
+    assert_eq!(event_v21.get_membership(), Some("join"));
 }
 
 #[test]

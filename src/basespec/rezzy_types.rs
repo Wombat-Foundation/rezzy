@@ -82,34 +82,21 @@ impl<T: Clone + Eq + core::hash::Hash + Ord + AsRef<str>> StateKey for T {}
 /// Selects which state resolution algorithm to use.
 ///
 /// Only [`V1`](Self::V1), [`V2`](Self::V2), and [`V2_1`](Self::V2_1) correspond
-/// to actual Matrix spec / MSC content. [`V2_1_1`](crate::unstable::v2_1_1::V2_1_1) and
-/// [`V2_2`](crate::unstable::msc4242::V2_2) are rezzy-internal designations for hardening beyond
-/// what MSC4297 itself specifies -- MSC4297's text covers only two changes
-/// (starting iterative auth checks from an empty state map, and widening the
-/// full conflicted set to include the conflicted-state subgraph) and
-/// explicitly does not touch the iterative auth checks or event sorting
-/// themselves; it says nothing about CDO, power-phase local-auth fallback
-/// gating, or ban-evasion screening. Those are rezzy's own choices, encoded
-/// as separate variants specifically because they are *not* uniformly part
-/// of stock V2.1:
+/// to actual Matrix spec / MSC content. Experimental room versions live under
+/// [`crate::unstable`] and are selected by their own rules type.
 ///
 /// | Variant | Room Versions | Key Change |
 /// |---------|:---:|---|
 /// | [`V1`](Self::V1) | 1 | Depth-based topological sort, all `m.room.member` events are power events. |
 /// | [`V2`](Self::V2) | 2–11 | Reverse topological power ordering via Kahn's algorithm, mainline sort. |
 /// | [`V2_1`](Self::V2_1) | 12+ ([MSC4297]) | Empty initial state for iterative auth checks; full conflicted set widened to include the conflicted state subgraph. |
-/// | [`V2_1_1`](crate::unstable::v2_1_1::V2_1_1) | — (unstable, rezzy-internal) | Experimental ban-evasion variant: resolved-state screening pass + power-phase local-auth gating, beyond what V2.1/MSC4297 itself specifies. |
-/// | [`V2_2`](crate::unstable::msc4242::V2_2) | — (unstable) | Experimental State DAGs ([MSC4242]) implementation. |
-/// | [`V3`](crate::unstable::v2_1_1::cdo::V3) | `tk.nutra.cdo.12` (unstable) | Experimental Rezzy-specific causal governance. |
 ///
 /// [MSC4297]: https://github.com/matrix-org/matrix-spec-proposals/pull/4297
-/// [MSC4242]: https://github.com/matrix-org/matrix-spec-proposals/pull/4242
 ///
 /// ## Stability
 ///
 /// Only [`V1`](Self::V1), [`V2`](Self::V2) and [`V2_1`](Self::V2_1) are
-/// stable. [`V2_1_1`](crate::unstable::v2_1_1::V2_1_1), [`V2_2`](crate::unstable::msc4242::V2_2) and
-/// [`V3`](crate::unstable::v2_1_1::cdo::V3) are experimental and are not part of any accepted Matrix
+/// stable. Experimental formats are not part of any accepted Matrix
 /// specification. Behavior that can live in its own module is under
 /// [`crate::unstable`]; remaining version-specific branches are tracked in
 /// `docs/tech_debt.md`. See `docs/unstable_room_versions.md` for the status
@@ -229,7 +216,7 @@ impl StateResVersion {
 
     /// Returns `true` for V2.1 and above (MSC4297+).
     ///
-    /// Use this instead of manually matching `V2_1 | V2_1_1 | V2_2`. This is
+    /// Use this instead of manually matching `V2_1`. This is
     /// for behavior defined by MSC4297 and inherited by room versions using
     /// this algorithm. Resolver-specific behavior belongs to the compile-time
     /// [`Rules`](crate::basespec::rules::Rules) implementation.
@@ -4194,14 +4181,6 @@ mod dag_node_rules_tests {
             prev_state: alloc::vec!["$ps:example".into()],
         };
         assert_eq!(node.dag_edges_with_rules::<Stable>(), &["$auth:example"]);
-        assert_eq!(
-            node.dag_edges_with_rules::<crate::unstable::msc4242::V2_2>(),
-            &["$ps:example"]
-        );
-        assert_eq!(
-            node.auth_chain_events_with_rules::<crate::unstable::msc4242::V2_2>(),
-            <&[String]>::default()
-        );
     }
 }
 

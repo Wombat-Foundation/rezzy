@@ -812,7 +812,7 @@ pub fn resolve_parent_states<S: std::hash::BuildHasher>(
 /// # Panics
 ///
 /// Panics if an auth-chain bitmap contains an index absent from its own
-/// graph index, or if `version` is [`rezzy::unstable::v2_1_1::cdo::VERSION`].
+/// graph index.
 #[must_use]
 pub fn partition_and_resolve_state<S1: std::hash::BuildHasher>(
     heads: &[String],
@@ -893,12 +893,11 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     // (and its auth closure). Start from it so each event is cloned once,
     // instead of cloning the conflicted set and then cloning it again when the
     // subgraph is merged in.
-    let mut conflicted_events =
-        if version == StateResVersion::V2_1 || version == rezzy::unstable::v2_1_1::VERSION {
-            rezzy::compute_v2_1_conflicted_subgraph(events_map, conflicted_state_set)
-        } else {
-            HashMap::new()
-        };
+    let mut conflicted_events = if version == StateResVersion::V2_1 {
+        rezzy::compute_v2_1_conflicted_subgraph(events_map, conflicted_state_set)
+    } else {
+        HashMap::new()
+    };
     for id in conflicted_state_set {
         if conflicted_events.contains_key(id) {
             continue;

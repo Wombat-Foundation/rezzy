@@ -257,7 +257,7 @@ mod tests {
         let p = SortPriority {
             power_level: 50,
             event: &evs[0],
-            version: rezzy::unstable::v2_1_1::VERSION,
+            version: StateResVersion::V2_1,
         };
         #[allow(clippy::clone_on_copy)]
         let p2 = p.clone();
@@ -1481,122 +1481,6 @@ mod tests {
     // V2.1. This test guards that the live path stays sound: if someone
     // re-connects the pre-filter, it fails loudly.
     #[test]
-    fn test_cdo_dominator_validity_closed_v2_1_1_keeps_winner() {
-        use rezzy::basespec::event_types::EventType;
-        use rezzy::json;
-
-        let mut ts = 1000u64;
-        let create: LeanEvent = super::admin_create_12_1(ts);
-        ts += 1;
-        let admin_join: LeanEvent = super::admin_join(ts);
-        ts += 1;
-        let pl: LeanEvent = LeanEvent {
-            event_id: "$pl".into(),
-            event_type: "m.room.power_levels".into(),
-            state_key: Some(String::new()),
-            sender: "@admin:x".into(),
-            origin_server_ts: ts,
-            content: json!({
-                "users": { "@admin:x": 100 },
-                "users_default": 0,
-                "state_default": 50,
-                "ban": 50
-            }),
-            auth_events: vec!["$create".into(), "$admin_join".into()],
-            prev_events: vec!["$admin_join".into()],
-            depth: 3,
-            ..Default::default()
-        };
-        ts += 1;
-        let jr: LeanEvent = LeanEvent {
-            event_id: "$jr".into(),
-            event_type: "m.room.join_rules".into(),
-            state_key: Some(String::new()),
-            sender: "@admin:x".into(),
-            origin_server_ts: ts,
-            content: json!({ "join_rule": "public" }),
-            auth_events: vec!["$create".into(), "$admin_join".into(), "$pl".into()],
-            prev_events: vec!["$pl".into()],
-            depth: 4,
-            ..Default::default()
-        };
-
-        let mut auth_context: HashMap<String, LeanEvent> = HashMap::new();
-        for ev in [&create, &admin_join, &pl, &jr] {
-            auth_context.insert(ev.event_id.clone(), ev.clone());
-        }
-        let mut unconflicted: rezzy::PersistentOrdMap<(EventType, String), String> =
-            rezzy::PersistentOrdMap::new();
-        for ev in [&create, &admin_join, &pl, &jr] {
-            let sk = ev.state_key.clone().unwrap_or_default();
-            unconflicted.insert(
-                (EventType::from(ev.event_type.as_str()), sk),
-                ev.event_id.clone(),
-            );
-        }
-
-        let mut evil_ban = super::make_event(
-            "$evil_ban",
-            "m.room.member",
-            Some("@bob:x"),
-            "@mallory:x",
-            json!({ "membership": "ban" }),
-        );
-        evil_ban.origin_server_ts = 2000;
-        evil_ban.power_level = 100;
-        evil_ban.auth_events = vec!["$create".into(), "$admin_join".into(), "$pl".into()];
-        evil_ban.prev_events = vec!["$jr".into()];
-        evil_ban.depth = 5;
-
-        let mut victim_join = super::make_event(
-            "$victim_join",
-            "m.room.member",
-            Some("@bob:x"),
-            "@bob:x",
-            json!({ "membership": "join" }),
-        );
-        victim_join.origin_server_ts = 2100;
-        victim_join.auth_events = vec![
-            "$create".into(),
-            "$admin_join".into(),
-            "$pl".into(),
-            "$jr".into(),
-        ];
-        victim_join.prev_events = vec!["$jr".into()];
-        victim_join.depth = 5;
-
-        let mut conflicted: HashMap<String, LeanEvent> = HashMap::new();
-        conflicted.insert(evil_ban.event_id.clone(), evil_ban);
-        conflicted.insert(victim_join.event_id.clone(), victim_join);
-
-        // NOTE: this test guards the *live* V2.1.1 path. The CDO pre-filter
-        // (which used to drop `$victim_join` on the strength of the auth-invalid
-        // `$evil_ban`) is retired from `prepare_conflicted_and_keys` for exactly
-        // this reason — the dominator-validity gap. Resolution must now reject
-        // `$evil_ban` on auth and keep the join, so V2.1.1 must match V2.1. If
-        // someone re-connects the unsound pre-filter, this test fails loudly.
-        let bob_key = (EventType::from("m.room.member"), "@bob:x".to_string());
-        let r21 = super::resolve_sort(
-            &unconflicted,
-            &conflicted,
-            &auth_context,
-            rezzy::StateResVersion::V2_1,
-        );
-        let r211 = super::resolve_sort(
-            &unconflicted,
-            &conflicted,
-            &auth_context,
-            rezzy::unstable::v2_1_1::VERSION,
-        );
-        assert_eq!(r21.get(&bob_key), Some(&"$victim_join".to_string()));
-        assert_eq!(
-            r211, r21,
-            "V2.1.1 must not diverge: an auth-invalid dominator must not erase a \
-             resolved winner"
-        );
-    }
-
-    #[test]
     fn test_coverage_booster_auth_cases() {
         use rezzy::auth::{check_auth, check_auth_chain, AuthError, RoomState};
         use rezzy::json;
@@ -2160,21 +2044,6 @@ pub(crate) fn admin_create_12_1(origin_server_ts: u64) -> LeanEvent {
         sender: "@admin:x".into(),
         origin_server_ts,
         content: rezzy::json!({ "room_version": "12", "creator": "@admin:x" }),
-        ..Default::default()
-    }
-}
-
-/// The `$admin_join` event used by the `differential_harness` generators.
-pub(crate) fn admin_join(origin_server_ts: u64) -> LeanEvent {
-    LeanEvent {
-        event_id: "$admin_join".into(),
-        event_type: "m.room.member".into(),
-        state_key: Some("@admin:x".into()),
-        sender: "@admin:x".into(),
-        origin_server_ts,
-        prev_events: vec!["$create".into()],
-        auth_events: vec!["$create".into()],
-        depth: 2,
         ..Default::default()
     }
 }
@@ -2796,7 +2665,7 @@ fn route_power_events(
         sort_set,
         &mut power_events,
         &mut non_power_events,
-        rezzy::unstable::v2_1_1::VERSION,
+        StateResVersion::V2_1,
     );
     (power_events, non_power_events)
 }
@@ -2972,10 +2841,6 @@ fn test_types_validate_syntactic() {
         Err("event_id exceeds maximum allowed length of 255 bytes")
     );
     assert_eq!(
-        validate_any(&ev, "12.1"),
-        Err("event_id exceeds maximum allowed length of 255 bytes")
-    );
-    assert_eq!(
         ev.validate_syntactic("not-a-version"),
         Err("unsupported room_version")
     );
@@ -3047,7 +2912,6 @@ fn test_types_validate_syntactic_accepts_historical_sender_localparts(room_versi
 cases!(test_types_validate_syntactic_accepts_historical_sender_localparts:
     v11 = "11",
     v12 = "12",
-    v12_1 = "12.1",
 );
 
 #[test]
@@ -4077,8 +3941,6 @@ fn test_state_res_version_has_join_authorised_via_users_server() {
     assert!(!StateResVersion::V1.has_join_authorised_via_users_server());
     assert!(StateResVersion::V2.has_join_authorised_via_users_server());
     assert!(StateResVersion::V2_1.has_join_authorised_via_users_server());
-    assert!(rezzy::unstable::v2_1_1::VERSION.has_join_authorised_via_users_server());
-    assert!(rezzy::unstable::msc4242::VERSION.has_join_authorised_via_users_server());
 }
 
 /// `apply_authorized_redactions` returns a [`RedactionReport`] that tells the
@@ -5127,10 +4989,8 @@ fn state_resolution_versions_have_json_names() {
         StateResVersion::V1,
         StateResVersion::V2,
         StateResVersion::V2_1,
-        rezzy::unstable::v2_1_1::VERSION,
-        rezzy::unstable::msc4242::VERSION,
     ];
-    let expected = ["V1", "V2", "V2_1", "V2_1_1", "V2_2"];
+    let expected = ["V1", "V2", "V2_1"];
     for (version, expected) in versions.iter().zip(expected) {
         let value = rezzy::JsonValue::from(*version);
         assert_eq!(value.as_str(), Some(expected));
@@ -5219,15 +5079,8 @@ fn test_state_res_version_from_room_version() {
         None,
         "stable lookup must not recognise experimental ids"
     );
-    assert_eq!(
-        rezzy::unstable::room_versions::lookup_any("12.1").map(|spec| spec.resolver),
-        Some(rezzy::unstable::v2_1_1::VERSION)
-    );
-    assert_eq!(
-        rezzy::unstable::room_versions::lookup_any("org.matrix.msc4242.12")
-            .map(|spec| spec.resolver),
-        Some(rezzy::unstable::msc4242::VERSION)
-    );
+    assert!(rezzy::unstable::room_versions::lookup_any("12.1").is_none());
+    assert!(rezzy::unstable::room_versions::lookup_any("org.matrix.msc4242.12").is_none());
     assert_eq!(
         StateResVersion::from_room_version("org.matrix.msc4242"),
         None
@@ -5275,7 +5128,6 @@ fn test_coverage_sweeper_for_unreachable_edges() {
     use rezzy::state::at::StateComputationError;
     use rezzy::state::delta::{reconstruct_state_batch, CompactedCheckpoint};
     use rezzy::unstable::semilattice::resolve_semilattice_fold;
-    use rezzy::unstable::v2_1_1::cdo::filter::is_ancestor;
     use rezzy::StateResVersion;
     use std::collections::{BTreeMap, HashMap};
 
@@ -5285,25 +5137,9 @@ fn test_coverage_sweeper_for_unreachable_edges() {
     assert!(format!("{err_cycle}").contains("Cycle detected"));
     assert!(format!("{err_cb}").contains("Callback error"));
 
-    // Cover cdo::is_ancestor (Public API unused internally)
-    let mut context = HashMap::new();
-    let ev1: LeanEvent<String> = LeanEvent {
-        event_id: "A".to_string(),
-        ..Default::default()
-    };
-    let ev2: LeanEvent<String> = LeanEvent {
-        event_id: "B".to_string(),
-        auth_events: vec!["A".to_string()],
-        ..Default::default()
-    };
-    context.insert("A".to_string(), ev1.clone());
-    context.insert("B".to_string(), ev2.clone());
-    assert!(is_ancestor(&"B".to_string(), &"A".to_string(), &context));
-    assert!(!is_ancestor(&"A".to_string(), &"B".to_string(), &context));
-
     // Cover resolve_semilattice_fold
     let lattice_unconflicted = rezzy::PersistentOrdMap::new();
-    let lattice_conflicted = context.clone();
+    let lattice_conflicted: HashMap<String, LeanEvent> = HashMap::new();
     let lattice_res = resolve_semilattice_fold(
         &lattice_unconflicted,
         &lattice_conflicted,
@@ -6510,478 +6346,6 @@ fn test_msc4297_problem_b_resolve_state_maps_parity() {
 /// 2. `resolve_state_maps` matches `resolve_iterative_sort` (parity).
 /// 3. Both V2 and V2.1 produce valid state (create event present).
 /// 4. V2.1 includes subgraph events that V2 might miss.
-#[test]
-#[allow(clippy::too_many_lines)]
-fn test_performance_and_correctness_dense_bifurcations() {
-    const NUM_FORKS: usize = 8; // K: number of parallel forks
-    const PL_DEPTH: usize = 16; // D: PL chain depth per fork
-    const MEMBERS_PER_FORK: usize = 4; // M: non-power events per fork
-
-    // ── Bootstrap: create room with NUM_FORKS users ──
-    let mut events: Vec<rezzy::LeanEvent> = Vec::new();
-    let mut ts: u64 = 0;
-
-    let users: Vec<String> = (0..NUM_FORKS).map(|i| format!("@user{i}:x")).collect();
-
-    // Create event
-    events.push(rezzy::LeanEvent {
-        event_id: "$create".into(),
-        event_type: "m.room.create".into(),
-        state_key: Some(String::new()),
-        sender: users[0].clone(),
-        origin_server_ts: ts,
-        content: rezzy::json!({"room_version": "12"}),
-        ..Default::default()
-    });
-    ts += 1;
-
-    // User 0 joins
-    events.push(rezzy::LeanEvent {
-        event_id: "$join_0".into(),
-        event_type: "m.room.member".into(),
-        state_key: Some(users[0].clone()),
-        sender: users[0].clone(),
-        origin_server_ts: ts,
-        content: rezzy::json!({"membership": "join"}),
-        auth_events: vec!["$create".into()],
-        ..Default::default()
-    });
-    ts += 1;
-
-    // Initial PL: user0 = 100, all others = 50 (so each fork user can
-    // issue PL changes — the key ingredient for a PL war)
-    let mut users_pl = rezzy::JsonObject::new();
-    for (i, u) in users.iter().enumerate() {
-        users_pl.insert(u.clone(), rezzy::json!(if i == 0 { 100 } else { 50 }));
-    }
-    events.push(rezzy::LeanEvent {
-        event_id: "$pl_root".into(),
-        event_type: "m.room.power_levels".into(),
-        state_key: Some(String::new()),
-        sender: users[0].clone(),
-        origin_server_ts: ts,
-        content: rezzy::json!({"users": users_pl}),
-        auth_events: vec!["$join_0".into()],
-        ..Default::default()
-    });
-    ts += 1;
-
-    // Join rules (public)
-    events.push(rezzy::LeanEvent {
-        event_id: "$jr".into(),
-        event_type: "m.room.join_rules".into(),
-        state_key: Some(String::new()),
-        sender: users[0].clone(),
-        origin_server_ts: ts,
-        content: rezzy::json!({"join_rule": "public"}),
-        auth_events: vec!["$join_0".into(), "$pl_root".into()],
-        ..Default::default()
-    });
-    ts += 1;
-
-    // All other users join
-    for (i, user) in users.iter().enumerate().skip(1) {
-        events.push(rezzy::LeanEvent {
-            event_id: format!("$join_{i}"),
-            event_type: "m.room.member".into(),
-            state_key: Some(user.clone()),
-            sender: user.clone(),
-            origin_server_ts: ts,
-            content: rezzy::json!({"membership": "join"}),
-            auth_events: vec!["$pl_root".into(), "$jr".into()],
-            ..Default::default()
-        });
-        ts += 1;
-    }
-
-    // ── Build K forks, each with D cascading PL changes ──
-    // Each fork k is "owned" by user k, who issues PL changes that
-    // promote/demote other users differently on each fork.
-    let mut fork_state_maps: Vec<
-        rezzy::PersistentOrdMap<(rezzy::basespec::event_types::EventType, String), String>,
-    > = Vec::new();
-
-    for fork in 0..NUM_FORKS {
-        let fork_user = &users[fork];
-        let mut prev_pl_id = "$pl_root".to_string();
-
-        for depth in 0..PL_DEPTH {
-            let ev_id = format!("$pl_f{fork}_d{depth}");
-            // Each level shuffles PLs: user at (fork+depth)%K gets 50+depth,
-            // creating unique PL configurations per fork×depth combo
-            let mut fork_users_pl = rezzy::JsonObject::new();
-            for (i, u) in users.iter().enumerate() {
-                let pl = if i == fork {
-                    50 // fork owner keeps 50
-                } else if i == (fork + depth + 1) % NUM_FORKS {
-                    // Target user gets increasing PL each level
-                    #[allow(clippy::cast_possible_wrap)]
-                    {
-                        (50 + depth as i64).min(99)
-                    }
-                } else {
-                    50
-                };
-                fork_users_pl.insert(u.clone(), rezzy::json!(pl));
-            }
-            // user0 always 100 (room admin)
-            fork_users_pl.insert(users[0].clone(), rezzy::json!(100));
-
-            events.push(rezzy::LeanEvent {
-                event_id: ev_id.clone(),
-                event_type: "m.room.power_levels".into(),
-                state_key: Some(String::new()),
-                sender: fork_user.clone(),
-                origin_server_ts: ts,
-                content: rezzy::json!({"users": fork_users_pl}),
-                auth_events: vec![prev_pl_id.clone(), format!("$join_{fork}")],
-                ..Default::default()
-            });
-            ts += 1;
-            prev_pl_id = ev_id;
-        }
-
-        // Non-power events: membership display-name changes on each fork
-        // These force mainline_sort to walk the full PL chain
-        let extra_users: Vec<String> = (0..MEMBERS_PER_FORK)
-            .map(|m| format!("@extra_f{fork}_m{m}:x"))
-            .collect();
-
-        for (m, extra_user) in extra_users.iter().enumerate() {
-            // Extra user joins (authed against the fork's last PL)
-            let join_id = format!("$mem_f{fork}_m{m}");
-            events.push(rezzy::LeanEvent {
-                event_id: join_id.clone(),
-                event_type: "m.room.member".into(),
-                state_key: Some(extra_user.clone()),
-                sender: extra_user.clone(),
-                origin_server_ts: ts,
-                content: rezzy::json!({"membership": "join"}),
-                auth_events: vec![prev_pl_id.clone(), "$jr".into()],
-                ..Default::default()
-            });
-            ts += 1;
-        }
-
-        // Build state map for this fork
-        let mut state = rezzy::PersistentOrdMap::new();
-        state.insert(
-            (
-                rezzy::basespec::event_types::EventType::from("m.room.create"),
-                String::new(),
-            ),
-            "$create".into(),
-        );
-        state.insert(
-            (
-                rezzy::basespec::event_types::EventType::from("m.room.member"),
-                users[0].clone(),
-            ),
-            "$join_0".into(),
-        );
-        state.insert(
-            (
-                rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
-                String::new(),
-            ),
-            "$jr".into(),
-        );
-        for (i, user) in users.iter().enumerate().skip(1) {
-            state.insert(
-                (
-                    rezzy::basespec::event_types::EventType::from("m.room.member"),
-                    user.clone(),
-                ),
-                format!("$join_{i}"),
-            );
-        }
-        // Fork's final PL
-        state.insert(
-            (
-                rezzy::basespec::event_types::EventType::from("m.room.power_levels"),
-                String::new(),
-            ),
-            prev_pl_id,
-        );
-        // Fork's extra members
-        for (m, extra_user) in extra_users.iter().enumerate() {
-            state.insert(
-                (
-                    rezzy::basespec::event_types::EventType::from("m.room.member"),
-                    extra_user.clone(),
-                ),
-                format!("$mem_f{fork}_m{m}"),
-            );
-        }
-        fork_state_maps.push(state);
-    }
-
-    // ── Build events map ──
-    let events_map = into_events_map(events);
-
-    let total_events = events_map.len();
-    let conflicted_estimate = NUM_FORKS * (PL_DEPTH + MEMBERS_PER_FORK);
-    eprintln!(
-        "Dense bifurcation stress: {NUM_FORKS} forks × {PL_DEPTH} PL depth × \
-         {MEMBERS_PER_FORK} members = {total_events} events, ~{conflicted_estimate} conflicted"
-    );
-
-    // ── Correctness: determinism ──
-    let start = std::time::Instant::now();
-    let resolved_v2 = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2));
-    let dur_v2 = start.elapsed();
-
-    let resolved_v2_again = rezzy::with_rules!(rezzy::StateResVersion::V2, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2));
-    assert_eq!(
-        resolved_v2, resolved_v2_again,
-        "V2 resolution must be deterministic"
-    );
-
-    // ── Correctness: V2.1 ──
-    let start = std::time::Instant::now();
-    let resolved_v2_1 = rezzy::with_rules!(rezzy::StateResVersion::V2_1, r => rezzy::resolve_state_maps_with(r,&fork_state_maps, &events_map, rezzy::StateResVersion::V2_1));
-    let dur_v2_1 = start.elapsed();
-
-    // Both must have create event
-    let create_key = (
-        rezzy::basespec::event_types::EventType::from("m.room.create"),
-        String::new(),
-    );
-    assert!(resolved_v2.contains_key(&create_key), "V2 must have create");
-    assert!(
-        resolved_v2_1.contains_key(&create_key),
-        "V2.1 must have create"
-    );
-
-    // Both must resolve a PL event
-    let pl_key = (
-        rezzy::basespec::event_types::EventType::from("m.room.power_levels"),
-        String::new(),
-    );
-    assert!(
-        resolved_v2.contains_key(&pl_key),
-        "V2 must have power_levels"
-    );
-    assert!(
-        resolved_v2_1.contains_key(&pl_key),
-        "V2.1 must have power_levels"
-    );
-
-    // ── Correctness: V2.1.1 (CDO filtering) ──
-    let start = std::time::Instant::now();
-    let resolved_v2_1_1 = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
-        &fork_state_maps,
-        &events_map,
-        rezzy::unstable::v2_1_1::VERSION,
-    ));
-    let dur_v2_1_1 = start.elapsed();
-
-    assert!(
-        resolved_v2_1_1.contains_key(&create_key),
-        "V2.1.1 must have create"
-    );
-    assert!(
-        resolved_v2_1_1.contains_key(&pl_key),
-        "V2.1.1 must have power_levels"
-    );
-
-    let resolved_v2_1_1_again = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_state_maps_with(r,
-        &fork_state_maps,
-        &events_map,
-        rezzy::unstable::v2_1_1::VERSION,
-    ));
-    assert_eq!(
-        resolved_v2_1_1, resolved_v2_1_1_again,
-        "V2.1.1 must be deterministic"
-    );
-
-    // ── Correctness: resolve_state_maps parity with manual path ──
-    let (unconflicted, conflicted_ids) = rezzy::partition_state_maps(
-        fork_state_maps.iter().map(|m| m.iter()),
-        fork_state_maps.len(),
-    );
-    let mut conflicted_events = conflicted_events_from_ids(&conflicted_ids, &events_map);
-    let subgraph = rezzy::compute_v2_1_conflicted_subgraph(&events_map, &conflicted_ids);
-    let subgraph_size = subgraph.len();
-    for (id, ev) in subgraph {
-        conflicted_events.entry(id).or_insert(ev);
-    }
-    // V2.1 parity
-    let resolved_manual = resolve_sort(
-        &unconflicted,
-        &conflicted_events,
-        &events_map,
-        rezzy::StateResVersion::V2_1,
-    );
-    assert_eq!(
-        resolved_v2_1, resolved_manual,
-        "resolve_state_maps V2.1 must match manual path"
-    );
-    // V2.1.1 parity
-    let resolved_manual_v2_1_1 = resolve_sort(
-        &unconflicted,
-        &conflicted_events,
-        &events_map,
-        rezzy::unstable::v2_1_1::VERSION,
-    );
-    assert_eq!(
-        resolved_v2_1_1, resolved_manual_v2_1_1,
-        "resolve_state_maps V2.1.1 must match manual path"
-    );
-
-    // ── Report ──
-    eprintln!("  V2     resolution: {dur_v2:?}");
-    eprintln!("  V2.1   resolution: {dur_v2_1:?}");
-    eprintln!("  V2.1.1 resolution: {dur_v2_1_1:?}");
-    eprintln!("  Conflicted IDs:    {}", conflicted_ids.len());
-    eprintln!("  Subgraph events:   {subgraph_size}");
-    eprintln!("  V2     state keys: {}", resolved_v2.len());
-    eprintln!("  V2.1   state keys: {}", resolved_v2_1.len());
-    eprintln!("  V2.1.1 state keys: {}", resolved_v2_1_1.len());
-
-    // All versions must agree on unconflicted state
-    assert_eq!(
-        resolved_v2.get(&create_key),
-        resolved_v2_1.get(&create_key),
-        "V2 and V2.1 must agree on create event"
-    );
-    for user in &users {
-        let key = (
-            rezzy::basespec::event_types::EventType::from("m.room.member"),
-            user.clone(),
-        );
-        assert_eq!(
-            resolved_v2.get(&key),
-            resolved_v2_1.get(&key),
-            "V2 and V2.1 must agree on bootstrap member {user}"
-        );
-        assert_eq!(
-            resolved_v2.get(&key),
-            resolved_v2_1_1.get(&key),
-            "V2 and V2.1.1 must agree on bootstrap member {user}"
-        );
-    }
-}
-
-/// Regression coverage for conflicted-key derivation before CDO filtering.
-#[test]
-fn test_conflicted_keys_derived_before_cdo() {
-    use rezzy::basespec::event_types::EventType;
-    use rezzy::unstable::v2_1_1::cdo::filter as cdo;
-    use std::collections::HashMap;
-
-    let events = utils::parse_jsonl_events(
-        r#"
-{"event_id":"$root","type":"m.room.create","state_key":"","sender":"@alice:example.com","depth":1,"origin_server_ts":1000,"prev_events":[],"auth_events":[],"content":{"room_version":"12.1","creator":"@alice:example.com"}}
-{"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:example.com","sender":"@alice:example.com","depth":2,"origin_server_ts":1100,"prev_events":[],"auth_events":["$root"],"content":{"membership":"join"}}
-{"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:example.com","sender":"@bob:example.com","depth":2,"origin_server_ts":1200,"prev_events":[],"auth_events":["$root"],"content":{"membership":"join"}}
-{"event_id":"$pl_ancestor","type":"m.room.power_levels","state_key":"","sender":"@alice:example.com","power_level":100,"depth":3,"origin_server_ts":1300,"prev_events":[],"auth_events":["$root","$alice_join"],"content":{"users":{"@bob:example.com":50},"users_default":0,"events_default":0,"state_default":50,"ban":50}}
-{"event_id":"$alice_bans_bob","type":"m.room.member","state_key":"@bob:example.com","sender":"@alice:example.com","power_level":100,"depth":4,"origin_server_ts":1400,"prev_events":["$pl_ancestor"],"auth_events":["$root","$alice_join","$bob_join","$pl_ancestor"],"content":{"membership":"ban"}}
-{"event_id":"$bob_pl_dominated","type":"m.room.power_levels","state_key":"","sender":"@bob:example.com","power_level":50,"depth":5,"origin_server_ts":1500,"prev_events":["$pl_ancestor"],"auth_events":["$root","$alice_join","$bob_join","$pl_ancestor"],"content":{"users":{"@bob:example.com":50}}}
-{"event_id":"$jr_1","type":"m.room.join_rules","state_key":"","sender":"@alice:example.com","power_level":100,"depth":6,"origin_server_ts":1600,"prev_events":["$pl_ancestor"],"auth_events":["$root","$alice_join","$pl_ancestor"],"content":{"join_rule":"public"}}
-"#,
-    );
-
-    let by_id = into_events_map(events);
-
-    let mut auth = HashMap::new();
-    for id in ["$root", "$alice_join", "$bob_join", "$pl_ancestor"] {
-        auth.insert(id.to_string(), by_id[id].clone());
-    }
-
-    let mut conflicted = HashMap::new();
-    for id in ["$alice_bans_bob", "$bob_pl_dominated", "$jr_1"] {
-        conflicted.insert(id.to_string(), by_id[id].clone());
-    }
-
-    // Verify CDO filter actually drops $bob_pl_dominated when $alice_bans_bob is in conflicted set
-    let cdo_filtered = cdo::apply_cdo_filter(&conflicted, &auth);
-    assert!(cdo_filtered.contains_key("$alice_bans_bob"));
-    assert!(!cdo_filtered.contains_key("$bob_pl_dominated"));
-
-    let unconflicted = [
-        (
-            (EventType::from("m.room.create"), String::new()),
-            "$root".to_string(),
-        ),
-        (
-            (
-                EventType::from("m.room.member"),
-                "@alice:example.com".to_string(),
-            ),
-            "$alice_join".to_string(),
-        ),
-    ]
-    .into_iter()
-    .collect();
-
-    let (resolved, deltas) = resolve_sort_with_deltas(
-        &unconflicted,
-        &conflicted,
-        &auth,
-        rezzy::unstable::v2_1_1::VERSION,
-    );
-
-    // Expected resolved keys: create, alice_join, bob member (ban), join_rules, power_levels.
-    let mut keys: Vec<(String, String)> = resolved
-        .keys()
-        .map(|k| (k.0.as_str().to_string(), k.1.clone()))
-        .collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        vec![
-            ("m.room.create".to_string(), String::new()),
-            ("m.room.join_rules".to_string(), String::new()),
-            (
-                "m.room.member".to_string(),
-                "@alice:example.com".to_string()
-            ),
-            ("m.room.member".to_string(), "@bob:example.com".to_string()),
-            ("m.room.power_levels".to_string(), String::new()),
-        ]
-    );
-
-    // $bob_pl_dominated (bob's power_levels) is dropped by the retained CDO
-    // operator (verified above — a *correct* drop here: @alice genuinely bans
-    // bob, so the dominator is auth-valid). But the live V2.1.1 path no longer
-    // runs the CDO pre-filter (retired from prepare_conflicted_and_keys; see the
-    // dominator-validity soundness note there). So $bob_pl_dominated is now
-    // processed by resolution and correctly REJECTED on auth — a banned user's
-    // power_levels cannot be applied — surfacing as a rejected delta instead of
-    // being absent. It still never wins the key.
-    assert!(!resolved.values().any(|v| v == "$bob_pl_dominated"));
-    assert!(deltas
-        .iter()
-        .any(|d| d.event_id == "$bob_pl_dominated" && !d.accepted));
-
-    // Verify deltas for accepted conflicted events
-    assert!(deltas.iter().any(|d| d.event_id == "$alice_bans_bob"
-        && d.accepted
-        && d.key.0.as_str() == "m.room.member"
-        && d.key.1 == "@bob:example.com"));
-    assert!(deltas
-        .iter()
-        .any(|d| d.event_id == "$jr_1" && d.accepted && d.key.0.as_str() == "m.room.join_rules"));
-
-    // Verify $alice_bans_bob won member state for @bob:example.com
-    assert_eq!(
-        resolved.get(&(
-            EventType::from("m.room.member"),
-            "@bob:example.com".to_string()
-        )),
-        Some(&"$alice_bans_bob".to_string())
-    );
-
-    // $bob_pl_dominated (bob's power_levels, rejected since bob is banned) never
-    // wins (m.room.power_levels, ""); the ancestral $pl_ancestor (routed by
-    // MSC4297) is decided in resolved state instead.
-    assert_eq!(
-        resolved.get(&(EventType::from("m.room.power_levels"), String::new())),
-        Some(&"$pl_ancestor".to_string())
-    );
-}
-
 #[test]
 fn test_soft_fail_and_rejected_state_events_on_linear_chain() {
     use rezzy::{StateUpdate, StreamingInputs};

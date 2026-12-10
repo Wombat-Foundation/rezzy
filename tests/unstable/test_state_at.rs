@@ -78,14 +78,15 @@ fn test_resolve_merge_fast_path_hashed_mismatch() {
         r#"{"event_id":"topic_event","type":"m.room.topic","state_key":"","sender":"@evil:example.com","depth":3,"content":{"topic":"Evil Topic"},"prev_events":["create_event"],"auth_events":["create_event"],"origin_server_ts":3000}"#,
     ]);
 
-    let mut global_auth_cache = LocalAuthCache::new(rezzy::unstable::v2_1_1::VERSION);
+    let version = rezzy::StateResVersion::V2;
+    let mut global_auth_cache = LocalAuthCache::new(version);
     let prev_states = vec![hs1, hs2];
 
-    let merged = rezzy::with_rules!(rezzy::unstable::v2_1_1::VERSION, r => rezzy::resolve_merge_fast_path_hashed_with(r,
+    let merged = rezzy::with_rules!(version, r => rezzy::resolve_merge_fast_path_hashed_with(r,
         &prev_states,
         &events_map,
         &mut global_auth_cache,
-        rezzy::unstable::v2_1_1::VERSION,
+        version,
         &String::new(),
     ));
 

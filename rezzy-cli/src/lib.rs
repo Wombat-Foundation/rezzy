@@ -377,12 +377,6 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         Some(v) => v,
         None => detect_version(&raw_events, args.debug)?,
     };
-    if version.name() == rezzy::unstable::v2_1_1::cdo::VERSION.name() {
-        bail_code!(
-            error::ErrorCode::UnsupportedVersion,
-            "V3 needs verified admissions and resolve_v3; the CLI cannot resolve it"
-        );
-    }
     // Needed up front (not discovered mid-loop below, since `raw_events`
     // isn't guaranteed to have `m.room.create` first) for
     // `validate_syntactic`'s version-string-sensitive checks. Absent
@@ -650,7 +644,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         m
     };
 
-    if version != rezzy::StateResVersion::V2_1 && version != rezzy::unstable::v2_1_1::VERSION {
+    if version != rezzy::StateResVersion::V2_1 {
         apply_global_power_levels(&mut events_map, &creator_user_id, version);
     }
 

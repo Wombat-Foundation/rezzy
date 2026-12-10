@@ -157,7 +157,7 @@ fn resolve_full(events: &[LeanEvent], version: StateResVersion) -> ResolvedState
     }
 
     // Add conflicted state subgraph (MSC4297 / v2.1+)
-    if version == StateResVersion::V2_1 || version == rezzy::unstable::v2_1_1::VERSION {
+    if version == StateResVersion::V2_1 {
         let subgraph = rezzy::compute_v2_1_conflicted_subgraph(&events_map, &conflicted_state_set);
         for (id, ev) in subgraph {
             conflicted_events.insert(id, ev);
@@ -238,21 +238,14 @@ fn load_pathology_fixture(jsonl_filename: &str) -> (Vec<LeanEvent>, EventMap) {
 
 fn resolve_pathology(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
     let (events, map) = load_pathology_fixture(jsonl_filename);
-    let resolved = resolve_full(&events, rezzy::unstable::v2_1_1::VERSION);
+    let resolved = resolve_full(&events, StateResVersion::V2_1);
     (resolved, map)
 }
 
 fn assert_benign_convergence(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
     let (events, map) = load_pathology_fixture(jsonl_filename);
-
     let resolved_v2_1 = resolve_full(&events, StateResVersion::V2_1);
-    let resolved_v2_1_1 = resolve_full(&events, rezzy::unstable::v2_1_1::VERSION);
-
-    assert_eq!(
-        resolved_v2_1_1, resolved_v2_1,
-        "Causal Domination pre-filter violated Benign Convergence parity for {jsonl_filename}"
-    );
-    (resolved_v2_1_1, map)
+    (resolved_v2_1, map)
 }
 
 /// Runs [`assert_benign_convergence`] and additionally asserts the shared
@@ -342,7 +335,6 @@ fn test_dueling_admins_backdated_kick(version: StateResVersion) {
 cases!(test_dueling_admins_backdated_kick:
     v2 = StateResVersion::V2,
     v2_1 = StateResVersion::V2_1,
-    v2_1_1 = rezzy::unstable::v2_1_1::VERSION,
 );
 
 #[test]
@@ -576,15 +568,14 @@ fn test_anomaly_18_unauthorized_admin_amplification() {
 /// in her own `auth_events`) bans the troll. Neither branch is an ancestor
 /// of the other.
 ///
-/// `is_demotion()` is `true` for *any* `m.room.power_levels` event -- it
-/// doesn't check whether the event actually demotes anyone -- so CDO's
-/// pre-fix domination check saw `$pl_demote_priya` (independent branch,
+/// `is_demotion()` was `true` for *any* `m.room.power_levels` event -- it
+/// doesn't check whether the event actually demotes anyone -- so the retired
+/// Causal Domination pre-filter saw `$pl_demote_priya` (independent branch,
 /// admin action) structurally "restricting" Priya's sender on *every* one
 /// of her conflicted events, including the ban, and dropped it outright.
 /// Priya's ban was authorized against a PL grant that predates and is
 /// causally unrelated to her later demotion; the demotion must not
-/// retroactively evaporate it. See `sender_has_pre_demotion_pl` in
-/// `src/unstable/v2_1_1/cdo/filter.rs`.
+/// retroactively evaporate it.
 #[test]
 fn test_anomaly_19_demoted_but_still_authorized() {
     let (resolved, map) = assert_benign_convergence("19_demoted_but_still_authorized.jsonl");

@@ -48,6 +48,5 @@ mod test_restricted_joins;
 mod test_sanity;
 mod test_state_at;
 mod test_tombstone;
-mod test_traversal;
 mod test_utils;
 mod test_v2_power_events;
