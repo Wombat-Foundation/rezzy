@@ -48,7 +48,7 @@
 
 use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{
-    EventContent, EventId, EventProvider, LeanEvent, StateKey, StateResVersion,
+    DagNode, EventContent, EventId, EventProvider, LeanEvent, StateKey, StateResVersion,
 };
 use crate::resolve::reachability::RangePrefilterReachability;
 use crate::state::at::SharedState;
@@ -189,7 +189,7 @@ where
 {
     let (auth_cache, mainline_cache) = match caches {
         Some(caches) => {
-            let rules_type = core::any::type_name::<R>();
+            let rules_type = Some(core::any::TypeId::of::<R>());
             if caches.mainline_rules != rules_type {
                 caches.mainline_cache.clear();
                 caches.mainline_rules = rules_type;
@@ -493,7 +493,7 @@ where
 pub struct ForkResolveCaches<Id, C, K = alloc::string::String> {
     auth_cache: crate::state::at::LocalAuthCache<Id, C, K>,
     mainline_cache: crate::FastMap<Id, Option<Id>>,
-    mainline_rules: &'static str,
+    mainline_rules: Option<core::any::TypeId>,
 }
 
 impl<Id, C, K> ForkResolveCaches<Id, C, K> {
@@ -503,7 +503,7 @@ impl<Id, C, K> ForkResolveCaches<Id, C, K> {
         Self {
             auth_cache: crate::state::at::LocalAuthCache::new(version),
             mainline_cache: crate::FastMap::default(),
-            mainline_rules: "",
+            mainline_rules: None,
         }
     }
 }
@@ -728,7 +728,7 @@ where
                 |id, with_auth| {
                     event_context.get(id).map(|ev| {
                         let auth = if with_auth {
-                            ev.auth_events.clone()
+                            ev.auth_chain_events_with_rules::<R>().to_vec()
                         } else {
                             Vec::new()
                         };
@@ -779,12 +779,67 @@ where
 /// Computes the exact state mutations needed to update the selected input
 /// state map to the result of resolving `state_maps`.
 ///
-/// Rules-generic state-diff entry point.
+/// This is the incremental handoff API for callers that already persist the
+/// predecessor state elsewhere (for example, in a HAMT). The baseline is
+/// explicit by index and is never inferred from map allocation identity or
+/// iteration order.
+///
+/// The returned [`StateDiff`] contains final state changes only:
+/// additions, removals, and replacements. It does not contain the
+/// per-event auth-processing trace exposed by
+/// [`crate::resolve_iterative_sort_with_deltas`].
+///
+/// This function does not change the existing [`resolve_state_maps`] return
+/// type. Rezzy still materializes the resolved `SharedState` internally in
+/// order to perform resolution; this API avoids making callers retain or
+/// rebuild that full map at the persistence boundary. Because the baseline is
+/// an input fork, the diff examines keys from genuinely conflicted state-key
+/// slots together with supplemental auth-difference and subgraph candidates.
+/// Supplemental candidates can introduce keys absent from every input map;
+/// the returned diff still contains only keys whose value differs between
+/// the selected baseline and the resolved state.
+///
+/// `empty_key` is passed explicitly because [`StateKey`] does not require a
+/// default value. It is used for state events whose `state_key` is absent.
 ///
 /// # Panics
 ///
 /// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
 /// is missing from `event_context`, or if an unconflicted state or auth-chain
+/// event needed for the auth difference is missing.
+///
+#[must_use]
+pub fn resolve_state_maps_diff<Id, C, S, K>(
+    base_state_index: usize,
+    state_maps: &[SharedState<Id, K>],
+    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
+    version: StateResVersion,
+    empty_key: &K,
+) -> StateDiff<Id, K>
+where
+    Id: EventId,
+    C: EventContent + Clone,
+    S: core::hash::BuildHasher,
+    K: StateKey,
+    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
+{
+    resolve_state_maps_diff_with(
+        crate::basespec::rules::Stable,
+        base_state_index,
+        state_maps,
+        event_context,
+        version,
+        empty_key,
+    )
+}
+
+/// Rules-generic form of [`resolve_state_maps_diff`].
+///
+/// # Panics
+///
+/// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
+/// is missing from `event_context`, if `version` is not admitted by `rules` or
+/// requires a dedicated resolver, or if an unconflicted state or auth-chain
 /// event needed for the auth difference is missing.
 #[must_use]
 pub fn resolve_state_maps_diff_with<R: crate::basespec::rules::Rules, Id, C, S, K>(
@@ -904,7 +959,7 @@ where
 /// `fetched_events` and caching each event found through the provider.
 /// Returns the first unconflicted state or auth-chain event the provider
 /// cannot supply.
-fn lazy_auth_difference<Id, C>(
+fn lazy_auth_difference<R, Id, C>(
     unconflicted_state: &SharedState<Id>,
     state_maps: &[SharedState<Id>],
     conflicted_ids: &[Id],
@@ -912,6 +967,7 @@ fn lazy_auth_difference<Id, C>(
     fetched_events: &mut HashMap<Id, LeanEvent<Id, C>>,
 ) -> Result<Vec<Id>, Id>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     C: EventContent + Clone,
 {
@@ -926,11 +982,15 @@ where
                 (depth, if with_auth { auth.clone() } else { Vec::new() })
             };
             if let Some(ev) = fetched_events.get(id) {
-                return Some(pick(ev.depth, &ev.auth_events));
+                return Some(pick(
+                    ev.depth,
+                    &ev.auth_chain_events_with_rules::<R>().to_vec(),
+                ));
             }
             let ev = provider.get_event(id)?;
+            let auth = ev.auth_chain_events_with_rules::<R>().to_vec();
             fetched_events.insert(id.clone(), ev.clone());
-            Some(pick(ev.depth, &ev.auth_events))
+            Some(pick(ev.depth, &auth))
         },
     )
 }
@@ -999,7 +1059,8 @@ fn insert_subgraph_events<Id: EventId, C: Clone>(
 /// Panics if `state_maps` is empty, if a conflicted event ID from the state
 /// maps is not found via the provider, or if an unconflicted state or
 /// auth-chain event needed to compute the auth difference is missing. Also
-/// panics for V3 when distinct input maps require iterative resolution.
+/// panics if `version` is not admitted by the selected rules or requires a
+/// dedicated resolver, even when the input maps are identical.
 ///
 /// [`EventProvider`]: crate::basespec::rezzy_types::EventProvider
 #[must_use]
@@ -1029,7 +1090,8 @@ where
 /// Panics if `state_maps` is empty, if a conflicted event ID from the state
 /// maps is not found via the provider, or if an unconflicted state or
 /// auth-chain event needed to compute the auth difference is missing. Also
-/// panics for V3 when distinct input maps require iterative resolution.
+/// panics if `version` is not admitted by the selected rules, even when the
+/// input maps are identical.
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn resolve_state_maps_lazy_with_diff_with<R, Id, C, P>(
@@ -1096,7 +1158,7 @@ where
     } else {
         match precomputed_auth_diff {
             Some(auth_diff) => auth_diff.into_iter().collect(),
-            None => lazy_auth_difference(
+            None => lazy_auth_difference::<R, _, _>(
                 &unconflicted_state,
                 state_maps,
                 &conflicted_ids,
@@ -1122,7 +1184,7 @@ where
     // candidate auth chains in either mode, reusing events fetched above.
     let mut auth_queue: alloc::collections::VecDeque<Id> = alloc::collections::VecDeque::new();
     for ev in conflicted_events.values() {
-        for aid in &ev.auth_events {
+        for aid in ev.auth_chain_events_with_rules::<R>() {
             if !conflicted_events.contains_key(aid) {
                 auth_queue.push_back(aid.clone());
             }
@@ -1139,7 +1201,7 @@ where
         {
             fetched_events.insert(aid.clone(), ev.clone());
             auth_context.insert(aid, ev.clone());
-            for parent_id in &ev.auth_events {
+            for parent_id in ev.auth_chain_events_with_rules::<R>() {
                 if !auth_context.contains_key(parent_id)
                     && !conflicted_events.contains_key(parent_id)
                 {

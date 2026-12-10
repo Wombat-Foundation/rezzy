@@ -174,7 +174,8 @@ fn walk_to_resolved<'a>(
     }
 }
 
-fn run_streaming(
+fn run_streaming<R: rezzy::basespec::rules::Rules>(
+    rules: R,
     target_refs: &[&String],
     lean_events: &HashMap<String, LeanEvent>,
     version: StateResVersion,
@@ -234,14 +235,17 @@ fn run_streaming(
             }
         }
     };
-    let completed = rezzy::with_rules!(
+    let completed = rezzy::StreamingInputs::with_rules(
+        rules,
+        target_refs,
+        lean_events,
         version,
-        r => rezzy::StreamingInputs::with_rules(r, target_refs, lean_events, version, &String::new())
-            .try_compute_optimized(|id, update| -> Result<(), core::convert::Infallible> {
-                on_target(id, update);
-                Ok(())
-            })
+        &String::new(),
     )
+    .try_compute_optimized(|id, update| -> Result<(), core::convert::Infallible> {
+        on_target(id, update);
+        Ok(())
+    })
     .is_ok();
 
     (resolved_state_at, completed)
@@ -250,7 +254,8 @@ fn run_streaming(
 /// Cross-checks each requested merge event's two-parent states against
 /// `rezzy::resolve_state_maps` (an independent implementation) to see
 /// whether it agrees with what the streaming path picked for that merge.
-fn cross_check_merges(
+fn cross_check_merges<R: rezzy::basespec::rules::Rules>(
+    rules: R,
     check_ids: &[String],
     check_users: &[String],
     lean_events: &HashMap<String, LeanEvent>,
@@ -312,7 +317,7 @@ fn cross_check_merges(
             println!("  skipping: parent state references unknown event {missing}");
             continue;
         }
-        let resolved = rezzy::with_rules!(version, r => rezzy::resolve_state_maps_with(r,&parent_maps, lean_events, version));
+        let resolved = rezzy::resolve_state_maps_with(rules, &parent_maps, lean_events, version);
         let jr = resolved.get(&(
             rezzy::basespec::event_types::EventType::from("m.room.join_rules"),
             String::new(),
@@ -389,6 +394,33 @@ fn print_tip_state(
     }
 }
 
+fn run_report<R: rezzy::basespec::rules::Rules>(
+    rules: R,
+    target_refs: &[&String],
+    lean_events: &HashMap<String, LeanEvent>,
+    check_users: &[String],
+    check_merges: &[String],
+    trace: bool,
+    version: StateResVersion,
+) -> Option<HashMap<String, StateMap>> {
+    let (resolved_state_at, completed) =
+        run_streaming(rules, target_refs, lean_events, version, check_users, trace);
+    eprintln!("compute_state_at_streaming_optimized completed = {completed}");
+    if !completed {
+        eprintln!("traversal detected cycle / uncompleted; stopping before derived reporting");
+        return None;
+    }
+    cross_check_merges(
+        rules,
+        check_merges,
+        check_users,
+        lean_events,
+        &resolved_state_at,
+        version,
+    );
+    Some(resolved_state_at)
+}
+
 fn main() {
     let path = std::env::args()
         .nth(1)
@@ -403,12 +435,11 @@ fn main() {
         room_version
     };
     eprintln!("room_version = {room_version:?}");
-    let Some(version) =
-        rezzy::unstable::room_versions::lookup_any(&room_version).map(|spec| spec.resolver)
-    else {
+    let Some(spec) = rezzy::unstable::room_versions::lookup_any(&room_version) else {
         eprintln!("unsupported room version: {room_version}");
         return;
     };
+    let version = spec.resolver;
 
     let heads = forward_extremities(&metas);
     eprintln!("forward extremities ({}): {:?}", heads.len(), heads);
@@ -426,22 +457,30 @@ fn main() {
     let check_users = env_id_list("CHECK_USERS");
     let check_merges = env_id_list("CHECK_MERGES");
 
-    let (resolved_state_at, completed) =
-        run_streaming(&target_refs, &lean_events, version, &check_users, trace);
-    eprintln!("compute_state_at_streaming_optimized completed = {completed}");
-
-    if !completed {
-        eprintln!("traversal detected cycle / uncompleted; stopping before derived reporting");
+    let resolved_state_at = if room_version == rezzy::unstable::msc3389::VERSION {
+        run_report(
+            rezzy::unstable::msc3389::Msc3389,
+            &target_refs,
+            &lean_events,
+            &check_users,
+            &check_merges,
+            trace,
+            version,
+        )
+    } else {
+        run_report(
+            rezzy::basespec::rules::Stable,
+            &target_refs,
+            &lean_events,
+            &check_users,
+            &check_merges,
+            trace,
+            version,
+        )
+    };
+    let Some(resolved_state_at) = resolved_state_at else {
         return;
-    }
-
-    cross_check_merges(
-        &check_merges,
-        &check_users,
-        &lean_events,
-        &resolved_state_at,
-        version,
-    );
+    };
     print_tip_state(
         &heads,
         &check_users,

@@ -70,7 +70,7 @@ pub type LocalAuthCacheMap<Id, C, K> = BTreeMap<(EventType, K), LocalAuthEntry<I
 pub struct LocalAuthCache<Id = String, C = crate::json::Value, K = String> {
     pub version: StateResVersion,
     /// Rules type that produced the cached auth entries.
-    pub rules_type: &'static str,
+    pub rules_type: Option<core::any::TypeId>,
     pub map: crate::HashMap<Id, LocalAuthCacheMap<Id, C, K>>,
 }
 
@@ -80,7 +80,7 @@ impl<Id, C, K> LocalAuthCache<Id, C, K> {
     pub fn new(version: StateResVersion) -> Self {
         Self {
             version,
-            rules_type: "",
+            rules_type: None,
             map: crate::HashMap::default(),
         }
     }
@@ -217,7 +217,14 @@ where
         candidate_event_type: &ev.event_type,
     };
 
-    crate::auth::check_auth_with_rules::<R, _>(ev, &overlay, version, None).is_ok()
+    crate::auth::check_auth_with_overlays_with_rules::<R, _>(
+        ev,
+        &overlay,
+        version,
+        None,
+        R::implemented_overlays(),
+    )
+    .is_ok()
 }
 
 /// Merges an event into a local auth map if it is an auth event (e.g. power levels, join rules).
@@ -266,7 +273,7 @@ where
     S2: BuildHasher,
     K: Clone + Ord + AsRef<str>,
 {
-    let rules_type = core::any::type_name::<R>();
+    let rules_type = Some(core::any::TypeId::of::<R>());
     if cache.rules_type != rules_type {
         cache.map.clear();
         cache.rules_type = rules_type;
@@ -281,7 +288,7 @@ where
 
     let mut local_auth: BTreeMap<(EventType, K), LocalAuthEntry<Id, C, K>> = BTreeMap::new();
     let mut queue = alloc::collections::VecDeque::new();
-    for aid in &event.auth_events {
+    for aid in event.auth_chain_events_with_rules::<R>() {
         queue.push_back((aid, 1));
     }
     // Membership-only dedup; do NOT iterate (foldhash seed is per-process,
@@ -296,7 +303,8 @@ where
 
         if let Some(cached_ancestor) = cache.map.get(aid) {
             // The cache only contains the parents of `aid`. We must also insert `aid` itself!
-            if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
+            let cached_event = auth_context.get(aid).or_else(|| conflicted_events.get(aid));
+            if let Some(aev) = cached_event {
                 update_local_auth(&mut local_auth, aev, current_depth);
             }
 
@@ -325,6 +333,17 @@ where
                     }
                 }
             }
+
+            // Rules that walk auth parents cannot rely on a memoized entry:
+            // `cached_ancestor_depth` may intentionally exclude those parents,
+            // so walk them here rather than skipping the subtree.
+            if let Some(next_depth) = R::parent_traversal_depth(current_depth) {
+                if let Some(aev) = cached_event {
+                    for parent_id in aev.auth_chain_events_with_rules::<R>() {
+                        queue.push_back((parent_id, next_depth));
+                    }
+                }
+            }
             continue;
         }
 
@@ -334,7 +353,7 @@ where
             // Whether (and at what depth) the event's own auth parents are
             // enqueued is the version's decision (`Rules::parent_traversal_depth`).
             if let Some(next_depth) = R::parent_traversal_depth(current_depth) {
-                for parent_id in &aev.auth_events {
+                for parent_id in aev.auth_chain_events_with_rules::<R>() {
                     queue.push_back((parent_id, next_depth));
                 }
             }
@@ -582,12 +601,14 @@ impl<'a, Id, C, Q: ?Sized, S, K, R> StreamingInputs<'a, Id, C, Q, S, K, R> {
     }
 }
 
-fn with_target_index<Id, C, Q, S, K, R>(
+fn with_target_index<Id, C, Q, S, K, R, RulesType>(
     target_event_ids: &[&Q],
     events_map: &EventMap<Id, C, K, S>,
+    _rules: RulesType,
     f: impl FnOnce(&DenseIndex<&Id, usize>, &[bool]) -> R,
 ) -> Option<R>
 where
+    RulesType: crate::basespec::rules::Rules,
     Id: EventId + Borrow<Q>,
     Q: ?Sized + Eq + core::hash::Hash + Ord,
     S: BuildHasher,
@@ -609,7 +630,7 @@ where
     }
 
     let target_refs: Vec<&Id> = actual_target_ids.iter().collect();
-    let index = collect_ancestor_short_ids_batch(&target_refs, events_map);
+    let index = collect_ancestor_short_ids_batch::<RulesType, _, _, _, _>(&target_refs, events_map);
 
     let mut is_target = alloc::vec![false; index.len()];
     for tid in &actual_target_ids {
@@ -638,12 +659,16 @@ where
         &self,
         run: impl FnOnce(PipelineRun<'_, Id, C, S, K, R>) -> Result<(), StateComputationError<E>>,
     ) -> Result<(), StateComputationError<E>> {
-        if !R::admits(self.version) || !R::supports_timeline_streaming() {
+        if !R::admits(self.version)
+            || R::has_dedicated_resolver()
+            || !R::supports_timeline_streaming()
+        {
             return Err(StateComputationError::UnsupportedVersion);
         }
         with_target_index(
             self.target_event_ids,
             self.events_map,
+            self.rules,
             |index, is_target| run(PipelineRun::new(self, index, is_target)),
         )
         .unwrap_or(Ok(()))
@@ -1075,11 +1100,12 @@ where
 
 /// Collects all reachable ancestor events across a batch of target events and assigns them
 /// contiguous integer IDs (short IDs) for fast topological processing and array lookups.
-fn collect_ancestor_short_ids_batch<'a, Id, C, S, K>(
+fn collect_ancestor_short_ids_batch<'a, R, Id, C, S, K>(
     target_event_ids: &[&'a Id],
     events_map: &'a EventMap<Id, C, K, S>,
 ) -> DenseIndex<&'a Id, usize>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone,
@@ -1103,7 +1129,7 @@ where
         let Some(ev) = events_map.get(current_id) else {
             continue;
         };
-        for pe in &ev.prev_events {
+        for pe in ev.state_predecessors_with_rules::<R>() {
             if events_map.contains_key(pe) && seen.insert(pe) {
                 index_to_id.push(pe);
                 queue.push(pe);
@@ -1118,11 +1144,12 @@ where
 /// Performs a topological sort of the graph represented by short `usize` indexes.
 /// Performs Kahn's topological sort on the collected ancestor graph.
 /// Returns the events sorted such that parents always appear before their children.
-fn topological_sort_short_ids<Id, C, S, K>(
+fn topological_sort_short_ids<R, Id, C, S, K>(
     index: &DenseIndex<&Id, usize>,
     events_map: &EventMap<Id, C, K, S>,
 ) -> (Vec<usize>, Vec<usize>)
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone,
@@ -1136,12 +1163,13 @@ where
         let Some(ev) = events_map.get(*id) else {
             continue;
         };
-        let mut seen = if ev.prev_events.len() > 1 {
+        let predecessors = ev.state_predecessors_with_rules::<R>();
+        let mut seen = if predecessors.len() > 1 {
             Some(crate::FastSet::default())
         } else {
             None
         };
-        for parent in &ev.prev_events {
+        for parent in predecessors {
             if let Some(parent_idx) = index.index_of(&parent) {
                 // Dedup: only count each parent edge once, even if prev_events has duplicates.
                 if let Some(seen_set) = &mut seen {
@@ -1186,16 +1214,18 @@ struct TopologicalPlan {
 
 /// Sorts the reachable subgraph and returns its live-parent bookkeeping only
 /// when every indexed event was ordered (that is, the graph is acyclic).
-fn checked_topological_plan<Id, C, S, K>(
+fn checked_topological_plan<R, Id, C, S, K>(
     index: &DenseIndex<&Id, usize>,
     events_map: &EventMap<Id, C, K, S>,
 ) -> Option<TopologicalPlan>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone,
 {
-    let (sorted_ancestors, out_degree) = topological_sort_short_ids(index, events_map);
+    let (sorted_ancestors, out_degree) =
+        topological_sort_short_ids::<R, _, _, _, _>(index, events_map);
     (sorted_ancestors.len() == index.len()).then_some(TopologicalPlan {
         sorted_ancestors,
         out_degree,
@@ -1203,16 +1233,18 @@ where
 }
 
 /// [`checked_topological_plan`] mapped onto the streaming error type.
-fn checked_topological_plan_or_cycle<Id, C, S, K, E>(
+fn checked_topological_plan_or_cycle<R, Id, C, S, K, E>(
     index: &DenseIndex<&Id, usize>,
     events_map: &EventMap<Id, C, K, S>,
 ) -> Result<TopologicalPlan, StateComputationError<E>>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone,
 {
-    checked_topological_plan(index, events_map).ok_or(StateComputationError::CycleDetected)
+    checked_topological_plan::<R, _, _, _, _>(index, events_map)
+        .ok_or(StateComputationError::CycleDetected)
 }
 
 /// Allocates the per-traversal caches and per-node state slots shared by the
@@ -1252,12 +1284,13 @@ struct PipelineSetup<Id, C, K, T> {
 
 /// Prepares the topological plan and bookkeeping shared by the streaming
 /// pipelines, failing with [`StateComputationError::CycleDetected`] on a cycle.
-fn prepare_pipeline<Id, C, S, K, T, E>(
+fn prepare_pipeline<R, Id, C, S, K, T, E>(
     index: &DenseIndex<&Id, usize>,
     events_map: &EventMap<Id, C, K, S>,
     version: StateResVersion,
 ) -> Result<PipelineSetup<Id, C, K, T>, StateComputationError<E>>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone + EventContent,
@@ -1266,7 +1299,7 @@ where
     let TopologicalPlan {
         sorted_ancestors,
         out_degree,
-    } = checked_topological_plan_or_cycle(index, events_map)?;
+    } = checked_topological_plan_or_cycle::<R, _, _, _, _, _>(index, events_map)?;
     let PipelineBookkeeping {
         global_auth_cache,
         mainline_cache,
@@ -1374,6 +1407,7 @@ where
             let is_state = ev.state_key.is_some();
             let has_single_parent = prev_states.len() == 1;
 
+            let predecessors = ev.state_predecessors_with_rules::<R>();
             let mut state_before: HashedState<Id, K> = if prev_states.is_empty() {
                 HashedState::new()
             } else if has_single_parent && !is_state {
@@ -1383,12 +1417,11 @@ where
                     on_target(
                         id,
                         StateUpdate::Unchanged {
-                            parent_event_id: ev
-                                .prev_events
+                            parent_event_id: predecessors
                                 .iter()
                                 .find(|pe| exec.index.index_of(pe).is_some())
                                 .expect(
-                                    "has_single_parent implies at least one prev_event is in the index",
+                                    "has_single_parent implies at least one state predecessor is in the index",
                                 ),
                             hash: &parent_state.hash,
                         },
@@ -1460,6 +1493,7 @@ fn prepare_execution<Id, C, S, K, T, E, R>(
     run: PipelineRun<'_, Id, C, S, K, R>,
 ) -> Result<PipelineExecution<'_, Id, C, S, K, T, R>, StateComputationError<E>>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     S: BuildHasher,
     C: Clone + EventContent,
@@ -1479,7 +1513,7 @@ where
         global_auth_cache,
         mainline_cache,
         state_after_map,
-    } = prepare_pipeline::<Id, C, S, K, T, E>(index, events_map, version)?;
+    } = prepare_pipeline::<R, Id, C, S, K, T, E>(index, events_map, version)?;
     Ok(PipelineExecution {
         index,
         is_target,
@@ -1495,7 +1529,9 @@ where
     })
 }
 
-impl<'a, Id, C, S, K, T, R: Copy> PipelineExecution<'a, Id, C, S, K, T, R> {
+impl<'a, Id, C, S, K, T, R: crate::basespec::rules::Rules>
+    PipelineExecution<'a, Id, C, S, K, T, R>
+{
     /// Fetches the node at `idx` and collects its finalized parent states,
     /// applying the `out_degree`/`state_after_map` bookkeeping shared by every
     /// streaming pipeline.
@@ -1511,7 +1547,7 @@ impl<'a, Id, C, S, K, T, R: Copy> PipelineExecution<'a, Id, C, S, K, T, R> {
             .get(id_val)
             .expect("pipeline index contains only events from the event map");
         let prev_states = finalized_parent_states(
-            &ev.prev_events,
+            ev.state_predecessors_with_rules::<R>(),
             self.index,
             &mut self.out_degree,
             &mut self.state_after_map,
@@ -1675,7 +1711,7 @@ where
                     (
                         ev.depth,
                         if with_auth {
-                            ev.auth_events.clone()
+                            ev.auth_chain_events_with_rules::<R>().to_vec()
                         } else {
                             Vec::new()
                         },
@@ -2106,8 +2142,12 @@ where
     S: BuildHasher,
     C: Clone,
 {
-    let index = collect_ancestor_short_ids_batch(targets, events_map);
-    let (sorted, _) = topological_sort_short_ids(&index, events_map);
+    let index = collect_ancestor_short_ids_batch::<crate::basespec::rules::Stable, _, _, _, _>(
+        targets, events_map,
+    );
+    let (sorted, _) = topological_sort_short_ids::<crate::basespec::rules::Stable, _, _, _, _>(
+        &index, events_map,
+    );
     (index, sorted)
 }
 
@@ -2768,6 +2808,17 @@ where
     }
 }
 
+/// Resolve multiple parent states using LtHash-based fast-path detection.
+///
+/// If all parent states are identical (verified by `LtHash` + `ptr_eq` + full equality),
+/// returns the first state directly. Otherwise falls back to full state resolution.
+/// TODO: swap the state payload over to the HAMT-backed structure so this
+/// fast path can reuse more structure across fork-heavy merges.
+///
+/// # Panics
+///
+/// Panics if `prev_states` is empty (at least 2 entries are needed for
+/// meaningful merging) or if `version` is not admitted by `rules`.
 pub fn resolve_merge_fast_path_hashed_with<R, Id, C, S, K>(
     rules: R,
     prev_states: &[HashedState<Id, K>],
@@ -2796,7 +2847,7 @@ where
     resolve_merge_fast_path_hashed_with_cache(prev_states, &mut ctx)
 }
 
-/// Like [`resolve_merge_fast_path_hashed`], but additionally accepts a
+/// Like [`resolve_merge_fast_path_hashed_with`], but additionally accepts a
 /// `mainline_cache` that callers invoking this repeatedly against the same DAG
 /// (e.g. [`PipelineRun::run_optimized`]'s fork-merge loop) can
 /// thread across calls, so `build_mainline`'s BFS-per-call turns into an
@@ -2813,8 +2864,8 @@ where
     for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
 {
     assert!(
-        R::admits(ctx.version),
-        "resolver version is not admitted by the selected rules"
+        R::admits(ctx.version) && !R::has_dedicated_resolver(),
+        "resolver version is not admitted by the selected rules or needs its dedicated resolver"
     );
     let first = &prev_states[0];
 
@@ -3865,7 +3916,10 @@ mod tests {
         let ghost = "ghost".to_string();
         let targets: Vec<&String> = alloc::vec![&ghost];
 
-        let index = collect_ancestor_short_ids_batch(&targets, &events_map);
+        let index = collect_ancestor_short_ids_batch::<crate::basespec::rules::Stable, _, _, _, _>(
+            &targets,
+            &events_map,
+        );
         assert_eq!(
             index.len(),
             1,
@@ -3874,7 +3928,11 @@ mod tests {
         assert!(index.index_of(&&ghost).is_some());
 
         // Must not panic when the topological sort walks an id absent from events_map.
-        let (sorted, out_degree) = topological_sort_short_ids(&index, &events_map);
+        let (sorted, out_degree) =
+            topological_sort_short_ids::<crate::basespec::rules::Stable, _, _, _, _>(
+                &index,
+                &events_map,
+            );
         assert_eq!(sorted.len(), 1);
         assert_eq!(out_degree.len(), 1);
     }

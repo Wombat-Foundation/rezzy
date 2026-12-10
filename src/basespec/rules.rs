@@ -57,7 +57,7 @@ pub struct LocalAuthQuery {
 }
 
 /// Leaf behaviour that differs between resolver versions.
-pub trait Rules: Copy {
+pub trait Rules: Copy + 'static {
     /// Whether `version` is the one these rules implement. Resolver entry
     /// points assert this so a version value can never run under another
     /// version's rules. Stock rules admit exactly the stable versions.

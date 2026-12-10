@@ -60,7 +60,7 @@ where
         Some(cache) => cache,
         None => fallback_cache,
     };
-    let rules_type = core::any::type_name::<R>();
+    let rules_type = Some(core::any::TypeId::of::<R>());
     if local_auth_cache.version != version || local_auth_cache.rules_type != rules_type {
         local_auth_cache.map.clear();
         local_auth_cache.version = version;
@@ -963,6 +963,14 @@ where
     )
 }
 
+/// Panics unless `version` is admitted by `R` and needs no dedicated resolver.
+fn assert_admitted<R: Rules>(version: StateResVersion) {
+    assert!(
+        R::admits(version) && !R::has_dedicated_resolver(),
+        "{version:?} does not run under these rules or needs its dedicated resolver"
+    );
+}
+
 /// Like [`resolve_iterative_sort_with_cache`], but additionally accepts a
 /// `mainline_cache` (nearest `m.room.power_levels` ancestor per event ID) that
 /// callers invoking this repeatedly against the same DAG (e.g. the fork-merge
@@ -974,14 +982,8 @@ where
 /// supplemental events to update working state during authorization.
 ///
 /// # Panics
-/// Panics if `version` is not admitted by the selected rules.
-fn assert_admitted<R: Rules>(version: StateResVersion) {
-    assert!(
-        R::admits(version) && !R::has_dedicated_resolver(),
-        "{version:?} does not run under these rules or needs its dedicated resolver"
-    );
-}
-
+/// Panics if `version` is not admitted by the selected rules, or if the rules
+/// require a dedicated resolver.
 pub(crate) fn resolve_iterative_sort_with_all_caches<
     R: Rules,
     Id: EventId,

@@ -53,7 +53,7 @@ where
     // caller's resolver family. A resolver may also process pre-v12 formats.
     let creator_has_infinite_power = create_ev
         .and_then(|ev| ev.content().get_room_version())
-        .and_then(R::lookup)
+        .and_then(R::lookup_compatible)
         .is_some_and(|spec| spec.rules.creator_infinite_power);
     if creator_has_infinite_power {
         let is_creator = create_ev.is_some_and(|ev| {
@@ -148,7 +148,8 @@ where
     ///
     /// # Panics
     ///
-    /// Will panic if graph invariants are violated during topological sorting
+    /// Panics when `version` is not admitted by `R`. Will also panic if graph
+    /// invariants are violated during topological sorting
     /// (specifically, if the in-degree map lacks an entry for a child event
     /// during the queue processing phase).
     #[must_use]
@@ -161,6 +162,10 @@ where
             version,
             pl_cache,
         } = self;
+        assert!(
+            R::admits(version),
+            "{version:?} is not admitted by the selected sorting rules"
+        );
         pl_cache.clear();
 
         let mut in_degree: FastMap<&Id, usize> = FastMap::default();

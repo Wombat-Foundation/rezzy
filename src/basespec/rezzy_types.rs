@@ -1465,14 +1465,30 @@ mod ingest_room_id_tests {
 
     #[test]
     fn caller_room_id_tag_does_not_replace_required_wire_field() {
+        // No `event_id`: this isolates the missing-wire-`room_id` check from
+        // the separate "v3+ PDUs must omit event_id" rule.
         let pdu = json!({
-            "event_id": "$event",
             "type": "m.room.message",
             "sender": "@alice:example.org",
             "content": {},
             "origin_server_ts": 1,
         });
-        assert!(ingest_events(&[pdu], "11", Some("!room:example.org")).is_err());
+        let error = ingest_events(&[pdu], "11", Some("!room:example.org"))
+            .expect_err("the caller-supplied room id must not satisfy the wire field");
+        assert!(
+            error.contains("room_id"),
+            "diagnostic should name the missing room_id, got: {error}"
+        );
+
+        // Control: supplying the wire field succeeds.
+        let pdu = json!({
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {},
+            "origin_server_ts": 1,
+            "room_id": "!room:example.org",
+        });
+        assert!(ingest_events(&[pdu], "11", None).is_ok());
     }
 }
 

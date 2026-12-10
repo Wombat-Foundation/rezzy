@@ -365,10 +365,36 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     let input_val = load_or_fetch_input_value(args)?;
     let (raw_events, mut heads) = parse_and_extract_heads(input_val, args.debug)?;
 
-    // --check mode: validate input only, suppress state output
+    // Validate a declared wire version before `--state-res` overrides only
+    // the algorithm. A partial export with no create event may still use the
+    // explicit algorithm override and the spec's v1 parsing fallback.
+    let has_create = raw_events
+        .iter()
+        .any(|ev| ev.get("type").and_then(|t| t.as_str()) == Some("m.room.create"));
+    let detected_selection = if has_create {
+        Some(detect_version(&raw_events, args.debug)?)
+    } else {
+        None
+    };
+
+    // --check mode validates the declared version when one exists, but does
+    // not need a create event or resolver selection for partial exports.
     if args.check {
         return Ok(rezzy::json!({ "status": "ok" }));
     }
+
+    let selection = match args.state_res {
+        Some(version) => utils::RoomVersionSelection {
+            version,
+            rules: detected_selection.map_or(utils::RulesSelection::Stable, |s| s.rules),
+        },
+        None => detected_selection.ok_or_else(|| {
+            error::AppError::new(
+                error::ErrorCode::NoCreateEvent,
+                "No m.room.create event found — cannot detect room version. Use --state-res to specify the algorithm manually.",
+            )
+        })?,
+    };
 
     let event_count = raw_events.len();
     let mut room_version: Option<String> = None;
@@ -378,13 +404,6 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     // room_version defaults to "1" per spec.
     let syntactic_room_version =
         utils::detect_room_version_string(&raw_events).unwrap_or_else(|| "1".to_string());
-    let selection = match args.state_res {
-        Some(version) => utils::RoomVersionSelection {
-            version,
-            rules: utils::RulesSelection::for_room_version(&syntactic_room_version),
-        },
-        None => detect_version(&raw_events, args.debug)?,
-    };
     let version = selection.version;
 
     let needs_raw_events = format::needs_raw_events(args);
@@ -735,6 +754,7 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
         auth_chain_ids: &auth_chain_ids,
         auth_graph: &auth_graph,
         version,
+        rules: selection.rules,
         room_version: room_version.as_deref(),
         duration,
         event_count,

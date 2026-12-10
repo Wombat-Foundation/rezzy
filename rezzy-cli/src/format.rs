@@ -18,9 +18,11 @@ use crate::timeline_order::{
     build_key, kahn_order_by, KeyValue, OrderKey, TimelineOrder, DEFAULT_TIE_BREAK,
     MISSING_STREAM_ORDER, SYNAPSE_TIE_BREAK,
 };
-use crate::utils::{epoch_days_to_ymd, resolve_parent_states, ResolvedState, SharedStateMap};
+use crate::utils::{
+    epoch_days_to_ymd, resolve_parent_states_with_rules, ResolvedState, SharedStateMap,
+};
 use crate::{Args, OutputFormat};
-use rezzy::auth::{apply_authorized_redactions_with_state_at, RedactionReport, RoomState};
+use rezzy::auth::{RedactionReport, RoomState};
 use rezzy::basespec::event_types::EventType;
 use rezzy::{resolved_state_entries, LeanEvent, StateResVersion};
 use std::borrow::Borrow;
@@ -48,6 +50,8 @@ pub struct FormattingContext<'a> {
     pub auth_graph: &'a rezzy::auth::roaring::AuthGraph,
     /// State resolution algorithm used.
     pub version: StateResVersion,
+    /// Rules selected from the declared room version.
+    pub rules: crate::utils::RulesSelection,
     /// Room version inferred from the input, if any.
     pub room_version: Option<&'a str>,
     /// Wall-clock time spent resolving.
@@ -282,12 +286,15 @@ pub fn run_hamt_live_walk(ctx: &FormattingContext<'_>) -> HamtLiveWalkOutput {
                     base_state = cached_state.clone();
                 } else {
                     let t = std::time::Instant::now();
-                    let resolved_state = resolve_parent_states(
-                        &parent_states,
-                        ctx.events_map,
-                        ctx.version,
-                        &reachability,
-                        &mut resolve_caches,
+                    let resolved_state = crate::utils::with_selected_rules!(ctx.rules, rules =>
+                        resolve_parent_states_with_rules(
+                            rules,
+                            &parent_states,
+                            ctx.events_map,
+                            ctx.version,
+                            &reachability,
+                            &mut resolve_caches,
+                        )
                     );
                     let elapsed = t.elapsed();
                     fork_count = fork_count.saturating_add(1);
@@ -1099,6 +1106,22 @@ fn render_timeline_chronological(ctx: &FormattingContext<'_>) -> String {
 /// Room state keyed by `(type, state_key)`.
 type State = RoomState<String, rezzy::JsonValue, String>;
 
+fn apply_timeline_redactions_with_rules<'s, R: rezzy::basespec::rules::Rules>(
+    _rules: R,
+    events: &mut [LeanEvent],
+    state_at: impl Fn(&String) -> Option<&'s State>,
+    version: StateResVersion,
+    room_version: &str,
+) -> RedactionReport<String> {
+    rezzy::auth::apply_authorized_redactions_with_state_at_with_rules::<
+        R,
+        String,
+        LeanEvent,
+        String,
+        State,
+    >(events, state_at, version, room_version)
+}
+
 /// Collect events and apply only authorized redactions.
 fn prepare_timeline_events(ctx: &FormattingContext<'_>) -> Vec<LeanEvent> {
     // Owned copy of the events so the authorized redaction pass can mutate the
@@ -1180,9 +1203,8 @@ fn prepare_timeline_events(ctx: &FormattingContext<'_>) -> Vec<LeanEvent> {
                             .collect()
                     })
                     .collect();
-                rezzy::with_rules!(
-                    ctx.version,
-                    r => rezzy::resolve_state_maps_cached_with(
+                crate::utils::with_selected_rules!(ctx.rules, r =>
+                    rezzy::resolve_state_maps_cached_with(
                         r,
                         &parent_maps,
                         ctx.events_map,
@@ -1216,11 +1238,14 @@ fn prepare_timeline_events(ctx: &FormattingContext<'_>) -> Vec<LeanEvent> {
 
     // Apply redactions using per-redaction state at each redaction's prev_events.
     let redaction_report = if sorted_events.iter().any(LeanEvent::is_redaction) {
-        apply_authorized_redactions_with_state_at(
-            &mut sorted_events,
-            |redaction_id| state_at_event.get(redaction_id),
-            ctx.version,
-            room_version,
+        crate::utils::with_selected_rules!(ctx.rules, rules =>
+            apply_timeline_redactions_with_rules(
+                rules,
+                &mut sorted_events,
+                |redaction_id| state_at_event.get(redaction_id),
+                ctx.version,
+                room_version,
+            )
         )
     } else {
         RedactionReport::default()
@@ -1625,6 +1650,7 @@ mod tests {
             auth_chain_ids,
             auth_graph,
             version: StateResVersion::V2,
+            rules: crate::utils::RulesSelection::Stable,
             room_version,
             duration,
             event_count,

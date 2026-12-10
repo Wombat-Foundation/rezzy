@@ -380,15 +380,18 @@ where
     E: EventLike<Id = Id, Content = C>,
     S: StateProvider<Id, C, E>,
 {
-    let id = room_version_str_or_v1(state)?;
-    state
-        .room_version_spec(id)
-        .map(|spec| &spec.rules)
-        .ok_or_else(|| {
-            AuthError::InvalidSyntax(
-                "m.room.create content.room_version is not a recognised room version".into(),
-            )
-        })
+    // An absent `room_version` is the spec-defined v1 default regardless of
+    // the active rules: an overlay ruleset that sees only its own row must
+    // not turn "missing" into "unrecognised".
+    let spec = match validated_room_version_or_v1(state)? {
+        Some(id) => state.room_version_spec(id),
+        None => crate::basespec::room_versions::lookup("1"),
+    };
+    spec.map(|spec| &spec.rules).ok_or_else(|| {
+        AuthError::InvalidSyntax(
+            "m.room.create content.room_version is not a recognised room version".into(),
+        )
+    })
 }
 
 /// Rule capabilities for the declared version, requiring a create event.
