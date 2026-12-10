@@ -3499,6 +3499,7 @@ fn test_ingest_events_verifies_hashes_and_preserves_content() {
         "sender": "@bob:example.com",
         "origin_server_ts": 10,
         "depth": 1,
+        "room_id": "!room:example.com",
         "content": { "body": "spam" }
     });
     let redaction = rezzy::json!({
@@ -3506,6 +3507,7 @@ fn test_ingest_events_verifies_hashes_and_preserves_content() {
         "sender": "@alice:example.com",
         "origin_server_ts": 11,
         "depth": 2,
+        "room_id": "!room:example.com",
         "redacts": "$msg:example.com",
         "content": { "redacts": "$msg:example.com" }
     });
@@ -3546,6 +3548,7 @@ fn test_ingest_events_rejects_explicit_event_id_in_v3_and_later() {
         "type": "m.room.message",
         "sender": "@alice:example.org",
         "origin_server_ts": 1,
+        "room_id": "!room:example.org",
         "content": {"body": "hello"}
     });
     let err = ingest_events(&[pdu], "3", None).unwrap_err();
@@ -3579,10 +3582,10 @@ fn test_coverage_ingest_events_parse_error_aborts_batch() {
 }
 
 /// `ingest_events`'s `room_id` parameter stamps a caller-trusted `RoomId`
-/// onto every event in the batch -- and, critically, does NOT read it from
-/// each PDU's own `room_id` field. A PDU claiming a different `room_id` than
-/// the one the caller passed in must still get the caller's value, not the
-/// PDU's self-reported one: trusting the latter would let a crafted PDU
+/// onto every event in the batch. Each PDU must still carry a wire `room_id`
+/// (v3+ requires it), but its value is ignored: a PDU claiming a different
+/// `room_id` than the one the caller passed in gets the caller's value, not
+/// the PDU's self-reported one. Trusting the latter would let a crafted PDU
 /// assert its way into (or out of) Rule 2.5's foreign-room check.
 #[test]
 fn test_ingest_events_stamps_caller_supplied_room_id_not_the_pdus_own() {
@@ -3601,6 +3604,7 @@ fn test_ingest_events_stamps_caller_supplied_room_id_not_the_pdus_own() {
         "sender": "@bob:example.com",
         "origin_server_ts": 11,
         "depth": 1,
+        "room_id": "!room:example.com",
         "content": { "body": "there" }
     });
 
@@ -3621,6 +3625,7 @@ fn test_ingest_events_stamps_caller_supplied_room_id_not_the_pdus_own() {
         "sender": "@alice:example.com",
         "origin_server_ts": 10,
         "depth": 1,
+        "room_id": "!room:example.com",
         "content": { "body": "hi" }
     });
     let events = ingest_events(&[msg2], "11", None).unwrap();
@@ -3641,6 +3646,7 @@ fn test_ingest_events_does_not_apply_unauthorized_redaction() {
         "sender": "@bob:example.com",
         "origin_server_ts": 10,
         "depth": 1,
+        "room_id": "!room:example.com",
         "content": { "body": "spam" }
     });
     // Mallory (no power, not the target's sender) attempts to redact Bob's message.
@@ -3649,6 +3655,7 @@ fn test_ingest_events_does_not_apply_unauthorized_redaction() {
         "sender": "@mallory:example.com",
         "origin_server_ts": 11,
         "depth": 2,
+        "room_id": "!room:example.com",
         "redacts": "$msg:example.com",
         "content": { "redacts": "$msg:example.com" }
     });
@@ -4392,7 +4399,7 @@ fn test_sorting_coverage() {
         &events_map,
         &auth,
         Some(&create_ev),
-        rezzy::unstable::msc4242::VERSION,
+        rezzy::StateResVersion::V2,
         &mut std::collections::HashMap::new(),
     )
     .sort();
