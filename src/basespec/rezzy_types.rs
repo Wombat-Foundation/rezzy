@@ -1170,18 +1170,21 @@ fn write_redacted_canonical_with_rules<R: crate::basespec::rules::Rules, W: core
         .and_then(Value::as_str)
         .unwrap_or("");
     let preserved_keys = R::preserved_top_level_keys();
-    match R::lookup_compatible(room_version) {
-        Some(spec) => write_redacted_canonical_impl(
-            out,
-            value,
-            R::redaction_rule(spec, event_type),
-            spec_is_v12_or_later(spec),
-            preserved_keys,
-            spec_is_v11_or_later(spec),
-            spec_is_v6_or_later(spec),
-        ),
-        None => Ok(()),
-    }
+    let Some(spec) = R::lookup_compatible(room_version) else {
+        // Fail closed like `redact_json_with_rules`: preserve nothing, but
+        // still emit a canonical empty object rather than zero bytes.
+        out.write_str("{}")?;
+        return Ok(());
+    };
+    write_redacted_canonical_impl(
+        out,
+        value,
+        R::redaction_rule(spec, event_type),
+        spec_is_v12_or_later(spec),
+        preserved_keys,
+        spec_is_v11_or_later(spec),
+        spec_is_v6_or_later(spec),
+    )
 }
 
 #[allow(clippy::fn_params_excessive_bools)]
@@ -4590,6 +4593,12 @@ mod canonical_redacted_json_tests {
             "content": {"membership": "\u{0008}"}
         });
         assert!(canonical_redacted_json(&escaped, "10").contains(r"\b"));
+    }
+
+    #[test]
+    fn canonical_redacted_json_fails_closed_for_unknown_versions() {
+        let event = json!({"type": "m.room.message", "content": {"body": "hi"}});
+        assert_eq!(canonical_redacted_json(&event, "unknown"), "{}");
     }
 
     #[test]

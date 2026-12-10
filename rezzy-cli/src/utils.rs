@@ -35,14 +35,69 @@ pub use rezzy::{
 /// A resolved state shared between events without copying.
 pub type SharedStateMap = std::sync::Arc<ResolvedState>;
 
+/// The zero-sized rules type the CLI monomorphizes for a room version.
+///
+/// Most versions run under the stock [`rezzy::basespec::rules::Stable`] rules.
+/// The one retained experimental format has its own rules type; using the
+/// stock rules for it would reject every event as an unknown room version.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RulesSelection {
+    /// Stock V1/V2/V2.1 rules.
+    Stable,
+    /// MSC3389 relation-preserving redaction rules.
+    Msc3389,
+}
+
+impl RulesSelection {
+    /// Selects the rules type that owns `room_version`'s wire format.
+    #[must_use]
+    pub fn for_room_version(room_version: &str) -> Self {
+        if room_version == rezzy::unstable::msc3389::VERSION {
+            Self::Msc3389
+        } else {
+            Self::Stable
+        }
+    }
+}
+
+/// The resolver version and rules type chosen for one CLI run.
+#[derive(Clone, Copy, Debug)]
+pub struct RoomVersionSelection {
+    /// State-resolution algorithm.
+    pub version: StateResVersion,
+    /// Compile-time rules type that owns the wire format.
+    pub rules: RulesSelection,
+}
+
+/// Binds `$r` to the rules type named by a [`RulesSelection`].
+macro_rules! with_selected_rules {
+    ($selection:expr, $r:ident => $body:expr) => {{
+        match $selection {
+            $crate::utils::RulesSelection::Stable => {
+                let $r = rezzy::basespec::rules::Stable;
+                $body
+            }
+            $crate::utils::RulesSelection::Msc3389 => {
+                let $r = rezzy::unstable::msc3389::Msc3389;
+                $body
+            }
+        }
+    }};
+}
+pub(crate) use with_selected_rules;
+
 /// Parse a room version string.
 ///
 /// # Errors
 ///
 /// Returns an error when the room version is unsupported.
-pub fn parse_room_version(ver: &str) -> Result<StateResVersion, AppError> {
+pub fn parse_room_version(ver: &str) -> Result<RoomVersionSelection, AppError> {
     let spec = rezzy::unstable::room_versions::lookup_any(ver);
-    spec.map(|spec| spec.resolver).ok_or_else(|| {
+    spec.map(|spec| RoomVersionSelection {
+        version: spec.resolver,
+        rules: RulesSelection::for_room_version(ver),
+    })
+    .ok_or_else(|| {
         err!(
             ErrorCode::UnsupportedVersion,
             "Unsupported room version: {ver}"
@@ -77,7 +132,7 @@ pub fn parse_and_validate_with<R: rezzy::basespec::rules::Rules>(
 pub fn detect_version(
     events: &[rezzy::JsonValue],
     debug: bool,
-) -> Result<StateResVersion, AppError> {
+) -> Result<RoomVersionSelection, AppError> {
     let mut saw_create_event = false;
     for ev in events {
         if ev.get(FIELD_TYPE).and_then(|t| t.as_str()) == Some(M_ROOM_CREATE) {
@@ -552,6 +607,37 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
     exact_conflicts: bool,
     debug: bool,
 ) -> (ResolvedState, Vec<String>) {
+    partition_state_maps_with_rules(
+        rezzy::basespec::rules::Stable,
+        heads,
+        events_map,
+        version,
+        exact,
+        exact_conflicts,
+        debug,
+    )
+}
+
+/// Rules-aware state partitioning for wire formats with non-stock auth rules.
+///
+/// # Panics
+///
+/// Panics only if an event index built from `events_map` is missing from that
+/// same map, which cannot happen for a consistent snapshot.
+#[allow(clippy::arithmetic_side_effects, clippy::too_many_lines)]
+#[must_use]
+pub fn partition_state_maps_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S1: std::hash::BuildHasher,
+>(
+    rules: R,
+    heads: &[String],
+    events_map: &HashMap<String, LeanEvent, S1>,
+    version: StateResVersion,
+    exact: bool,
+    exact_conflicts: bool,
+    debug: bool,
+) -> (ResolvedState, Vec<String>) {
     let start = Instant::now();
     let n = events_map.len();
     let head_count = heads.len();
@@ -595,20 +681,17 @@ pub fn partition_state_maps_with<S1: std::hash::BuildHasher>(
         let mut states: Vec<SharedState> = Vec::with_capacity(head_refs.len());
         // A cyclic graph is detected by the caller's own `order.len() != n`
         // check, so a cycle error here is warned about but not fatal.
-        let traversal = rezzy::with_rules!(
+        let traversal = rezzy::StreamingInputs::with_rules(
+            rules,
+            &head_refs,
+            events_map,
             version,
-            r => rezzy::StreamingInputs::with_rules(
-                r,
-                &head_refs,
-                events_map,
-                version,
-                &String::new(),
-            )
-            .try_compute(|_, state| -> Result<(), core::convert::Infallible> {
-                states.push(state);
-                Ok(())
-            })
-        );
+            &String::new(),
+        )
+        .try_compute(|_, state| -> Result<(), core::convert::Infallible> {
+            states.push(state);
+            Ok(())
+        });
         if let Err(err) = traversal {
             eprintln!("[WARN] state-at-event traversal ended early: {err}");
         }
@@ -854,6 +937,38 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     conflicted_state_set: &[String],
     start: Instant,
 ) -> (ResolvedState, std::time::Duration) {
+    rezzy::with_rules!(version, rules => resolve_partitioned_state_with_rules(
+        rules,
+        heads,
+        events_map,
+        version,
+        auth_graph,
+        unconflicted_state,
+        conflicted_state_set,
+        start,
+    ))
+}
+
+/// Resolves partitioned state under explicitly selected room rules.
+///
+/// # Panics
+///
+/// Panics if an auth-chain bitmap references an index absent from its own
+/// graph index.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_partitioned_state_with_rules<
+    R: rezzy::basespec::rules::Rules,
+    S1: std::hash::BuildHasher,
+>(
+    rules: R,
+    heads: &[String],
+    events_map: &HashMap<String, LeanEvent, S1>,
+    version: StateResVersion,
+    auth_graph: &rezzy::auth::roaring::AuthGraph,
+    unconflicted_state: &ResolvedState,
+    conflicted_state_set: &[String],
+    start: Instant,
+) -> (ResolvedState, std::time::Duration) {
     let mut auth_difference = std::collections::HashSet::new();
     if version != StateResVersion::V1 && !heads.is_empty() {
         let mut union = rezzy::bitmap::Bitmap::new();
@@ -914,14 +1029,17 @@ pub fn resolve_partitioned_state<S1: std::hash::BuildHasher>(
     }
 
     let mut pl_cache = HashMap::new();
-    let final_state_map = rezzy::with_rules!(version, r => rezzy::resolve_iterative_sort_rules(r,rezzy::IterativeInputs::new(
-        unconflicted_state,
-        &conflicted_events,
-        events_map,
-        version,
-        &mut pl_cache,
-        &String::new(),
-    )));
+    let final_state_map = rezzy::resolve_iterative_sort_rules(
+        rules,
+        rezzy::IterativeInputs::new(
+            unconflicted_state,
+            &conflicted_events,
+            events_map,
+            version,
+            &mut pl_cache,
+            &String::new(),
+        ),
+    );
 
     let duration = start.elapsed();
     (final_state_map, duration)
@@ -1073,6 +1191,25 @@ mod tests {
 
     fn events_with(extra: &str) -> HashMap<String, LeanEvent> {
         map_from_jsonl(&format!("{CREATE_AND_JOIN}{extra}"))
+    }
+
+    #[test]
+    fn msc3389_selection_is_preserved_through_event_parsing() {
+        let selection =
+            parse_room_version(rezzy::unstable::msc3389::VERSION).expect("MSC3389 is registered");
+        assert_eq!(selection.version, StateResVersion::V2);
+        assert_eq!(selection.rules, RulesSelection::Msc3389);
+
+        let value = rezzy::json!({
+            "event_id": "$message",
+            "type": "m.room.message",
+            "sender": "@alice:example.org",
+            "content": {"body": "hello"}
+        });
+        let parsed = with_selected_rules!(selection.rules, rules =>
+            parse_and_validate_with(rules, &value, rezzy::unstable::msc3389::VERSION)
+        );
+        assert!(parsed.is_ok());
     }
 
     /// A gap in `auth_events` must be reported distinctly from a `prev_events`

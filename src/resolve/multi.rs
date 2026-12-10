@@ -236,6 +236,7 @@ where
 /// `event_auth(id, with_auth)` returns the event's depth and, only when
 /// `with_auth` is set, its auth events; depth-only calls (most of them, for the
 /// unconflicted seeds) can then skip copying the auth list.
+#[allow(clippy::let_and_return)]
 pub(crate) fn auth_difference<Id, K>(
     unconflicted_state: &SharedState<Id, K>,
     state_maps: &[SharedState<Id, K>],
@@ -595,16 +596,6 @@ where
 }
 // jscpd:ignore-end
 
-/// Resolves parent state maps and returns the result with the candidate keys
-/// for diffing: the genuinely conflicted slots plus any auth-difference and
-/// V2.1+ subgraph supplemental events. Versions after V1 also resolve
-/// auth-difference events; unconflicted values take precedence in the final
-/// result.
-///
-/// # Panics
-/// Panics for empty input, a missing conflicted event, a missing unconflicted
-/// state or auth-chain event needed for the auth difference, or an unsupported
-/// V3 resolution request that reaches the iterative resolver.
 struct ResolveOptions<'a, Id, C, K> {
     reachability: Option<&'a crate::resolve::reachability::RangePrefilterReachability<Id>>,
     auth_cache: Option<&'a mut crate::state::at::LocalAuthCache<Id, C, K>>,
@@ -612,6 +603,17 @@ struct ResolveOptions<'a, Id, C, K> {
     precomputed_auth_diff: Option<&'a [Id]>,
 }
 
+/// Resolves parent state maps and returns the result with the candidate keys
+/// for diffing: the genuinely conflicted slots plus any auth-difference and
+/// V2.1+ subgraph supplemental events. Versions after V1 also resolve
+/// auth-difference events; unconflicted values take precedence in the final
+/// result.
+///
+/// # Panics
+/// Panics for empty input, a version not admitted by the selected rules (even
+/// when the input maps are identical), a missing conflicted event, or a
+/// missing unconflicted state or auth-chain event needed for the auth
+/// difference. Versions with a dedicated resolver cannot use this entry point.
 #[allow(clippy::too_many_lines)]
 fn resolve_state_maps_generic<R: crate::basespec::rules::Rules, Id, C, S, K>(
     rules: R,

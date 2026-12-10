@@ -91,7 +91,7 @@ impl Overlays {
     pub const NONE: Self = Self(0);
     /// MSC4511 checkpoint/event-root layer.
     pub const CHECKPOINT: Self = Self(1 << 0);
-    /// MSC00FC Cygnus identity/link-chain layer.
+    /// Reserved for a future identity/link-chain overlay row; Cygnus was removed.
     pub const CYGNUS_IDENTITY: Self = Self(1 << 1);
 
     /// Union of two overlay sets.
@@ -151,7 +151,8 @@ pub struct Rules {
     pub restricted_join: bool,
     /// `join_rule: knock_restricted` is understood (v10+).
     pub knock_restricted: bool,
-    /// Users are opaque principal identifiers (Cygnus).
+    /// Users are opaque principal identifiers. Reserved for a future row; the
+    /// removed Cygnus row was the only implementation that enabled this.
     pub principal_identifiers: bool,
     /// `room_id` must be the create event's reference hash (v12+).
     pub room_id_is_create_hash: bool,

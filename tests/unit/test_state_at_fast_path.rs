@@ -1,4 +1,4 @@
-//! Unstable-only state-at coverage moved out of the stable unit tests.
+//! Stable state-at fast-path coverage.
 
 use crate::utils;
 use rezzy::state::lthash::FromState;

@@ -226,7 +226,7 @@ fn get_membership(resolved: &ResolvedStateMap, map: &EventMap, user_id: &str) ->
 }
 
 /// Loads a `tests/critique_data/<jsonl_filename>` fixture and its event map.
-/// Shared by [`resolve_pathology`] and [`assert_benign_convergence`].
+/// Shared by [`resolve_pathology`] and [`resolve_benign_v2_1`].
 fn load_pathology_fixture(jsonl_filename: &str) -> (Vec<LeanEvent>, EventMap) {
     let absolute_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/critique_data")
@@ -242,18 +242,18 @@ fn resolve_pathology(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
     (resolved, map)
 }
 
-fn assert_benign_convergence(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
+fn resolve_benign_v2_1(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
     let (events, map) = load_pathology_fixture(jsonl_filename);
     let resolved_v2_1 = resolve_full(&events, StateResVersion::V2_1);
     (resolved_v2_1, map)
 }
 
-/// Runs [`assert_benign_convergence`] and additionally asserts the shared
+/// Runs [`resolve_benign_v2_1`] and additionally asserts the shared
 /// baseline that Alice and Bob both resolve to `join`. Returns the resolved
 /// state and event map so callers can layer fixture-specific assertions
 /// (e.g. power levels) on top.
 fn assert_benign_join_pair(jsonl_filename: &str) -> (ResolvedStateMap, EventMap) {
-    let (resolved, map) = assert_benign_convergence(jsonl_filename);
+    let (resolved, map) = resolve_benign_v2_1(jsonl_filename);
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -409,7 +409,7 @@ fn test_anomaly_06b_mod_membership_evaporation() {
 
 #[test]
 fn test_anomaly_06c_zombie_invite_reset() {
-    let (resolved, map) = assert_benign_convergence("06c_zombie_invite_reset.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("06c_zombie_invite_reset.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@admin:example.com"),
         "join"
@@ -423,7 +423,7 @@ fn test_anomaly_06c_zombie_invite_reset() {
 
 #[test]
 fn test_anomaly_07_state_baseline_pollution() {
-    let (resolved, map) = assert_benign_convergence("07_state_baseline_pollution.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("07_state_baseline_pollution.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "leave"
@@ -432,7 +432,7 @@ fn test_anomaly_07_state_baseline_pollution() {
 
 #[test]
 fn test_anomaly_08_problem_b() {
-    let (resolved, map) = assert_benign_convergence("08_problem_b.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("08_problem_b.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -450,7 +450,7 @@ fn test_anomaly_08_problem_b() {
 
 #[test]
 fn test_anomaly_09_moderator_disappearance() {
-    let (resolved, map) = assert_benign_convergence("09_moderator_disappearance.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("09_moderator_disappearance.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -464,7 +464,7 @@ fn test_anomaly_09_moderator_disappearance() {
 
 #[test]
 fn test_anomaly_10_vanishing_timelines() {
-    let (resolved, map) = assert_benign_convergence("10_vanishing_timelines.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("10_vanishing_timelines.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -474,7 +474,7 @@ fn test_anomaly_10_vanishing_timelines() {
 
 #[test]
 fn test_anomaly_11_auth_chain_truncation() {
-    let (resolved, map) = assert_benign_convergence("11_auth_chain_truncation.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("11_auth_chain_truncation.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -484,7 +484,7 @@ fn test_anomaly_11_auth_chain_truncation() {
 
 #[test]
 fn test_anomaly_12_zombie_resurrection() {
-    let (resolved, map) = assert_benign_convergence("12_zombie_resurrection.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("12_zombie_resurrection.jsonl");
     assert_eq!(get_membership(&resolved, &map, "@alice:ServerA"), "join");
     assert_eq!(get_membership(&resolved, &map, "@bob:ServerB"), "join");
     assert_eq!(get_membership(&resolved, &map, "@charlie:ServerA"), "join");
@@ -501,7 +501,7 @@ fn test_anomaly_13_large_cascading_lockout() {
 
 #[test]
 fn test_anomaly_14_state_reset_via_redactions() {
-    let (resolved, map) = assert_benign_convergence("14_state_reset_via_redactions.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("14_state_reset_via_redactions.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "join"
@@ -520,7 +520,7 @@ fn test_anomaly_15_dos_traversal_bfs() {
 
 #[test]
 fn test_anomaly_16_causality_leakage() {
-    let (resolved, map) = assert_benign_convergence("16_causality_leakage.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("16_causality_leakage.jsonl");
     assert_eq!(
         get_membership(&resolved, &map, "@alice:example.com"),
         "leave"
@@ -578,7 +578,7 @@ fn test_anomaly_18_unauthorized_admin_amplification() {
 /// retroactively evaporate it.
 #[test]
 fn test_anomaly_19_demoted_but_still_authorized() {
-    let (resolved, map) = assert_benign_convergence("19_demoted_but_still_authorized.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("19_demoted_but_still_authorized.jsonl");
     // Pin the actual *winning event id*, not just the derived "ban" string.
     // get_user_power_level's return of 0 for Priya below is ambiguous by
     // itself -- it fires identically whether Priya was genuinely demoted to
@@ -629,22 +629,21 @@ fn test_anomaly_19_demoted_but_still_authorized() {
 /// concurrently, he (still citing his PL-50 grant) bans Charlie on another.
 /// Unlike the demotion/lockdown cases, `is_ban_or_kick()`'s domination
 /// check (`state_key == sender`) is already exact rather than a coarse
-/// over-approximation. `assert_benign_convergence` enforces V2.1 == V2.1.1
-/// parity via `resolve_full` on this fixture: both versions agree that Bob is
-/// already banned in the resolved state by the time his own ban of Charlie is
-/// processed, so the latter must not take effect and Charlie's join (against
-/// public `join_rules`) wins. This is the audited-and-closed negative result for
+/// over-approximation. `resolve_benign_v2_1` runs `resolve_full` on this
+/// fixture: V2.1 resolves Bob as already banned by the time his own ban of
+/// Charlie is processed, so the latter must not take effect and Charlie's join
+/// (against public `join_rules`) wins. This is the audited-and-closed negative result for
 /// the ban/kick domination path; cataloged here rather than left as a bare
 /// assertion, the same way the other anomalies are.
 #[test]
 fn test_anomaly_20_concurrent_ban_still_holds() {
-    let (resolved, map) = assert_benign_convergence("20_concurrent_ban_still_holds.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("20_concurrent_ban_still_holds.jsonl");
     assert_eq!(get_membership(&resolved, &map, "@bob:example.com"), "ban");
     assert_eq!(
         get_membership(&resolved, &map, "@charlie:example.com"),
         "join",
         "Bob's own ban is already invalid by the time full resolution reaches it, \
-         so his ban of Charlie must not take effect -- V2.1/V2.1.1 full resolution \
+         so his ban of Charlie must not take effect -- V2.1 full resolution \
          agrees, and Charlie's own join (against public join_rules) wins cleanly"
     );
 }
@@ -656,19 +655,19 @@ fn test_anomaly_20_concurrent_ban_still_holds() {
 /// real, differing `power_level` fields to drive the priority ordering:
 /// Alice (PL 100) kicks Bob (PL 100 admin action) on one branch;
 /// independently, Bob (PL 50, citing his own grant) kicks Dave on another.
-/// Same result expected via `assert_benign_convergence` (V2.1 == V2.1.1
-/// through `resolve_full`): Bob's own kick is already invalid in the
+/// Same result expected via `resolve_benign_v2_1` through `resolve_full`:
+/// Bob's own kick is already invalid in the
 /// resolved state by the time his kick of Dave is processed, so the latter
 /// must not take effect.
 #[test]
 fn test_anomaly_21_concurrent_kick_still_holds() {
-    let (resolved, map) = assert_benign_convergence("21_concurrent_kick_still_holds.jsonl");
+    let (resolved, map) = resolve_benign_v2_1("21_concurrent_kick_still_holds.jsonl");
     assert_eq!(get_membership(&resolved, &map, "@bob:example.com"), "leave");
     assert_eq!(
         get_membership(&resolved, &map, "@dave:example.com"),
         "join",
         "Bob's own kick is already invalid by the time full resolution reaches it, \
-         so his kick of Dave must not take effect -- V2.1/V2.1.1 full resolution agrees"
+         so his kick of Dave must not take effect -- V2.1 full resolution agrees"
     );
 }
 

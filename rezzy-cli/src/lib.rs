@@ -50,7 +50,6 @@ use std::path::PathBuf;
 use std::time::Instant;
 use utils::{
     apply_global_power_levels, detect_version, load_or_fetch_input_value, parse_and_extract_heads,
-    partition_state_maps_with, resolve_partitioned_state,
 };
 
 #[allow(clippy::struct_excessive_bools)]
@@ -373,16 +372,20 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
 
     let event_count = raw_events.len();
     let mut room_version: Option<String> = None;
-    let version = match args.state_res {
-        Some(v) => v,
-        None => detect_version(&raw_events, args.debug)?,
-    };
     // Needed up front (not discovered mid-loop below, since `raw_events`
     // isn't guaranteed to have `m.room.create` first) for
     // `validate_syntactic`'s version-string-sensitive checks. Absent
     // room_version defaults to "1" per spec.
     let syntactic_room_version =
         utils::detect_room_version_string(&raw_events).unwrap_or_else(|| "1".to_string());
+    let selection = match args.state_res {
+        Some(version) => utils::RoomVersionSelection {
+            version,
+            rules: utils::RulesSelection::for_room_version(&syntactic_room_version),
+        },
+        None => detect_version(&raw_events, args.debug)?,
+    };
+    let version = selection.version;
 
     let needs_raw_events = format::needs_raw_events(args);
     let mut raw_map: HashMap<String, rezzy::JsonValue> = if needs_raw_events {
@@ -401,11 +404,13 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
     let mut compatibility_mxids: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
 
     for val in raw_events {
-        let parsed_event = rezzy::with_rules!(version, r => utils::parse_and_validate_with(
-            r,
-            &val,
-            syntactic_room_version.as_str()
-        ));
+        let parsed_event = utils::with_selected_rules!(selection.rules, rules =>
+            utils::parse_and_validate_with(
+                rules,
+                &val,
+                syntactic_room_version.as_str(),
+            )
+        );
         match parsed_event {
             Ok((ev, checked)) => {
                 // A syntactically-invalid-but-parseable event (e.g. a
@@ -636,8 +641,17 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             eprintln!("[progress] building state maps...");
         }
         let t = Instant::now();
-        let m =
-            partition_state_maps_with(&heads, &events_map, version, args.exact, true, args.debug);
+        let m = utils::with_selected_rules!(selection.rules, rules =>
+            utils::partition_state_maps_with_rules(
+                rules,
+                &heads,
+                &events_map,
+                version,
+                args.exact,
+                true,
+                args.debug,
+            )
+        );
         if !args.quiet {
             eprintln!("[progress] state maps built in {:.2?}", t.elapsed());
         }
@@ -665,14 +679,17 @@ pub fn run_cli(args: &Args) -> Result<rezzy::JsonValue, error::AppError> {
             eprintln!("[progress] resolving state...");
         }
         let t = Instant::now();
-        let r = resolve_partitioned_state(
-            &heads,
-            &events_map,
-            version,
-            &auth_graph,
-            &unconflicted_state,
-            &conflicted_state_set,
-            resolve_start,
+        let r = utils::with_selected_rules!(selection.rules, rules =>
+            utils::resolve_partitioned_state_with_rules(
+                rules,
+                &heads,
+                &events_map,
+                version,
+                &auth_graph,
+                &unconflicted_state,
+                &conflicted_state_set,
+                resolve_start,
+            )
         );
         if !args.quiet {
             eprintln!(

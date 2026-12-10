@@ -222,12 +222,7 @@ where
 
 /// Merges an event into a local auth map if it is an auth event (e.g. power levels, join rules).
 /// Ensures that newer auth events replace older ones during chain traversal.
-pub(crate) fn update_local_auth<
-    R: crate::basespec::rules::Rules,
-    Id: Clone + Ord,
-    C: Clone,
-    K: Clone + Ord + AsRef<str>,
->(
+pub(crate) fn update_local_auth<Id: Clone + Ord, C: Clone, K: Clone + Ord + AsRef<str>>(
     local_auth: &mut BTreeMap<(EventType, K), LocalAuthEntry<Id, C, K>>,
     aev: &LeanEvent<Id, C, K>,
     depth: usize,
@@ -246,11 +241,7 @@ pub(crate) fn update_local_auth<
         }
         alloc::collections::btree_map::Entry::Occupied(mut e) => {
             let current = e.get();
-            if depth < current.auth_depth
-                || (depth == current.auth_depth
-                    && R::parent_traversal_depth(0).is_some()
-                    && aev.event_id < current.event.event_id)
-            {
+            if depth < current.auth_depth {
                 e.insert(LocalAuthEntry {
                     event: arc_ev,
                     auth_depth: depth,
@@ -306,7 +297,7 @@ where
         if let Some(cached_ancestor) = cache.map.get(aid) {
             // The cache only contains the parents of `aid`. We must also insert `aid` itself!
             if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
-                update_local_auth::<R, _, _, _>(&mut local_auth, aev, current_depth);
+                update_local_auth(&mut local_auth, aev, current_depth);
             }
 
             // Whether memoized ancestors are merged, and at what depth, is the
@@ -325,11 +316,7 @@ where
                     }
                     alloc::collections::btree_map::Entry::Occupied(mut e) => {
                         let current = e.get();
-                        if total_depth < current.auth_depth
-                            || (total_depth == current.auth_depth
-                                && R::parent_traversal_depth(0).is_some()
-                                && entry.event.event_id < current.event.event_id)
-                        {
+                        if total_depth < current.auth_depth {
                             e.insert(LocalAuthEntry {
                                 event: entry.event.clone(),
                                 auth_depth: total_depth,
@@ -342,7 +329,7 @@ where
         }
 
         if let Some(aev) = auth_context.get(aid).or_else(|| conflicted_events.get(aid)) {
-            update_local_auth::<R, _, _, _>(&mut local_auth, aev, current_depth);
+            update_local_auth(&mut local_auth, aev, current_depth);
 
             // Whether (and at what depth) the event's own auth parents are
             // enqueued is the version's decision (`Rules::parent_traversal_depth`).
@@ -722,7 +709,9 @@ where
     /// # Panics
     ///
     /// Will panic if graph invariants are violated (specifically, if an ancestor event
-    /// present in the reachable subgraph is missing from `events_map` during topological processing).
+    /// present in the reachable subgraph is missing from `events_map` during topological
+    /// processing), or if the selected rules do not admit `version` or support timeline
+    /// streaming.
     pub fn compute(
         target_event_ids: &[&Q],
         events_map: &EventMap<Id, C, K, S>,
@@ -4438,14 +4427,14 @@ mod tests {
             sender: "@x:x".into(),
             ..Default::default()
         };
-        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &msg, 5);
+        update_local_auth(&mut local_auth, &msg, 5);
         assert!(local_auth.is_empty());
 
         // Two state events on the same key: the shallower depth replaces the deeper.
         let m1 = member_join("M1", "@alice:x", "@alice:x");
         let m2 = member_join("M2", "@alice:x", "@alice:x");
-        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &m1, 3);
-        update_local_auth::<crate::basespec::rules::Stable, _, _, _>(&mut local_auth, &m2, 1);
+        update_local_auth(&mut local_auth, &m1, 3);
+        update_local_auth(&mut local_auth, &m2, 1);
 
         let key = (EventType::from("m.room.member"), "@alice:x".to_string());
         let entry = local_auth

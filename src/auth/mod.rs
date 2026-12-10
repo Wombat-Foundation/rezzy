@@ -2334,8 +2334,8 @@ pub(crate) fn get_ban_power_level<Id, C: EventContent, E: EventLike<Id = Id, Con
 ///     event cannot self-referentially declare one at all under this
 ///     scheme.
 ///
-/// V11's mandatory top-level field is checked separately by
-/// [`check_required_room_id`].
+/// The mandatory wire `room_id` field is checked separately during ingest;
+/// this function only validates the create-event-specific room-id rule.
 fn check_create_room_id<Id: EventId, C, K>(
     event: &LeanEvent<Id, C, K>,
     room_id_is_create_hash: bool,
