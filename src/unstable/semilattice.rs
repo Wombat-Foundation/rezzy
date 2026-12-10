@@ -51,7 +51,7 @@ use crate::basespec::event_types::EventType;
 use crate::basespec::rezzy_types::{EventContent, EventId, LeanEvent, StateResVersion};
 use crate::basespec::rules::Stable;
 use crate::{
-    resolve::sorting::{build_mainline, compute_closest_mainline_positions},
+    resolve::sorting::{build_mainline_with_rules, compute_closest_mainline_positions},
     state::at::{compute_local_auth, iterative_auth_ok, LocalAuthCache, SharedState},
     HashMap,
 };
@@ -413,7 +413,12 @@ where
     let sort_set = inputs.conflicted_events;
 
     // Coordinate Projection Phase (Mainline distance mapping)
-    let mainline = build_mainline(&resolved, &sort_context, &empty_key, inputs.version);
+    let mainline = build_mainline_with_rules::<Stable, _, _, _, _>(
+        &resolved,
+        &sort_context,
+        &empty_key,
+        inputs.version,
+    );
     let mut target_events: alloc::vec::Vec<&LeanEvent<Id, C>> = non_power_events.values().collect();
     let mainline_distances = compute_closest_mainline_positions(
         &mut target_events,

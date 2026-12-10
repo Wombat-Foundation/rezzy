@@ -6,10 +6,7 @@ use rezzy::LeanEvent;
 use std::collections::HashMap;
 
 fn event_map(jsonl: &str) -> HashMap<String, LeanEvent> {
-    utils::parse_jsonl_events(jsonl)
-        .into_iter()
-        .map(|e| (e.event_id.clone(), e))
-        .collect()
+    utils::to_event_map(&utils::parse_jsonl_events(jsonl))
 }
 
 fn event_map_lines(lines: &[&str]) -> HashMap<String, LeanEvent> {

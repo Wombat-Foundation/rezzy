@@ -2779,40 +2779,6 @@ where
     }
 }
 
-/// Resolve multiple parent states using LtHash-based fast-path detection.
-///
-/// If all parent states are identical (verified by `LtHash` + `ptr_eq` + full equality),
-/// returns the first state directly. Otherwise falls back to full state resolution.
-/// TODO: swap the state payload over to the HAMT-backed structure so this
-/// fast path can reuse more structure across fork-heavy merges.
-///
-/// # Panics
-///
-/// Panics if `prev_states` is empty. At least 2 entries are needed for meaningful merging.
-pub fn resolve_merge_fast_path_hashed<Id, C, S, K>(
-    prev_states: &[HashedState<Id, K>],
-    events_map: &EventMap<Id, C, K, S>,
-    global_auth_cache: &mut LocalAuthCache<Id, C, K>,
-    version: StateResVersion,
-    empty_key: &K,
-) -> HashedState<Id, K>
-where
-    Id: EventId,
-    S: BuildHasher,
-    C: EventContent,
-    K: StateKey,
-    for<'q> (EventType, K): Borrow<dyn StateKeyDyn + 'q>,
-{
-    resolve_merge_fast_path_hashed_with(
-        crate::basespec::rules::Stable,
-        prev_states,
-        events_map,
-        global_auth_cache,
-        version,
-        empty_key,
-    )
-}
-
 pub fn resolve_merge_fast_path_hashed_with<R, Id, C, S, K>(
     rules: R,
     prev_states: &[HashedState<Id, K>],
@@ -3980,7 +3946,8 @@ mod tests {
 
         let events_map: HashMap<String, LeanEvent> = HashMap::new();
         let mut cache = LocalAuthCache::new(crate::StateResVersion::V2);
-        let result = resolve_merge_fast_path_hashed(
+        let result = resolve_merge_fast_path_hashed_with(
+            crate::basespec::rules::Stable,
             &prev_states,
             &events_map,
             &mut cache,
@@ -4009,7 +3976,8 @@ mod tests {
         let events_map: HashMap<String, LeanEvent> = HashMap::new();
         let version = crate::StateResVersion::V2_1.derive("V2_1_1");
         let mut cache = LocalAuthCache::new(version);
-        resolve_merge_fast_path_hashed(
+        resolve_merge_fast_path_hashed_with(
+            crate::basespec::rules::Stable,
             &prev_states,
             &events_map,
             &mut cache,
@@ -4057,7 +4025,8 @@ mod tests {
 
             let events_map: HashMap<String, LeanEvent> = HashMap::new();
             let mut fast_cache = LocalAuthCache::new(crate::StateResVersion::V2);
-            let fast = resolve_merge_fast_path_hashed(
+            let fast = resolve_merge_fast_path_hashed_with(
+                crate::basespec::rules::Stable,
                 &prev_states,
                 &events_map,
                 &mut fast_cache,

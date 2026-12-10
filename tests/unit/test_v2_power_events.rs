@@ -511,13 +511,12 @@ fn test_v1_does_not_include_auth_difference_events() {
     );
 }
 
-const ROOM_V12: &str = r#"
-{"event_id":"$create","type":"m.room.create","state_key":"","sender":"@alice:a.com","depth":0,"origin_server_ts":1000,"content":{"room_version":"12"},"prev_events":[],"auth_events":[]}
-{"event_id":"$alice_join","type":"m.room.member","state_key":"@alice:a.com","sender":"@alice:a.com","depth":1,"origin_server_ts":1001,"content":{"membership":"join"},"prev_events":["$create"],"auth_events":["$create"]}
-{"event_id":"$pl","type":"m.room.power_levels","state_key":"","sender":"@alice:a.com","depth":2,"origin_server_ts":1002,"content":{"users":{"@alice:a.com":100},"events_default":0,"state_default":50,"ban":50,"kick":50,"invite":0},"prev_events":["$alice_join"],"auth_events":["$create","$alice_join"]}
-{"event_id":"$jr","type":"m.room.join_rules","state_key":"","sender":"@alice:a.com","depth":3,"origin_server_ts":1003,"content":{"join_rule":"public"},"prev_events":["$pl"],"auth_events":["$create","$alice_join","$pl"]}
-{"event_id":"$bob_join","type":"m.room.member","state_key":"@bob:b.com","sender":"@bob:b.com","depth":4,"origin_server_ts":1010,"content":{"membership":"join"},"prev_events":["$jr"],"auth_events":["$create","$pl","$jr"]}
-"#;
+fn room_v12() -> String {
+    ROOM.replace(
+        r#""creator":"@alice:a.com","room_version":"10""#,
+        r#""room_version":"12""#,
+    )
+}
 
 /// In Room v12 / MSC4297 (`StateResVersion::V2_1`), Synapse applies
 /// auth-difference power events during `_iterative_auth_checks`, and restores
@@ -525,7 +524,7 @@ const ROOM_V12: &str = r#"
 ///
 #[test]
 fn test_v2_1_auth_difference_power_event_authorizes_conflicted_event() {
-    let scenario = auth_diff_power_event_scenario(ROOM_V12);
+    let scenario = auth_diff_power_event_scenario(&room_v12());
     for version in [StateResVersion::V2_1] {
         for (path, resolved) in
             resolve_concrete_and_lazy(&scenario.states, &scenario.events, version)

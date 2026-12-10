@@ -2,6 +2,22 @@ use crate::utils;
 use std::collections::HashMap;
 extern crate alloc;
 
+/// Sorts a V2 event map with a fresh power-level cache.
+fn sort_v2(
+    events_map: &HashMap<String, rezzy::LeanEvent>,
+    auth: &HashMap<String, rezzy::LeanEvent>,
+    create_ev: &rezzy::LeanEvent,
+) -> Vec<String> {
+    rezzy::KahnSortInputs::new(
+        events_map,
+        auth,
+        Some(create_ev),
+        rezzy::StateResVersion::V2,
+        &mut HashMap::new(),
+    )
+    .sort()
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[allow(clippy::too_many_lines, clippy::type_complexity, clippy::similar_names)]
@@ -4257,14 +4273,7 @@ fn test_sorting_coverage() {
     let mut auth = HashMap::new();
     auth.insert("pl".into(), pl_ev);
 
-    let _ = rezzy::KahnSortInputs::new(
-        &events_map,
-        &auth,
-        Some(&create_ev),
-        rezzy::StateResVersion::V2,
-        &mut std::collections::HashMap::new(),
-    )
-    .sort();
+    let _ = sort_v2(&events_map, &auth, &create_ev);
 }
 
 #[test]
@@ -4283,14 +4292,7 @@ fn test_msc4289_sorting_v2_creator_gets_pl_100() {
     let auth = HashMap::new();
 
     // Sort with V2 — creator gets PL 100
-    let result = rezzy::KahnSortInputs::new(
-        &events_map,
-        &auth,
-        Some(&create_ev),
-        rezzy::StateResVersion::V2,
-        &mut std::collections::HashMap::new(),
-    )
-    .sort();
+    let result = sort_v2(&events_map, &auth, &create_ev);
     // Creator alice should sort with higher power than bob (PL 0), meaning she comes LAST in the sorted list (since sorting is ascending)
     assert!(result.len() >= 2);
     let alice_pos = result.iter().position(|id| id == "alice_msg").unwrap();

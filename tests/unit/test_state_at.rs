@@ -22,10 +22,7 @@ const MEMBER_B_A: &str = r#"{"event_id":"B","type":"m.room.member","state_key":"
 const MSG_D_BC_AUTH_A: &str = r#"{"event_id":"D","type":"m.room.message","sender":"@x:x","depth":3,"prev_events":["B","C"],"auth_events":["A"]}"#;
 
 fn event_map(jsonl: &str) -> HashMap<String, LeanEvent> {
-    utils::parse_jsonl_events(jsonl)
-        .into_iter()
-        .map(|e| (e.event_id.clone(), e))
-        .collect()
+    utils::to_event_map(&utils::parse_jsonl_events(jsonl))
 }
 
 fn dag_a(extra: &str) -> HashMap<String, LeanEvent> {

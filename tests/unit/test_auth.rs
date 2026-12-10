@@ -18,6 +18,20 @@ fn with_room(mut event: LeanEvent) -> LeanEvent {
     event
 }
 
+fn make_room_event(
+    id: &str,
+    ty: &str,
+    key: Option<&str>,
+    sender: &str,
+    content: rezzy::JsonValue,
+) -> LeanEvent {
+    with_room(make_event(id, ty, key, sender, content))
+}
+
+fn make_room_create(id: &str, sender: &str, content: rezzy::JsonValue) -> LeanEvent {
+    with_room(make_create(id, sender, content))
+}
+
 fn make_member(id: &str, target: &str, sender: &str, membership: &str) -> LeanEvent {
     make_event(
         id,
@@ -3638,13 +3652,8 @@ fn test_rule_4_aliases_missing_state_key_rejected() {
 
 #[test]
 fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_events() {
-    let make_event =
-        |id: &str, ty: &str, key: Option<&str>, sender: &str, content: rezzy::JsonValue| {
-            with_room(crate::test_lib::make_event(id, ty, key, sender, content))
-        };
-    let make_create = |id: &str, sender: &str, content: rezzy::JsonValue| {
-        with_room(make_create(id, sender, content))
-    };
+    let make_event = make_room_event;
+    let make_create = make_room_create;
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));
     let mut state = RoomState::new();
     insert_event(&mut state, M_ROOM_CREATE, "", create_ev);
@@ -3686,13 +3695,8 @@ fn test_check_auth_chain_aliases_v5_requires_create_citation_and_valid_auth_even
 
 #[test]
 fn test_check_auth_chain_aliases_v5_checks_power_levels_citations_and_duplicates() {
-    let make_event =
-        |id: &str, ty: &str, key: Option<&str>, sender: &str, content: rezzy::JsonValue| {
-            with_room(crate::test_lib::make_event(id, ty, key, sender, content))
-        };
-    let make_create = |id: &str, sender: &str, content: rezzy::JsonValue| {
-        with_room(make_create(id, sender, content))
-    };
+    let make_event = make_room_event;
+    let make_create = make_room_create;
     // Room v5 with both create and power-levels in state. Rule 2.2 now
     // requires the alias event to cite the current power-levels event too.
     let create_ev = make_create("$c", "@admin:example.com", json!({"room_version": "5"}));

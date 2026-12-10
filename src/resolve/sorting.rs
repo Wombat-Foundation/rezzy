@@ -301,22 +301,6 @@ where
     }
 }
 
-/// Builds the mainline ordering of `resolved` under the auth context.
-pub(crate) fn build_mainline<Id, C, E, K>(
-    resolved: &SharedState<Id, K>,
-    auth_context: &impl EventProvider<Id, C, E>,
-    empty_key: &K,
-    version: StateResVersion,
-) -> Vec<Id>
-where
-    Id: EventId,
-    C: Clone + EventContent,
-    E: EventLike<Id = Id, Content = C>,
-    K: Ord + Clone,
-{
-    build_mainline_with_rules::<Stable, Id, C, E, K>(resolved, auth_context, empty_key, version)
-}
-
 pub(crate) fn build_mainline_with_rules<R: Rules, Id, C, E, K>(
     resolved: &SharedState<Id, K>,
     auth_context: &impl EventProvider<Id, C, E>,
@@ -342,7 +326,7 @@ where
     )
 }
 
-/// Like [`build_mainline`], but populates a `pl_parent_cache` mapping each
+/// Like [`build_mainline_with_rules`], but populates a `pl_parent_cache` mapping each
 /// event ID to its nearest `m.room.power_levels` ancestor in the auth chain.
 ///
 /// Subsequent calls sharing the same cache skip BFS entirely for events
@@ -543,29 +527,28 @@ pub fn mainline_sort<Id, C, E>(
         version.is_stable(),
         "mainline_sort uses Stable rules; call mainline_sort_with_rules for experimental versions"
     );
-    mainline_sort_with_rules::<Stable, Id, C, E>(events, mainline, auth_context, version);
+    mainline_sort_with_rules::<Stable, E>(events, mainline, auth_context, version);
 }
 
 /// Rules-aware form of [`mainline_sort`] for explicitly selected wire formats.
 ///
 /// # Panics
 /// Panics when `version` is not admitted by `R`.
-pub fn mainline_sort_with_rules<R: Rules, Id, C, E>(
+pub fn mainline_sort_with_rules<R, E>(
     events: &mut [&E],
-    mainline: &[Id],
-    auth_context: &impl EventProvider<Id, C, E>,
+    mainline: &[E::Id],
+    auth_context: &impl EventProvider<E::Id, E::Content, E>,
     version: StateResVersion,
 ) where
-    Id: EventId,
-    C: Clone + EventContent,
-    E: EventLike<Id = Id, Content = C>,
+    R: Rules,
+    E: EventLike,
 {
     assert!(
         R::admits(version),
         "{version:?} is not admitted by the selected sorting rules"
     );
     // O(V+E) iterative DFS to find the closest mainline index for all non-power events
-    let dist = compute_closest_mainline_positions_with_rules::<R, Id, C, E>(
+    let dist = compute_closest_mainline_positions_with_rules::<R, E::Id, E::Content, E>(
         events,
         mainline,
         auth_context,
@@ -699,7 +682,7 @@ mod tests {
         );
 
         // Before the fix, this would infinite loop!
-        let mainline = build_mainline(
+        let mainline = build_mainline_with_rules::<Stable, _, _, _, _>(
             &resolved,
             &auth_context,
             &alloc::string::String::new(),
@@ -982,25 +965,22 @@ mod tests {
         resolved.insert(("m.room.power_levels".into(), String::new()), "PL2".into());
 
         // First call: populates cache for PL2 → Some(PL1), PL1 → Some(PL0), PL0 → None
-        let mut cache = FastMap::default();
-        let ml1 = build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
-            &resolved,
-            &ctx,
-            &mut cache,
-            &String::new(),
-            StateResVersion::V2,
-        );
+        let mut cache: FastMap<String, Option<String>> = FastMap::default();
+        let run = |cache: &mut FastMap<String, Option<String>>| {
+            build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
+                &resolved,
+                &ctx,
+                cache,
+                &String::new(),
+                StateResVersion::V2,
+            )
+        };
+        let ml1 = run(&mut cache);
         assert_eq!(ml1, alloc::vec!["PL2", "PL1", "PL0"]);
         assert_eq!(cache.len(), 3, "all 3 PL events must be cached");
 
         // Second call: hits cache immediately for PL2 → skips BFS
-        let ml2 = build_mainline_with_cache_with_rules::<crate::basespec::rules::Stable, _, _, _, _>(
-            &resolved,
-            &ctx,
-            &mut cache,
-            &String::new(),
-            StateResVersion::V2,
-        );
+        let ml2 = run(&mut cache);
         assert_eq!(ml2, ml1, "cached mainline must match original");
     }
 

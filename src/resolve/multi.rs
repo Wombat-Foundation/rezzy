@@ -777,61 +777,7 @@ where
 /// Computes the exact state mutations needed to update the selected input
 /// state map to the result of resolving `state_maps`.
 ///
-/// This is the incremental handoff API for callers that already persist the
-/// predecessor state elsewhere (for example, in a HAMT). The baseline is
-/// explicit by index and is never inferred from map allocation identity or
-/// iteration order.
-///
-/// The returned [`StateDiff`] contains final state changes only:
-/// additions, removals, and replacements. It does not contain the
-/// per-event auth-processing trace exposed by
-/// [`crate::resolve_iterative_sort_with_deltas`].
-///
-/// This function does not change the existing [`resolve_state_maps`] return
-/// type. Rezzy still materializes the resolved `SharedState` internally in
-/// order to perform resolution; this API avoids making callers retain or
-/// rebuild that full map at the persistence boundary. Because the baseline is
-/// an input fork, the diff examines keys from genuinely conflicted state-key
-/// slots together with supplemental auth-difference and subgraph candidates.
-/// Supplemental candidates can introduce keys absent from every input map;
-/// the returned diff still contains only keys whose value differs between
-/// the selected baseline and the resolved state.
-///
-/// `empty_key` is passed explicitly because [`StateKey`] does not require a
-/// default value. It is used for state events whose `state_key` is absent.
-///
-/// # Panics
-///
-/// Panics if `base_state_index` is outside `state_maps`, if a conflicted event
-/// is missing from `event_context`, or if an unconflicted state or auth-chain
-/// event needed for the auth difference is missing.
-///
-#[must_use]
-pub fn resolve_state_maps_diff<Id, C, S, K>(
-    base_state_index: usize,
-    state_maps: &[SharedState<Id, K>],
-    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
-    version: StateResVersion,
-    empty_key: &K,
-) -> StateDiff<Id, K>
-where
-    Id: EventId,
-    C: EventContent + Clone,
-    S: core::hash::BuildHasher,
-    K: StateKey,
-    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
-{
-    resolve_state_maps_diff_with(
-        crate::basespec::rules::Stable,
-        base_state_index,
-        state_maps,
-        event_context,
-        version,
-        empty_key,
-    )
-}
-
-/// Rules-generic form of [`resolve_state_maps_diff`].
+/// Rules-generic state-diff entry point.
 ///
 /// # Panics
 ///
@@ -1084,16 +1030,18 @@ where
 /// panics for V3 when distinct input maps require iterative resolution.
 #[must_use]
 #[allow(clippy::too_many_lines)]
-pub fn resolve_state_maps_lazy_with_diff_with<R: crate::basespec::rules::Rules, Id, C>(
+pub fn resolve_state_maps_lazy_with_diff_with<R, Id, C, P>(
     rules: R,
     state_maps: &[SharedState<Id>],
-    provider: &impl crate::basespec::rezzy_types::EventProvider<Id, C>,
+    provider: &P,
     precomputed_auth_diff: Option<impl IntoIterator<Item = Id>>,
     version: StateResVersion,
 ) -> SharedState<Id>
 where
+    R: crate::basespec::rules::Rules,
     Id: EventId,
     C: EventContent + Clone,
+    P: crate::basespec::rezzy_types::EventProvider<Id, C>,
 {
     assert!(
         !state_maps.is_empty(),
@@ -1511,7 +1459,8 @@ mod tests {
     fn test_resolve_state_maps_diff_supports_interned_state_keys() {
         let base: SharedState<alloc::string::String, crate::InternedKey> = SharedState::new();
         let states = [base.clone()];
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &states,
             &HashMap::<
@@ -1531,7 +1480,8 @@ mod tests {
         let states: [StateMap; 1] = [StateMap::new()];
         let events: HashMap<alloc::string::String, LeanEvent> = HashMap::new();
 
-        let _ = resolve_state_maps_diff(
+        let _ = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             1,
             &states,
             &events,
@@ -1567,7 +1517,8 @@ mod tests {
         fork_b: StateMap,
         events: &HashMap<alloc::string::String, LeanEvent>,
     ) {
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &[fork_a, fork_b],
             events,
@@ -1624,7 +1575,8 @@ mod tests {
         let fork_a = topic_fork("$topic_a");
         let fork_b = topic_fork("$topic_b");
 
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             0,
             &[fork_a, fork_b],
             &events,
@@ -1653,7 +1605,8 @@ mod tests {
             StateResVersion::V2,
         );
 
-        let diff = resolve_state_maps_diff(
+        let diff = resolve_state_maps_diff_with(
+            crate::basespec::rules::Stable,
             1,
             &[fork_a.clone(), fork_b.clone()],
             &events,

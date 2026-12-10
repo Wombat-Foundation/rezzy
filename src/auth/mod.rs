@@ -352,13 +352,28 @@ where
     }
 }
 
+/// A registry row's rule capabilities.
+type RulesRef = &'static crate::basespec::room_versions::Rules;
+/// Experimental room-version overlays supported by an entry point.
+type Overlays = crate::basespec::room_versions::Overlays;
+/// Optional event verifier.
+type Verifier<'a, Id> = Option<&'a dyn EventVerifier<Id>>;
+/// Optional auth-event provider.
+type AuthContext<'a, Id, C, E> = Option<&'a dyn EventProvider<Id, C, E>>;
+/// Auth entry-point result.
+type AuthResult<Id> = Result<(), AuthError<Id>>;
+/// JSON event content used by the redaction entry points.
+type EventValue = crate::json::Value;
+/// Mutable event slice accepted by the redaction entry points.
+type RedactionEvents<'a, Id, K> = &'a mut [LeanEvent<Id, EventValue, K>];
+/// Accepted and rejected event IDs from an auth-chain pass.
+type AuthChainResult<Id> = (Vec<Id>, Vec<(Id, AuthError<Id>)>);
+
 /// Rule capabilities for the room's declared version.
 ///
 /// Falls back to the historical v1 default when `m.room.create` or its
 /// `room_version` field is absent, matching `room_version_str_or_v1`.
-fn declared_rules<Id, C, E, S>(
-    state: &S,
-) -> Result<&'static crate::basespec::room_versions::Rules, AuthError<Id>>
+fn declared_rules<Id, C, E, S>(state: &S) -> Result<RulesRef, AuthError<Id>>
 where
     Id: EventId,
     C: EventContent,
@@ -380,35 +395,13 @@ where
 ///
 /// This preserves the previous `get_room_version_num` contract for call sites
 /// where a missing create is a hard error (power-level and membership rules).
-fn declared_rules_require_create<Id, C, E, S>(
-    state: &S,
-) -> Result<&'static crate::basespec::room_versions::Rules, AuthError<Id>>
-where
-    Id: EventId,
-    C: EventContent,
-    E: EventLike<Id = Id, Content = C>,
-    S: StateProvider<Id, C, E>,
-{
-    let Some(create) = state.get_event(M_ROOM_CREATE, "") else {
+fn declared_rules_require_create<E: EventLike>(
+    state: &impl StateProvider<E::Id, E::Content, E>,
+) -> Result<RulesRef, AuthError<E::Id>> {
+    if state.get_event(M_ROOM_CREATE, "").is_none() {
         return Err(AuthError::MissingCreate);
-    };
-    let Some(id) = create.content().get_room_version() else {
-        if create.content().has_malformed_room_version() {
-            return Err(AuthError::InvalidSyntax(
-                "m.room.create content.room_version is not a recognised room version".into(),
-            ));
-        }
-        // A create event without `room_version` is the historical v1 default.
-        return Ok(crate::basespec::room_versions::v1_default_rules());
-    };
-    state
-        .room_version_spec(id)
-        .map(|spec| &spec.rules)
-        .ok_or_else(|| {
-            AuthError::InvalidSyntax(
-                "m.room.create content.room_version is not a recognised room version".into(),
-            )
-        })
+    }
+    declared_rules(state)
 }
 
 /// Returns a present, supported create-event room version, or `None` for the
@@ -467,7 +460,7 @@ fn reject_if_flagged_auth_state<
     state: &impl StateProvider<Id, C, E>,
     event_type: &str,
     state_key: &str,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     // Only `rejected` disqualifies state as auth material. Soft-failed events
     // are NOT rejected here: per the server-server spec's "Soft failure"
     // section, "Soft failed events participate in state resolution as normal
@@ -490,7 +483,7 @@ fn reject_if_flagged_auth_state<
 fn reject_flagged_auth_state<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content = C>>(
     event: &E,
     state: &impl StateProvider<Id, C, E>,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     reject_if_flagged_auth_state(state, M_ROOM_CREATE, "")?;
     reject_if_flagged_auth_state(state, M_ROOM_POWER_LEVELS, "")?;
     reject_if_flagged_auth_state(state, M_ROOM_MEMBER, event.sender())?;
@@ -554,7 +547,7 @@ pub fn validate_forward_extremity<
     auth_events_state: &impl StateProvider<Id, C, E>,
     current_room_state: &impl StateProvider<Id, C, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
+    verifier: Verifier<'_, Id>,
 ) -> ForwardExtremityResult<Id> {
     validate_forward_extremity_with_overlays(
         event,
@@ -568,43 +561,40 @@ pub fn validate_forward_extremity<
 
 /// Like [`validate_forward_extremity`], with explicit support for experimental
 /// room-version overlays. Ordinary callers support no overlays by default.
-pub fn validate_forward_extremity_with_overlays<
-    Id: EventId,
-    C: EventContent,
-    E: EventLike<Id = Id, Content = C>,
->(
+pub fn validate_forward_extremity_with_overlays<E: EventLike>(
     event: &E,
-    auth_events_state: &impl StateProvider<Id, C, E>,
-    current_room_state: &impl StateProvider<Id, C, E>,
+    auth_events_state: &impl StateProvider<E::Id, E::Content, E>,
+    current_room_state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> ForwardExtremityResult<Id> {
-    validate_forward_extremity_with_overlays_with_rules::<Stable, Id, C, E>(
+    verifier: Verifier<'_, E::Id>,
+    supported_overlays: Overlays,
+) -> ForwardExtremityResult<E::Id> {
+    validate_forward_extremity_with_overlays_with_rules::<Stable, E, _, _>(
         event,
         auth_events_state,
         current_room_state,
         version,
-        verifier,
         supported_overlays,
+        verifier,
     )
 }
 
 /// Rules-generic counterpart to [`validate_forward_extremity_with_overlays`].
 /// Both auth passes use the selected room-format rules.
-pub fn validate_forward_extremity_with_overlays_with_rules<
-    R: Rules,
-    Id: EventId,
-    C: EventContent,
-    E: EventLike<Id = Id, Content = C>,
->(
+pub fn validate_forward_extremity_with_overlays_with_rules<R, E, S1, S2>(
     event: &E,
-    auth_events_state: &impl StateProvider<Id, C, E>,
-    current_room_state: &impl StateProvider<Id, C, E>,
+    auth_events_state: &S1,
+    current_room_state: &S2,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> ForwardExtremityResult<Id> {
+    supported_overlays: Overlays,
+    verifier: Verifier<'_, E::Id>,
+) -> ForwardExtremityResult<E::Id>
+where
+    R: Rules,
+    E: EventLike,
+    S1: StateProvider<E::Id, E::Content, E>,
+    S2: StateProvider<E::Id, E::Content, E>,
+{
     if let Err(e) = check_auth_with_overlays_with_rules::<R, E>(
         event,
         auth_events_state,
@@ -644,8 +634,8 @@ pub fn check_auth<E: EventLike>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<E::Id>>,
-) -> Result<(), AuthError<E::Id>> {
+    verifier: Verifier<'_, E::Id>,
+) -> AuthResult<E::Id> {
     check_auth_with_overlays(
         event,
         state,
@@ -665,9 +655,9 @@ pub fn check_auth_with_overlays<E: EventLike>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<E::Id>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> Result<(), AuthError<E::Id>> {
+    verifier: Verifier<'_, E::Id>,
+    supported_overlays: Overlays,
+) -> AuthResult<E::Id> {
     check_auth_with_overlays_with_rules::<Stable, E>(
         event,
         state,
@@ -683,13 +673,17 @@ pub fn check_auth_with_overlays<E: EventLike>(
 ///
 /// Returns an `AuthError` if the event fails authorization validation, or if
 /// `version` is not admitted by the selected rules.
-pub fn check_auth_with_overlays_with_rules<R: Rules, E: EventLike>(
+pub fn check_auth_with_overlays_with_rules<R, E>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<E::Id>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> Result<(), AuthError<E::Id>> {
+    verifier: Verifier<'_, E::Id>,
+    supported_overlays: Overlays,
+) -> AuthResult<E::Id>
+where
+    R: Rules,
+    E: EventLike,
+{
     check_auth_with_context_and_overlays_with_rules::<R, E::Id, E::Content, E>(
         event,
         state,
@@ -706,12 +700,16 @@ pub fn check_auth_with_overlays_with_rules<R: Rules, E: EventLike>(
 ///
 /// Returns an `AuthError` if the event fails authorization validation, or if
 /// `version` is not admitted by the selected rules.
-pub fn check_auth_with_rules<R: Rules, E: EventLike>(
+pub fn check_auth_with_rules<R, E>(
     event: &E,
     state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<E::Id>>,
-) -> Result<(), AuthError<E::Id>> {
+    verifier: Verifier<'_, E::Id>,
+) -> AuthResult<E::Id>
+where
+    R: Rules,
+    E: EventLike,
+{
     check_auth_with_overlays_with_rules::<R, E>(
         event,
         state,
@@ -734,13 +732,13 @@ pub fn check_auth_with_rules<R: Rules, E: EventLike>(
 ///
 /// Returns an `AuthError` if the event fails authorization validation.
 #[allow(clippy::too_many_lines)]
-pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content = C>>(
+pub fn check_auth_with_context<E: EventLike>(
     event: &E,
-    state: &impl StateProvider<Id, C, E>,
+    state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-    auth_context: Option<&dyn EventProvider<Id, C, E>>,
-) -> Result<(), AuthError<Id>> {
+    verifier: Verifier<'_, E::Id>,
+    auth_context: AuthContext<'_, E::Id, E::Content, E>,
+) -> AuthResult<E::Id> {
     check_auth_with_context_and_overlays(
         event,
         state,
@@ -757,19 +755,15 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
 /// # Errors
 ///
 /// Returns an `AuthError` if the event fails authorization validation.
-pub fn check_auth_with_context_and_overlays<
-    Id: EventId,
-    C: EventContent,
-    E: EventLike<Id = Id, Content = C>,
->(
+pub fn check_auth_with_context_and_overlays<E: EventLike>(
     event: &E,
-    state: &impl StateProvider<Id, C, E>,
+    state: &impl StateProvider<E::Id, E::Content, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-    auth_context: Option<&dyn EventProvider<Id, C, E>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> Result<(), AuthError<Id>> {
-    check_auth_with_context_and_overlays_with_rules::<Stable, Id, C, E>(
+    verifier: Verifier<'_, E::Id>,
+    auth_context: AuthContext<'_, E::Id, E::Content, E>,
+    supported_overlays: Overlays,
+) -> AuthResult<E::Id> {
+    check_auth_with_context_and_overlays_with_rules::<Stable, E::Id, E::Content, E>(
         event,
         state,
         version,
@@ -795,10 +789,10 @@ pub fn check_auth_with_context_and_overlays_with_rules<
     event: &E,
     state: &impl StateProvider<Id, C, E>,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-    auth_context: Option<&dyn EventProvider<Id, C, E>>,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> Result<(), AuthError<Id>> {
+    verifier: Verifier<'_, Id>,
+    auth_context: AuthContext<'_, Id, C, E>,
+    supported_overlays: Overlays,
+) -> AuthResult<Id> {
     const VALID_AUTH_TYPES: &[&str] = &[
         M_ROOM_CREATE,
         M_ROOM_MEMBER,
@@ -1329,7 +1323,7 @@ fn check_power_levels_rules<Id: EventId, C: EventContent>(
     new_content: &C,
     prev_pl: &C,
     sender_pl: i64,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     use alloc::collections::BTreeMap;
 
     // Rule 10.6: Scalar PL properties — reject if old or new value > sender PL.
@@ -1470,7 +1464,7 @@ fn check_scalar_pl<Id>(
     old: Option<i64>,
     new: Option<i64>,
     sender_pl: i64,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     if old == new {
         return Ok(());
     }
@@ -1654,14 +1648,14 @@ pub(crate) fn event_id_to_wire_cow<Id: core::fmt::Display + 'static>(
 /// Rejected or soft-failed redaction events are never applied.
 #[must_use]
 pub fn apply_authorized_redactions<Id, E, K>(
-    events: &mut [LeanEvent<Id, crate::json::Value, K>],
-    state: &impl StateProvider<Id, crate::json::Value, E>,
+    events: RedactionEvents<'_, Id, K>,
+    state: &impl StateProvider<Id, EventValue, E>,
     version: StateResVersion,
     room_version: &str,
 ) -> RedactionReport<Id>
 where
     Id: EventId + Clone + 'static,
-    E: EventLike<Id = Id, Content = crate::json::Value>,
+    E: EventLike<Id = Id, Content = EventValue>,
     K: StateKey + Clone,
 {
     apply_authorized_redactions_with_rules::<Stable, Id, E, K>(events, state, version, room_version)
@@ -1671,15 +1665,15 @@ where
 /// for both authorization and redaction.
 #[must_use]
 pub fn apply_authorized_redactions_with_rules<R, Id, E, K>(
-    events: &mut [LeanEvent<Id, crate::json::Value, K>],
-    state: &impl StateProvider<Id, crate::json::Value, E>,
+    events: RedactionEvents<'_, Id, K>,
+    state: &impl StateProvider<Id, EventValue, E>,
     version: StateResVersion,
     room_version: &str,
 ) -> RedactionReport<Id>
 where
     R: Rules,
     Id: EventId + Clone + 'static,
-    E: EventLike<Id = Id, Content = crate::json::Value>,
+    E: EventLike<Id = Id, Content = EventValue>,
     K: StateKey + Clone,
 {
     apply_authorized_redactions_with_state_at_with_rules::<R, Id, E, K, _>(
@@ -1707,16 +1701,16 @@ where
 /// (the `events` slice, in-place mutation, rejected/soft-failed handling).
 #[must_use]
 pub fn apply_authorized_redactions_with_state_at<'s, Id, E, K, S>(
-    events: &mut [LeanEvent<Id, crate::json::Value, K>],
+    events: RedactionEvents<'_, Id, K>,
     state_at: impl Fn(&Id) -> Option<&'s S>,
     version: StateResVersion,
     room_version: &str,
 ) -> RedactionReport<Id>
 where
     Id: EventId + Clone + 'static,
-    E: EventLike<Id = Id, Content = crate::json::Value>,
+    E: EventLike<Id = Id, Content = EventValue>,
     K: StateKey + Clone,
-    S: StateProvider<Id, crate::json::Value, E> + 's,
+    S: StateProvider<Id, EventValue, E> + 's,
 {
     apply_authorized_redactions_with_state_at_with_rules::<Stable, Id, E, K, S>(
         events,
@@ -1731,7 +1725,7 @@ where
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn apply_authorized_redactions_with_state_at_with_rules<'s, R, Id, E, K, S>(
-    events: &mut [LeanEvent<Id, crate::json::Value, K>],
+    events: RedactionEvents<'_, Id, K>,
     state_at: impl Fn(&Id) -> Option<&'s S>,
     version: StateResVersion,
     room_version: &str,
@@ -1739,9 +1733,9 @@ pub fn apply_authorized_redactions_with_state_at_with_rules<'s, R, Id, E, K, S>(
 where
     R: Rules,
     Id: EventId + Clone + 'static,
-    E: EventLike<Id = Id, Content = crate::json::Value>,
+    E: EventLike<Id = Id, Content = EventValue>,
     K: StateKey + Clone,
-    S: StateProvider<Id, crate::json::Value, E> + 's,
+    S: StateProvider<Id, EventValue, E> + 's,
 {
     // Collect active redaction positions first. If there are no redactions
     // in this batch, return immediately without constructing the index map.
@@ -1957,7 +1951,7 @@ fn check_leave_rules<E: EventLike>(
     target_user: &str,
     current_membership: &str,
     version: StateResVersion,
-) -> Result<(), AuthError<E::Id>> {
+) -> AuthResult<E::Id> {
     // Rule 5.5.1: self-leave is allowed only from invite, join, or knock.
     if target_user == event.sender() {
         return match current_membership {
@@ -1993,7 +1987,7 @@ fn check_ban_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content =
     event: &E,
     state: &impl StateProvider<Id, C, E>,
     version: StateResVersion,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     // Banning requires the ban power level
     let sender_pl = user::get_sender_power_level(event.sender(), state, version);
     let ban_pl = get_ban_power_level(state);
@@ -2014,8 +2008,8 @@ fn check_invite_rules<E: EventLike>(
     target_user: &str,
     current_membership: &str,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<E::Id>>,
-) -> Result<(), AuthError<E::Id>> {
+    verifier: Verifier<'_, E::Id>,
+) -> AuthResult<E::Id> {
     // Inviting requires invite power level, and sender != target
     if target_user == event.sender() {
         return Err(AuthError::InvalidStateKey {
@@ -2126,7 +2120,7 @@ fn check_membership_pl_hierarchies<
     target_user: &str,
     new_membership: &str,
     version: StateResVersion,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     // 1. Kick/Ban power vs Target power: ONLY for "leave" (kick) or "ban" transitions.
     if target_user != event.sender() && (new_membership == MEM_LEAVE || new_membership == MEM_BAN) {
         let sender_pl = user::get_sender_power_level(event.sender(), state, version);
@@ -2154,8 +2148,8 @@ fn check_join_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content 
     state: &impl StateProvider<Id, C, E>,
     target_user: &str,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-) -> Result<(), AuthError<Id>> {
+    verifier: Verifier<'_, Id>,
+) -> AuthResult<Id> {
     // A user can only join as themselves
     if target_user != event.sender() {
         return Err(AuthError::InvalidStateKey {
@@ -2225,8 +2219,8 @@ fn check_authorising_user<Id: EventId, C: EventContent, E: EventLike<Id = Id, Co
     state: &impl StateProvider<Id, C, E>,
     authorising_user: &str,
     version: StateResVersion,
-    verifier: Option<&dyn EventVerifier<Id>>,
-) -> Result<(), AuthError<Id>> {
+    verifier: Verifier<'_, Id>,
+) -> AuthResult<Id> {
     let auth_membership = state
         .get_event(M_ROOM_MEMBER, authorising_user)
         .and_then(EventLike::get_membership)
@@ -2262,7 +2256,7 @@ fn check_knock_rules<Id: EventId, C: EventContent, E: EventLike<Id = Id, Content
     event: &E,
     state: &impl StateProvider<Id, C, E>,
     target_user: &str,
-) -> Result<(), AuthError<Id>> {
+) -> AuthResult<Id> {
     // A user can only knock as themselves.
     // Defense-in-depth: state_key != sender is already caught by check_auth line 254.
     if target_user != event.sender() {
@@ -2525,7 +2519,7 @@ pub fn check_auth_chain<Id, C, K>(
     sorted_events: &[LeanEvent<Id, C, K>],
     initial_state: &RoomState<Id, C, K>,
     version: StateResVersion,
-) -> (Vec<Id>, Vec<(Id, AuthError<Id>)>)
+) -> AuthChainResult<Id>
 where
     Id: EventId,
     C: EventContent,
@@ -2546,8 +2540,8 @@ pub fn check_auth_chain_with_overlays<Id, C, K>(
     sorted_events: &[LeanEvent<Id, C, K>],
     initial_state: &RoomState<Id, C, K>,
     version: StateResVersion,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> (Vec<Id>, Vec<(Id, AuthError<Id>)>)
+    supported_overlays: Overlays,
+) -> AuthChainResult<Id>
 where
     Id: EventId,
     C: EventContent,
@@ -2567,8 +2561,8 @@ pub fn check_auth_chain_with_rules<R, Id, C, K>(
     sorted_events: &[LeanEvent<Id, C, K>],
     initial_state: &RoomState<Id, C, K>,
     version: StateResVersion,
-    supported_overlays: crate::basespec::room_versions::Overlays,
-) -> (Vec<Id>, Vec<(Id, AuthError<Id>)>)
+    supported_overlays: Overlays,
+) -> AuthChainResult<Id>
 where
     R: Rules,
     Id: EventId,
@@ -2981,6 +2975,18 @@ mod tests {
         }
     }
 
+    fn join_authorised_event() -> LeanEvent {
+        make_test_event(
+            "$join",
+            M_ROOM_MEMBER,
+            "@alice:x",
+            json!({
+                "membership": "join",
+                "join_authorised_via_users_server": "@authoriser:x"
+            }),
+        )
+    }
+
     /// An `m.room.aliases` event for `#test:example.com`, used by the aliases
     /// rule tests.
     fn make_aliases_event() -> LeanEvent {
@@ -3309,15 +3315,7 @@ mod tests {
     /// exercised by an existing scenario.
     #[test]
     fn test_coverage_required_auth_types_for_join_authorised_via_users_server() {
-        let join_ev = make_test_event(
-            "$join",
-            M_ROOM_MEMBER,
-            "@alice:x",
-            json!({
-                "membership": "join",
-                "join_authorised_via_users_server": "@authoriser:x"
-            }),
-        );
+        let join_ev = join_authorised_event();
         let required = required_auth_types_for::<Stable, _, _, _>(
             &join_ev,
             M_ROOM_MEMBER,
@@ -3336,15 +3334,7 @@ mod tests {
     /// honor it, even if a malformed event forges the field.
     #[test]
     fn test_pre_v8_join_authorised_via_users_server_omitted() {
-        let join_ev = make_test_event(
-            "$join",
-            M_ROOM_MEMBER,
-            "@alice:x",
-            json!({
-                "membership": "join",
-                "join_authorised_via_users_server": "@authoriser:x"
-            }),
-        );
+        let join_ev = join_authorised_event();
         let required = required_auth_types_for::<Stable, _, _, _>(
             &join_ev,
             M_ROOM_MEMBER,
@@ -3364,15 +3354,7 @@ mod tests {
     /// v2–7 rules don't have, while a v8+ join must.
     #[test]
     fn test_join_authorised_gated_on_actual_room_version() {
-        let join_ev = make_test_event(
-            "$join",
-            M_ROOM_MEMBER,
-            "@alice:x",
-            json!({
-                "membership": "join",
-                "join_authorised_via_users_server": "@authoriser:x"
-            }),
-        );
+        let join_ev = join_authorised_event();
 
         let pre_v8 = required_auth_types_for::<Stable, _, _, _>(
             &join_ev,

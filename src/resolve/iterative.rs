@@ -935,11 +935,12 @@ where
 }
 
 #[must_use]
-pub fn resolve_iterative_sort_with_conflicted_keys_rules<R: Rules, Id, C, K, S1, S2>(
+pub fn resolve_iterative_sort_with_conflicted_keys_rules<R, Id, C, K, S1, S2>(
     rules: R,
     inputs: ConflictedKeysInputs<'_, Id, C, K, S1, S2>,
 ) -> SharedState<Id, K>
 where
+    R: Rules,
     Id: EventId,
     C: EventContent + Clone,
     K: crate::basespec::rezzy_types::StateKey + Default + 'static,
@@ -974,6 +975,13 @@ where
 ///
 /// # Panics
 /// Panics if `version` is not admitted by the selected rules.
+fn assert_admitted<R: Rules>(version: StateResVersion) {
+    assert!(
+        R::admits(version) && !R::has_dedicated_resolver(),
+        "{version:?} does not run under these rules or needs its dedicated resolver"
+    );
+}
+
 pub(crate) fn resolve_iterative_sort_with_all_caches<
     R: Rules,
     Id: EventId,
@@ -1000,10 +1008,7 @@ where
         pl_cache,
         empty_key,
     } = inputs;
-    assert!(
-        R::admits(version) && !R::has_dedicated_resolver(),
-        "{version:?} does not run under these rules or needs its dedicated resolver"
-    );
+    assert_admitted::<R>(version);
     let original_conflicted_keys =
         prepare_conflicted_and_keys(conflicted_events, auth_context, version);
 
@@ -1107,7 +1112,7 @@ pub(crate) fn apply_non_power_phase<Id, C, K, S1, S2, R: Rules>(
         rules,
         ..
     } = auth;
-    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+    mainline_sort_with_rules::<R, LeanEvent<Id, C, K>>(
         &mut non_power_list,
         mainline,
         sort_context,
@@ -1172,7 +1177,7 @@ pub(crate) fn apply_non_power_phase_with_deltas<'a, 'e, Id, C, K, S1, S2, R: Rul
         .map(|d| core::ptr::from_ref(*d) as usize)
         .collect();
     non_power_list.extend(dropped.iter().copied());
-    mainline_sort_with_rules::<R, Id, C, LeanEvent<Id, C, K>>(
+    mainline_sort_with_rules::<R, LeanEvent<Id, C, K>>(
         &mut non_power_list,
         mainline,
         sort_context,
@@ -1225,13 +1230,14 @@ pub(crate) fn apply_non_power_delta_event<Id, C, K, S1, S2, R: Rules>(
     );
     let version = auth.version;
     let accepted = event_auth_ok(event, resolved, auth, false);
-    let replaced = if accepted && decides_key(version, conflicted_keys, &key) {
-        let old = resolved.get(&key).cloned();
-        resolved.insert(key.clone(), event.event_id.clone());
-        old
-    } else {
-        resolved.get(&key).cloned()
-    };
+    let replaced = apply_resolution_decision(
+        resolved,
+        accepted,
+        version,
+        conflicted_keys,
+        &key,
+        &event.event_id,
+    );
     deltas.push(ResolutionDelta {
         event_id: event.event_id.clone(),
         accepted,
@@ -1277,6 +1283,27 @@ pub(crate) fn decides_key<K: Ord + core::hash::Hash>(
     key: &(EventType, K),
 ) -> bool {
     version != StateResVersion::V1 || conflicted_keys.contains(key)
+}
+
+fn apply_resolution_decision<Id, K>(
+    resolved: &mut SharedState<Id, K>,
+    accepted: bool,
+    version: StateResVersion,
+    conflicted_keys: &crate::FastSet<(EventType, K)>,
+    key: &(EventType, K),
+    event_id: &Id,
+) -> Option<Id>
+where
+    Id: EventId,
+    K: Clone + Ord + core::hash::Hash,
+{
+    if accepted && decides_key(version, conflicted_keys, key) {
+        let old = resolved.get(key).cloned();
+        resolved.insert(key.clone(), event_id.clone());
+        old
+    } else {
+        resolved.get(key).cloned()
+    }
 }
 
 /// Merges the iterative result over the unconflicted base, then restores
@@ -1414,17 +1441,14 @@ where
     for<'q> (EventType, K): Borrow<dyn crate::auth::StateKeyDyn + 'q>,
 {
     let IterativeInputs {
-        unconflicted_state,
         conflicted_events,
         auth_context,
         version,
         pl_cache,
+        unconflicted_state,
         empty_key,
     } = inputs;
-    assert!(
-        R::admits(version) && !R::has_dedicated_resolver(),
-        "{version:?} does not run under these rules or needs its dedicated resolver"
-    );
+    assert_admitted::<R>(version);
     let derived_conflicted_keys;
     let conflicted_keys = if let Some(ck) = options.conflicted_keys_override {
         ck
@@ -1489,13 +1513,14 @@ where
             },
             true,
         );
-        let replaced = if accepted && decides_key(version, conflicted_keys, &key) {
-            let old = resolved.get(&key).cloned();
-            resolved.insert(key.clone(), event.event_id.clone());
-            old
-        } else {
-            resolved.get(&key).cloned()
-        };
+        let replaced = apply_resolution_decision(
+            &mut resolved,
+            accepted,
+            version,
+            conflicted_keys,
+            &key,
+            &event.event_id,
+        );
         if original_conflicted_keys.contains(&event.event_id) {
             deltas.push(ResolutionDelta {
                 event_id: event.event_id.clone(),

@@ -43,6 +43,11 @@ impl MxidField {
     }
 }
 
+/// Result of a version-aware hashing operation.
+type HashResult = Result<alloc::string::String, alloc::string::String>;
+/// Result of syntactic event validation.
+type SyntacticOutcome<Id> = Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>;
+
 /// Marker trait for types that can serve as event identifiers.
 ///
 /// Any type that is `Clone + Eq + Hash + Ord + Debug + Display` automatically
@@ -736,10 +741,7 @@ fn is_supported_room_version(room_version: &str) -> bool {
 /// event IDs are opaque server-assigned strings, not hashes), when the room
 /// version is unsupported, or when canonical JSON serialization fails (e.g.
 /// strict-number validation rejects a fractional value in a v6+ room).
-pub fn reference_hash(
-    value: &Value,
-    room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+pub fn reference_hash(value: &Value, room_version: &str) -> HashResult {
     reference_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
 }
 
@@ -768,7 +770,7 @@ pub(crate) fn string_array_field(value: &Value, key: &str) -> Vec<String> {
 pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+) -> HashResult {
     R::reference_hash(value, room_version)
 }
 
@@ -779,12 +781,12 @@ pub fn reference_hash_with_rules<R: crate::basespec::rules::Rules>(
 pub fn base_reference_hash<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
-    let Some(spec) = R::lookup_compatible(room_version) else {
-        return Err(alloc::format!(
+) -> HashResult {
+    let spec = R::lookup_compatible(room_version).ok_or_else(|| {
+        alloc::format!(
             "no reference hash for unsupported room version {room_version}: its event ID hash rules are undefined"
-        ));
-    };
+        )
+    })?;
     if spec.rules.event_ids == crate::basespec::room_versions::EventIds::Opaque {
         return Err(alloc::format!(
             "no reference hash for room version {room_version}: v1/v2 event IDs are opaque server-assigned strings, not hashes"
@@ -838,10 +840,7 @@ fn reference_hash_digest_with_rules<R: crate::basespec::rules::Rules>(
 /// Returns `Err` when `room_version` is not a recognised room version, or
 /// when the canonical JSON writer fails (e.g. strict-number validation
 /// rejects a fractional value in a v6+ room).
-pub fn compute_content_hash(
-    value: &Value,
-    room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+pub fn compute_content_hash(value: &Value, room_version: &str) -> HashResult {
     compute_content_hash_with_rules::<crate::basespec::rules::Stable>(value, room_version)
 }
 
@@ -854,7 +853,7 @@ pub fn compute_content_hash(
 pub fn compute_content_hash_with_rules<R: crate::basespec::rules::Rules>(
     value: &Value,
     room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+) -> HashResult {
     let Some(spec) = R::lookup_compatible(room_version) else {
         return Err(alloc::format!(
             "no content hash for unsupported room version {room_version}: its canonical JSON rules are undefined"
@@ -948,10 +947,7 @@ pub fn canonical_redacted_json(value: &Value, room_version: &str) -> alloc::stri
 /// # Errors
 /// Returns `Err` for unsupported room versions or canonical JSON write
 /// failures (e.g. strict-number validation).
-pub fn try_canonical_redacted_json(
-    value: &Value,
-    room_version: &str,
-) -> Result<alloc::string::String, alloc::string::String> {
+pub fn try_canonical_redacted_json(value: &Value, room_version: &str) -> HashResult {
     if !is_supported_room_version(room_version) {
         return Err(alloc::format!(
             "no canonical redacted JSON for unsupported room version {room_version}"
@@ -3138,10 +3134,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     /// existing room history) -- it's a condition the caller may want to
     /// know about and apply its own policy to, not one rezzy hard-fails on.
     /// See [`crate::basespec::warnings`]'s module docs for the full rationale.
-    pub fn validate_syntactic(
-        &self,
-        room_version: &str,
-    ) -> Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>
+    pub fn validate_syntactic(&self, room_version: &str) -> SyntacticOutcome<Id>
     where
         Id: core::fmt::Display + Clone,
         C: EventContent,
@@ -3160,7 +3153,7 @@ impl<Id, C, K> LeanEvent<Id, C, K> {
     pub fn validate_syntactic_with_rules<R: crate::basespec::rules::Rules>(
         &self,
         room_version: &str,
-    ) -> Result<crate::basespec::warnings::Outcome<(), Id>, &'static str>
+    ) -> SyntacticOutcome<Id>
     where
         Id: core::fmt::Display + Clone,
         C: EventContent,
