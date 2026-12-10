@@ -779,32 +779,6 @@ where
     (resolved, diff_keys)
 }
 
-/// Stable-rules wrapper around [`resolve_state_maps_diff_with`].
-#[must_use]
-pub fn resolve_state_maps_diff<Id, C, S, K>(
-    base_state_index: usize,
-    state_maps: StateMaps<'_, Id, K>,
-    event_context: &HashMap<Id, LeanEvent<Id, C, K>, S>,
-    version: StateResVersion,
-    empty_key: &K,
-) -> StateDiff<Id, K>
-where
-    Id: EventId,
-    C: EventContent + Clone,
-    S: core::hash::BuildHasher,
-    K: StateKey,
-    for<'q> (EventType, K): core::borrow::Borrow<dyn crate::auth::StateKeyDyn + 'q>,
-{
-    resolve_state_maps_diff_with(
-        crate::basespec::rules::Stable,
-        base_state_index,
-        state_maps,
-        event_context,
-        version,
-        empty_key,
-    )
-}
-
 /// Computes the exact state mutations needed to update the selected input
 /// state map to the result of resolving `state_maps`.
 ///
