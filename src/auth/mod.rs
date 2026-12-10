@@ -811,19 +811,11 @@ pub fn check_auth_with_context<Id: EventId, C: EventContent, E: EventLike<Id = I
     let sender_member_event = state.get_event(M_ROOM_MEMBER, event.sender());
 
     // Determine the effective membership string
-    let mut membership = sender_member_event
+    // No version exempts the room creator: a creator with no membership event
+    // is not joined (spec auth rules; Synapse `_check_joined_room`).
+    let membership = sender_member_event
         .and_then(EventLike::get_membership)
         .unwrap_or(MEM_LEAVE);
-
-    // Exceptions: Room v11 implied creator join only applies when there is no membership event
-    if sender_member_event.is_none() {
-        let is_creator = state
-            .get_event(M_ROOM_CREATE, "")
-            .is_some_and(|create_ev| create_ev.sender() == event.sender());
-        if is_creator {
-            membership = MEM_JOIN;
-        }
-    }
 
     if membership == MEM_BAN {
         return Err(banned_user(event.sender(), event.event_id()));
@@ -2273,6 +2265,7 @@ where
                 accepted.push(event.event_id.clone());
             }
             Err(e) => {
+                rezzy_log::debug!( event_id = ?event.event_id, error = ?e, "event failed auth checks");
                 rejected_ids.insert(event.event_id.clone());
                 rejected.push((event.event_id.clone(), e));
             }
@@ -2282,7 +2275,7 @@ where
     (accepted, rejected)
 }
 
-/// Warns to stderr if an event's `auth_events` reference types outside the
+/// Emits a warning if an event's `auth_events` reference types outside the
 /// spec-expected subset. For v12+, `m.room.create` in `auth_events` is a hard reject (spec rule 3.2).
 #[cfg(all(feature = "std", not(test), not(tarpaulin)))]
 pub fn warn_unexpected_auth_events<
@@ -2310,16 +2303,9 @@ pub fn warn_unexpected_auth_events<
         if let Some(auth_ev) = auth_context.get_event(auth_id) {
             // Broken v12 invariant
             if v12_plus && auth_ev.event_type == M_ROOM_CREATE {
-                std::eprintln!(
-                    "REZZY_ERROR: event {:?} references m.room.create in auth_events (forbidden in v12+)",
-                    event.event_id,
-                );
+                rezzy_log::error!( event_id = ?event.event_id, "event references m.room.create in auth_events for v12+");
             } else if !VALID_AUTH_TYPES.contains(&auth_ev.event_type.as_str()) {
-                std::eprintln!(
-                    "REZZY_WARN: event {:?} has unexpected auth type: {}",
-                    event.event_id,
-                    auth_ev.event_type,
-                );
+                rezzy_log::warn!( event_id = ?event.event_id, auth_type = %auth_ev.event_type, "event has unexpected auth event type");
             }
         }
     }
@@ -3256,6 +3242,18 @@ mod tests {
         );
         let mut state = RoomState::new();
         state.insert((M_ROOM_CREATE.into(), String::new()), create);
+        let mut alice_join = make_test_event(
+            "$alice_join",
+            M_ROOM_MEMBER,
+            "@alice:example.com",
+            json!({ "membership": MEM_JOIN }),
+        );
+        alice_join.state_key = Some("@alice:example.com".into());
+        alice_join.room_id = Some("!QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE".into());
+        state.insert(
+            (M_ROOM_MEMBER.into(), "@alice:example.com".into()),
+            alice_join,
+        );
 
         // Matches the accepted create event's own hash-derived ID: accepted.
         let mut good = make_test_event(
@@ -3264,6 +3262,7 @@ mod tests {
             "@alice:example.com",
             json!({ "users": { "@bob:example.com": 50 } }),
         );
+        good.auth_events = vec!["$alice_join".into()];
         good.room_id = Some("!QUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUE".into());
 
         let (accepted, rejected) = check_auth_chain(&[good], &state, StateResVersion::V2_1);
@@ -3281,6 +3280,7 @@ mod tests {
             "@alice:example.com",
             json!({ "users": { "@bob:example.com": 50 } }),
         );
+        bad.auth_events = vec!["$alice_join".into()];
         bad.room_id = Some("!QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI".into());
 
         let (accepted, rejected) = check_auth_chain(&[bad], &state, StateResVersion::V2_1);
